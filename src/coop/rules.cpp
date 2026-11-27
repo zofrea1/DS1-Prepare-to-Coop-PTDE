@@ -2101,7 +2101,68 @@ void npc_death_tick() {
     }
 }
 
+// An invader's copies of the bosses the host's world has already beaten (2.8.0). An invader's game runs the host's
+// world on whatever its visited-world store held (a host of 2.8.0 sends its flags; an older one does not), so such a
+// boss stands alive in it, and the host's HP report (0: the host's game has no such boss) puts it at 0 the moment its
+// map loads. Its own map event then takes that for its defeat: the defeat flag, the music, its souls, and the kick
+// that sends phantoms home (2026-11-27, the Deck invading kicuch's 2.4.0 world: up the Firelink lift, the Taurus
+// Demon and the Bell Gargoyles "died" at once and the invader went home; in Darkroot the Moonlight Butterfly).
+// While we invade, a boss with a health bar whose fight has not begun here (g_awake_bosses: our gauge, a co-op
+// player's, an event animation on it, its AI on) and while no co-op player is in a boss fight keeps its health
+// against that report and is disabled instead, as the beaten boss is in the host's world. A real fight (a co-op
+// player's gauge up) lets the report kill it, and the game's own kick follows as in vanilla.
+std::set<uint32_t> g_beaten_hide;  // copies to disable at the next tick (not inside the game's SetHP)
+std::set<int> g_beaten_told;
+
+bool hold_beaten_boss(uint32_t chr, int hp, uint32_t ret, int* keep) {
+    if (hp > 0 || !chr || !g_state.active || !g_state.invader) return false;
+    if (ret != kRetHpSync && ret != kRetHostDeadList) return false;
+    uint32_t cur = 0, entity = 0;
+    if (!read32(chr + 0x2D4, &cur) || static_cast<int>(cur) <= 0 || !read32(chr + 0x208, &entity)) return false;
+    const int e = static_cast<int>(entity);
+    if (!gauge_boss(e) || g_awake_bosses.count(e) || g_state.teammate_boss_fight) return false;
+    for (const spectate::Teammate& t : spectate::targets()) {  // the co-op players of the world we invade
+        if (t.boss_fight) return false;
+    }
+    *keep = static_cast<int>(cur);
+    g_beaten_hide.insert(chr);
+    if (g_beaten_told.size() < 20 && g_beaten_told.insert(e).second) {
+        LOG_INFO("[coop] Boss %d: the host's %s puts it at 0 while its fight has not begun anywhere (beaten in the "
+                 "host's world): kept and disabled here, not killed (no defeat, music or kick)", e,
+                 ret == kRetHpSync ? "HP report" : "list of the dead");
+    }
+    return true;
+}
+
+constexpr uint32_t kSetDisabledChr = 0x00E69A40;  // edi = character, stdcall(disabled) (summons.cpp kSetDisabled)
+
+void disable_chr(uint32_t chr) {
+    __try {
+        __asm {
+            push edi
+            mov edi, chr
+            push 1
+            mov eax, kSetDisabledChr
+            call eax
+            pop edi
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void beaten_boss_tick() {
+    if (g_beaten_hide.empty()) return;
+    if (game::loading() || !g_state.invader) {
+        g_beaten_hide.clear();
+        return;
+    }
+    for (uint32_t chr : g_beaten_hide) disable_chr(chr);
+    g_beaten_hide.clear();
+}
+
 int __stdcall set_hp_value(uint32_t chr, int hp, uint32_t ret) {
+    int keep = 0;
+    if (hold_beaten_boss(chr, hp, ret, &keep)) return keep;
     if (hp <= 0 && chr && ret == kRetForceDeath && g_state.host && !g_state.invader) {
         uint32_t cur = 0, team = 0;
         if (read32(chr + 0x2D4, &cur) && read32(chr + 0x74, &team) &&
@@ -7719,6 +7780,7 @@ void npc_sign_watch() {
 }  // namespace
 
 void tick() {
+    beaten_boss_tick();
     g_main_thread = GetCurrentThreadId();
     static bool was_loading = false;
     const bool loading_now = game::loading();

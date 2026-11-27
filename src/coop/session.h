@@ -111,7 +111,8 @@ void gravelord_invitation();
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);
 void test_curse(int seconds);
-void test_invader(bool on);  // the host counts an invader that is not there (the blades of the Darkmoon's test)
+void test_invader(bool on);
+void test_invade(const char* host);  // an invasion that only takes a world whose host's name holds HOST ("": any)  // the host counts an invader that is not there (the blades of the Darkmoon's test)
 // FPS Unlock Settings changed an option (any thread): taken over on the next tick. The overhead display applies at
 // once; the rest when no session runs (at once when none does, else when it ends).
 void reconfigure(const Config& cfg);

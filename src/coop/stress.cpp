@@ -57,6 +57,7 @@ volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
 // 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's session use), 5 join, 6 invade.
 volatile LONG g_cov_req = 0;
 volatile LONG g_cov_a = 0, g_cov_b = 0, g_cov_c = 0;
+char g_cov_text[64] = "";
 volatile LONG g_session_req = 0;  // coophost 1 / coopleave 2 (the hotkeys' calls, for a game not in front)      // npcs N R: the first ring's radius in tenths of a metre (0: 2.5 m)
 std::vector<uint32_t> g_mine;    // the handles we made phantoms of
 struct Pending {
@@ -568,6 +569,16 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "npcs %d: in the log", n);
         return true;
     }
+    if (std::strcmp(cmd, "give") == 0) {
+        // give ID [N]: N of the goods ID into the inventory (tests).
+        int id = 0, n = 1;
+        sscanf_s(line, "%*s %d %d", &id, &n);
+        InterlockedExchange(&g_cov_a, id);
+        InterlockedExchange(&g_cov_b, n);
+        InterlockedExchange(&g_cov_req, 9);
+        std::snprintf(reply, size, "give %d x%d: in the log", id, n);
+        return true;
+    }
     if (std::strcmp(cmd, "fakeinvader") == 0) {
         int on = 1;
         sscanf_s(line, "%*s %d", &on);
@@ -581,8 +592,22 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "coopprotect");
         return true;
     }
-    if (std::strcmp(cmd, "coopjoin") == 0 || std::strcmp(cmd, "coopinvade") == 0) {
-        InterlockedExchange(&g_cov_req, cmd[4] == 'j' ? 5 : 6);
+    if (std::strcmp(cmd, "coopinvade") == 0) {
+        // coopinvade HOST: an invasion of the world whose host's Steam name holds HOST, and of no other (tests must
+        // not walk into strangers' worlds). Without HOST nothing happens.
+        char host[64] = "";
+        sscanf_s(line, "%*s %63s", host, static_cast<unsigned>(sizeof(host)));
+        if (!host[0]) {
+            std::snprintf(reply, size, "coopinvade: name the host (coopinvade HOST)");
+            return true;
+        }
+        strncpy_s(g_cov_text, host, _TRUNCATE);
+        InterlockedExchange(&g_cov_req, 6);
+        std::snprintf(reply, size, "coopinvade %s", host);
+        return true;
+    }
+    if (std::strcmp(cmd, "coopjoin") == 0) {
+        InterlockedExchange(&g_cov_req, 5);
         std::snprintf(reply, size, "%s", cmd);
         return true;
     }
@@ -796,11 +821,15 @@ void tick() {
         } else if (c == 5) {
             session::join();
         } else if (c == 6) {
-            session::invade();
+            session::test_invade(g_cov_text);
         } else if (c == 7) {
             session::protect();
         } else if (c == 8) {
             session::test_invader(g_cov_a != 0);
+        } else if (c == 9) {
+            const bool ok = items::give(g_cov_a, g_cov_b);
+            LOG_INFO("[diag] give %d x%d: %s; now %d", static_cast<int>(g_cov_a), static_cast<int>(g_cov_b),
+                     ok ? "given" : "refused", items::count(g_cov_a));
         }
     }
     const LONG want = InterlockedExchange(&g_want, -1);

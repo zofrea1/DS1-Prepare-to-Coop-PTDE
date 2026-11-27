@@ -762,6 +762,7 @@ double g_protect_peace = 0;       // since when no invader has been in the world
 bool g_protect_met = false;       // an invader was there while we were
 bool g_protect_fell = false;      // we fell there: home once we stand again
 bool g_test_invader = false;      // diagnostics: the host counts an invader that is not there (the blades' test)
+std::string g_test_target;        // diagnostics: our next invasion only takes a world whose host's name holds this
 uint64_t g_lobby = 0;
 uint64_t g_host = 0;
 std::string g_key;
@@ -2259,6 +2260,7 @@ void finish(const std::wstring& why) {
     if (g_protect) g_protect_next = now() + 60.0;  // no new call for a minute after one ended, however it did
     g_protect = false;
     g_protect_quiet = false;
+    g_test_target.clear();
     g_pending.clear();
     g_peers.clear();
     g_admitted.clear();
@@ -4054,6 +4056,22 @@ void issue_search() {
             found.swap(open);
         } else {
             for (uint64_t l : found) note_world(l, l == found.front() ? "we knock here" : "found");
+        }
+        if (g_invade && !g_test_target.empty()) {
+            // A test's invasion goes to the named host or nowhere: never into a stranger's world.
+            const std::string want = g_test_target;
+            found.erase(std::remove_if(found.begin(), found.end(),
+                                       [&want](uint64_t l) {
+                                           std::string name = steam::persona(steam::lobby_owner(l));
+                                           for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                                           return name.find(want) == std::string::npos;
+                                       }),
+                        found.end());
+            LOG_INFO("[diag] Test invasion: %zu world(s) of a host named like '%s'", found.size(), want.c_str());
+            if (found.empty()) {
+                finish(L"Test invasion: that host's world was not found");
+                return;
+            }
         }
         const uint64_t pick = g_invade ? pick_invade_world(found) : found.front();
         g_worlds = found;
@@ -8943,6 +8961,12 @@ void test_deed(int deed, int units, bool forest) {
 }
 
 void test_curse(int seconds) { curse_for(seconds, L"a test", false); }
+
+void test_invade(const char* host) {
+    g_test_target = host ? host : "";
+    for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    invade();
+}
 
 void test_invader(bool on) {
     g_test_invader = on;

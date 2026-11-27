@@ -5589,6 +5589,60 @@ bool nan_write(uint32_t dst, const void* src, size_t n) {
 
 bool finite3(const float* v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
 
+// The copies of an other player's character's position (2026-11-27, read from a healthy copy beside one put at NaN):
+// its body's +0x10, +0x20, +0x90, +0xA0 and +0xF0 (x y z 1 each), and its network move's +0x2A0 (x y z 1, where its
+// step toward the last update starts) and +0x260 (x y z). Each that is not a number is given `p` (w 1).
+constexpr uint32_t kBodyPositions[] = {0x10, 0x20, 0x90, 0xA0, 0xF0};
+constexpr uint32_t kMovePositions[] = {0x2A0, 0x260};
+
+int mend_positions(uint32_t base, const uint32_t* at, size_t n, const float* p) {
+    int mended = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float v[4] = {};
+        if (!nan_read(v, base + at[i], sizeof(v))) continue;
+        if (finite3(v)) continue;
+        const float fix[4] = {p[0], p[1], p[2], std::isfinite(v[3]) ? v[3] : 1.0f};
+        if (nan_write(base + at[i], fix, sizeof(fix))) ++mended;
+    }
+    return mended;
+}
+
+// "Warp Character and Copy Floor" (2004[42]) on an other player's character: its vtable +0x30C (thiscall(pos x y z 1,
+// rotation 0 angle 0 0, 1)), +0x1FD bit 1, then 0xE6E580 (ecx = character, stdcall(floor)) when a floor is known, as
+// the Death Knell's warp (knell.cpp do_warp). The warp starts the body's move over: writing the position alone did
+// not hold, as the body's other states and its network move were not numbers too and took it back the next frame.
+bool warp_copy(uint32_t chr, const float* p, uint32_t floor) {
+    uint32_t vt = 0, fn = 0;
+    if (!read32(chr, &vt) || !read32(vt + 0x30C, &fn) || !fn) return false;
+    alignas(16) float pos[4] = {p[0], p[1], p[2], 1.0f};
+    alignas(16) float rot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const float* pp = pos;
+    const float* pr = rot;
+    constexpr uint32_t kSetFloor = 0x00E6E580;
+    __try {
+        __asm {
+            push 1
+            push pr
+            push pp
+            mov ecx, chr
+            mov eax, fn
+            call eax
+        }
+        *ptr<uint8_t>(chr + 0x1FD) |= 2;
+        if (floor) {
+            __asm {
+                push floor
+                mov ecx, chr
+                mov eax, kSetFloor
+                call eax
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
 // The offsets in [base, base + size) whose 32 bits read as a float that is not a number or infinite (all exponent
 // bits set). Not every such word is a float (a pointer can look like one): a hint for the log, nothing is changed.
 std::string nonfinite_fields(uint32_t base, size_t size) {
@@ -5614,15 +5668,18 @@ std::string nonfinite_fields(uint32_t base, size_t size) {
 // invaded Undead Burg stood at (nan, nan, nan) from 3 s after it was made to the end of the invasion: drawn nowhere
 // while their own game hit us, and the Death Knell's camera stayed on the player it showed before). The copy's move
 // steps from where its body stands toward the last position received, so a body at NaN never comes back by itself.
-// It is put where their own game has them (their Info, every second), and the first time the fields of its body,
-// its network move and the character that are not numbers are logged, to find where it came from.
+// It is warped where their own game has them (their Info, every second), onto the floor they report, and the first
+// time the fields of its body, its network move and the character that are not numbers are logged, to find where it
+// came from.
 void copy_nan_watch() {
     static std::set<uint64_t> told, put, waiting;
+    static std::map<uint64_t, double> warped;  // when each was last warped: at most twice a second
     static int lines = 0;
     if (g_role == Role::None || game::loading()) {
         told.clear();
         put.clear();
         waiting.clear();
+        warped.clear();
         return;
     }
     const int here = game::map_id();
@@ -5653,12 +5710,26 @@ void copy_nan_watch() {
             }
             continue;
         }
-        if (!nan_write(phys + 0x10, p->pos, sizeof(float) * 3)) continue;
+        if (warped.count(id) && now() - warped[id] < 0.5) continue;
+        warped[id] = now();
+        const uint32_t floor = p->floor_map >= 0 && p->floor_index >= 0 && now() - p->floor_at <= 3.0
+                                   ? rules::floor_by_id(p->floor_map, p->floor_index)
+                                   : 0;
+        // Every copy of the position first (the warp alone did not always hold: a copy left at NaN in the body or
+        // its network move took it back the next frame), then the warp, which starts the body's move over.
+        const int mended = mend_positions(phys, kBodyPositions, sizeof(kBodyPositions) / sizeof(kBodyPositions[0]),
+                                          p->pos) +
+                           (manip ? mend_positions(manip, kMovePositions,
+                                                   sizeof(kMovePositions) / sizeof(kMovePositions[0]), p->pos)
+                                  : 0);
+        const bool ok = warp_copy(chr, p->pos, floor);
         if (!put.count(id) && lines < 40) {
             put.insert(id);
             ++lines;
-            LOG_INFO("[coop] %s's character put where their game has them, (%.1f, %.1f, %.1f) in map %08X", name,
-                     p->pos[0], p->pos[1], p->pos[2], static_cast<uint32_t>(here));
+            LOG_INFO("[coop] %s's character warped where their game has them, (%.1f, %.1f, %.1f) in map %08X%s, %d "
+                     "copies of its position mended%s",
+                     name, p->pos[0], p->pos[1], p->pos[2], static_cast<uint32_t>(here),
+                     floor ? ", onto their floor" : ", no floor known", mended, ok ? "" : "; the warp failed");
         }
     }
 }
@@ -9875,10 +9946,31 @@ void test_invade(const char* host) {
     invade();
 }
 
+// The 32-bit words of [base + from, base + to) as floats where they read as ordinary numbers, for the log.
+std::string float_fields(uint32_t base, uint32_t from, uint32_t to) {
+    uint8_t buf[0x400];
+    if (!base || to <= from || to - from > sizeof(buf) || !nan_read(buf, base + from, to - from)) return " (unreadable)";
+    std::string out;
+    for (uint32_t at = 0; at + 4 <= to - from; at += 4) {
+        float f = 0;
+        std::memcpy(&f, buf + at, 4);
+        if (!std::isfinite(f) || f == 0.0f || std::fabs(f) < 1e-6f || std::fabs(f) > 1e7f) continue;
+        char b[40];
+        std::snprintf(b, sizeof(b), " +%X=%.3g", static_cast<unsigned>(from + at), f);
+        out += b;
+    }
+    return out;
+}
+
 void test_nan_copy() {
     for (const auto& [chr, id] : g_chr_peer) {
-        uint32_t ctrl = 0, phys = 0;
+        uint32_t ctrl = 0, phys = 0, manip = 0;
         if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x1C, &phys) || !phys) continue;
+        read32(chr + 0x2C, &manip);
+        LOG_INFO("[diag] nancopy: before: body %08X:%s", phys, float_fields(phys, 0, 0x200).c_str());
+        LOG_INFO("[diag] nancopy: before: network move %08X:%s", manip, float_fields(manip, 0, 0x2C0).c_str());
+        LOG_INFO("[diag] nancopy: before: not numbers in the body:%s; the network move:%s",
+                 nonfinite_fields(phys, 0x200).c_str(), nonfinite_fields(manip, 0x300).c_str());
         const float nan3[3] = {std::nanf(""), std::nanf(""), std::nanf("")};
         const bool ok = nan_write(phys + 0x10, nan3, sizeof(nan3));
         LOG_INFO("[diag] nancopy: %s's character %08X put at (nan, nan, nan)%s", steam::persona(id).c_str(), chr,

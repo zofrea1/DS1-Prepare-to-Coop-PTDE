@@ -801,7 +801,7 @@ bool g_forest_quiet = false;
 double g_forest_next = 0;           // when the next search of that kind may begin
 std::string g_forest_map = "0C00";  // the host's map that calls (m12_00; diagnostics can change it)
 std::string g_forest_host;          // diagnostics: only a world whose host's name holds this
-bool g_test_invader = false;      // diagnostics: the host counts an invader that is not there (the blades' test)
+int g_test_invader = 0;           // diagnostics: the host counts this many invaders that are not there (fakeinvader N)
 std::string g_test_target;        // diagnostics: our next invasion only takes a world whose host's name holds this
 uint64_t g_lobby = 0;
 uint64_t g_host = 0;
@@ -2873,7 +2873,7 @@ int held_places(uint64_t except) {
 
 // The invaders in our world (admitted and heard from lately, fallen ones too), `except` not counted.
 int invaders_here(uint64_t except) {
-    int n = g_test_invader ? 1 : 0;
+    int n = g_test_invader;
     for (const auto& p : g_peers) {
         if (p.invader && p.id != except && admitted(p.id) && now() - p.last_seen <= 10.0) ++n;
     }
@@ -3987,7 +3987,7 @@ void host_tick() {
         s.map = game::map_id();
         s.bonfire = game::last_bonfire();
         s.players = static_cast<uint8_t>(game::member_count());
-        bool invader = g_test_invader;  // diagnostics: an invader that is not there (RemoteControl fakeinvader)
+        bool invader = g_test_invader > 0;  // diagnostics: invaders that are not there (RemoteControl fakeinvader)
         // Admitted only: an invader that knocked and was refused still broadcasts its status for a moment.
         for (const auto& p : g_peers) invader |= p.invader && admitted(p.id) && now() - p.last_seen <= 10.0;
         const int coop = 1 + coop_guest_count();
@@ -9769,10 +9769,10 @@ void test_invade(const char* host) {
     invade();
 }
 
-void test_invader(bool on) {
-    g_test_invader = on;
+void test_invader(int n) {
+    g_test_invader = std::max(0, std::min(kMaxSessionPlayers, n));
     g_last_state = 0;
-    LOG_INFO("[diag] fakeinvader %d: the host counts an invader that is not there", on ? 1 : 0);
+    LOG_INFO("[diag] fakeinvader %d: the host counts that many invaders that are not there", g_test_invader);
 }
 
 void taunt() {

@@ -594,6 +594,8 @@ bool remote(const char* line, char* reply, size_t size) {
         return true;
     }
     if (std::strcmp(cmd, "fakeinvader") == 0) {
+        // fakeinvader [N]: the host counts N invaders that are not there (1 when left out, 0 none): the blades' test, and
+        // the invader limit's (2.8.0).
         int on = 1;
         sscanf_s(line, "%*s %d", &on);
         InterlockedExchange(&g_cov_a, on);
@@ -863,7 +865,7 @@ void tick() {
         } else if (c == 7) {
             session::protect();
         } else if (c == 8) {
-            session::test_invader(g_cov_a != 0);
+            session::test_invader(static_cast<int>(g_cov_a));
         } else if (c == 10) {
             LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
                      items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");

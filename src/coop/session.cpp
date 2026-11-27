@@ -1989,8 +1989,15 @@ void pay_owed(const wchar_t* text) {
     }
     g_owed.erase(std::remove_if(g_owed.begin(), g_owed.end(), [](const Owed& o) { return o.n <= 0; }), g_owed.end());
     // The game's own item pop-up (items::announce) shows what came; the message box only repeated it and hid the
-    // lines that matter, an indictment's among them (the user, 2026-11-27). The log keeps it.
-    if (!got.empty()) LOG_INFO("[coop] %s", utf8(fmt(text, got)).c_str());
+    // lines that matter, an indictment's among them (the user, 2026-11-27). The log keeps it. A reward that comes
+    // later, once its stack had room, keeps its box: it turns up at no moment the player would expect it.
+    if (!got.empty()) {
+        if (text == kMsgRewardLater) {
+            say(fmt(text, got));
+        } else {
+            LOG_INFO("[coop] %s", utf8(fmt(text, got)).c_str());
+        }
+    }
     if (!g_owed.empty()) {
         g_owed_retry_at = now() + 30.0;
         LOG_INFO("[coop] Reward: the rest did not fit in the inventory; it is tried again in 30 s");

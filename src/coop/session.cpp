@@ -8888,9 +8888,9 @@ void forest_tick() {
     if (g_role != Role::None || !g_cfg.forest_summons || now() < g_forest_next) return;
     g_forest_next = now() + 40.0;
     if (!game::in_game() || game::loading() || !game::own_world() || !game::player() || world::local_dead() ||
-        world::boss_fight() || covenant::vow() != covenant::kForest ||
+        world::boss_fight() || knell::viewing() || covenant::vow() != covenant::kForest ||
         !game::ring_equipped(game::kRingCatCovenant)) {
-        return;
+        return;  // (not while the Death Knell's view is open: a search's end takes that view's loads for ours)
     }
     g_role = Role::Guest;
     g_invade = true;
@@ -8921,7 +8921,7 @@ void protect_tick() {
         if (!g_cfg.darkmoon_summons || now() < g_protect_next) return;
         g_protect_next = now() + 40.0;
         if (!game::in_game() || game::loading() || !game::own_world() || !game::player() || world::local_dead() ||
-            world::boss_fight() || covenant::vow() != covenant::kDarkmoon ||
+            world::boss_fight() || knell::viewing() || covenant::vow() != covenant::kDarkmoon ||
             !game::ring_equipped(game::kRingDarkmoonBlade)) {
             return;
         }

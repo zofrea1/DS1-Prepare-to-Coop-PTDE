@@ -516,6 +516,13 @@ bool call_lua(const char* name) {
 }
 
 int soul_level() { return field<int>(player_game_data(), 0x88, 0); }
+void test_wear_ring(int id) {
+    if (const uint32_t pgd = player_game_data()) put<int>(pgd, 0x280, id);
+}
+bool ring_equipped(int id) {
+    const uint32_t pgd = player_game_data();
+    return pgd && (field<int>(pgd, 0x280, -1) == id || field<int>(pgd, 0x284, -1) == id);
+}
 int souls() { return field<int>(player_game_data(), 0x8C, 0); }
 void set_souls(int value) { put<int>(player_game_data(), 0x8C, value < 0 ? 0 : value); }
 int humanity() { return field<int>(player_game_data(), 0x7C, 0); }  // talk function 29(10) reads the same

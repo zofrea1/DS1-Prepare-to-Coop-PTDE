@@ -35,6 +35,8 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.darkmoon_protectors = n < 0 ? 0 : n > 4 ? 4 : n;
         } else if (key == "darkmoonsummons") {
             c.darkmoon_summons = settings_parse_bool(val);
+        } else if (key == "forestsummons") {
+            c.forest_summons = settings_parse_bool(val);
         } else if (key == "covenantitems") {
             c.covenant_items = settings_parse_bool(val);
         } else if (key == "invasioncooldown") {

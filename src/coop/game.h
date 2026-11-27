@@ -70,6 +70,12 @@ int member_count();            // session members including us
 // (0xD2DAD1 -> 0xD2D2F0: Lua OnIrregularLeaveSession, then 0xD2B460).
 uint32_t pending_send_bytes();
 bool own_world();
+// A ring worn now (either finger): PlayerGameData +0x280 and +0x284 hold the two rings' ids (-1: none).
+bool ring_equipped(int id);
+// Diagnostics: writes the first ring slot's id (-1: none); the ring is not taken from or added to the inventory.
+void test_wear_ring(int id);
+constexpr int kRingDarkmoonBlade = 102;  // Darkmoon Blade Covenant Ring
+constexpr int kRingCatCovenant = 103;    // Cat Covenant Ring
 int chr_type();                // PlayerIns+0x70: 0 human, 1 white, 2 black, 8 hollow, 12 intruder
 int map_id();                  // PlayerIns+0x444
 bool position(Vec3* pos, float* angle);

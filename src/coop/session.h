@@ -23,6 +23,7 @@ struct Config {
     bool indictment_curse = true;  // IndictmentCurse: indicted, our own world is cursed for CurseMinutes
     int darkmoon_protectors = 2;   // DarkmoonProtectors: blades of the Darkmoon our invaded world takes (0: none)
     bool darkmoon_summons = true;  // DarkmoonSummons: as a Blade of the Darkmoon we answer worlds under invasion
+    bool forest_summons = true;    // ForestSummons: as a Forest Hunter with the Cat Covenant Ring on we are summoned
     bool covenant_items = true;    // CovenantItems: the covenant's weight in an invader's pick (and the orbs, coop.cpp)
     int invasion_cooldown_s = 180; // InvasionCooldown: after an invasion of our world, no other invader for this long
     // ExtraInvaders (1.6.0): our world takes at most its co-op players (the host and the guests) plus this many invaders
@@ -114,6 +115,9 @@ void test_deed(int deed, int units, bool forest);
 void test_curse(int seconds);
 void test_indicted();  // as if a co-op player we killed had indicted us
 void test_invader(bool on);
+// Diagnostics: the map code ("0C00" = the Darkroot Garden) a Forest Hunter's summon goes to, and a summon tried now.
+// HOST: only a world whose host's name holds it ("": any, as in play). RING: a ring id put on for the test (0: none).
+void test_forest(const char* map, const char* host, int ring);
 void test_invade(const char* host);  // an invasion that only takes a world whose host's name holds HOST ("": any)  // the host counts an invader that is not there (the blades of the Darkmoon's test)
 // FPS Unlock Settings changed an option (any thread): taken over on the next tick. The overhead display applies at
 // once; the rest when no session runs (at once when none does, else when it ends).

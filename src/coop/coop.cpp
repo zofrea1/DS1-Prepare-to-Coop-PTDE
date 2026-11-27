@@ -619,6 +619,7 @@ void coop_install(const CoopConfig& config) {
     cfg.indictment_curse = g_cfg.indictment_curse;
     cfg.darkmoon_protectors = g_cfg.darkmoon_protectors;
     cfg.darkmoon_summons = g_cfg.darkmoon_summons;
+    cfg.forest_summons = g_cfg.forest_summons;
     cfg.covenant_items = g_cfg.covenant_items;
     cfg.invasion_cooldown_s = g_cfg.invasion_cooldown_s;
     cfg.extra_invaders = g_cfg.extra_invaders;
@@ -653,8 +654,12 @@ void coop_install(const CoopConfig& config) {
              g_cfg.covenant_rewards, g_cfg.curse_minutes, g_cfg.indictment_curse ? "on" : "off");
     LOG_INFO("[coop] Blades of the Darkmoon: our invaded world takes %d (DarkmoonProtectors); in that covenant we "
              "answer worlds under invasion %s (DarkmoonSummons); the covenants' own orbs %s (CovenantItems)",
-             g_cfg.darkmoon_protectors, g_cfg.darkmoon_summons ? "by ourselves" : "with the Blue Eye Orb only",
+             g_cfg.darkmoon_protectors,
+             g_cfg.darkmoon_summons ? "by ourselves with the Darkmoon Blade Covenant Ring on"
+                                    : "with the Blue Eye Orb only",
              g_cfg.covenant_items ? "work through the mod" : "only say the game's multiplayer is off");
+    LOG_INFO("[coop] Forest Hunters: with the Cat Covenant Ring on we are %s (ForestSummons)",
+             g_cfg.forest_summons ? "summoned to a world whose host is in the Darkroot Garden" : "not summoned");
     if (g_cfg.invasion_cooldown_s > 0) {
         LOG_INFO("[coop] Invasion cooldown: no other invader for %d:%02d after an invasion of this world "
                  "(InvasionCooldown)", g_cfg.invasion_cooldown_s / 60, g_cfg.invasion_cooldown_s % 60);

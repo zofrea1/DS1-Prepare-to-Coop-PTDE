@@ -601,6 +601,25 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "fakeinvader %d", on);
         return true;
     }
+    if (std::strcmp(cmd, "forest") == 0) {
+        // forest MAP HOST [RING]: a covenant ring's summon is tried now. MAP (4 hex digits, such as 0A02) is the
+        // host's map a Forest Hunter's goes to instead of the Darkroot Garden's 0C00 (tests away from the forest),
+        // HOST the only host whose world it takes (tests must not walk into strangers' worlds), RING a ring id put
+        // on for the test (103 Cat Covenant Ring, 102 Darkmoon Blade Covenant Ring, -1 none).
+        char map[8] = "", host[40] = "";
+        int ring = 0;
+        sscanf_s(line, "%*s %7s %39s %d", map, static_cast<unsigned>(sizeof(map)), host,
+                 static_cast<unsigned>(sizeof(host)), &ring);
+        if (!host[0]) {
+            std::snprintf(reply, size, "forest: name the map and the host (forest MAP HOST [RING])");
+            return true;
+        }
+        std::snprintf(g_cov_text, sizeof(g_cov_text), "%s %s", map, host);
+        InterlockedExchange(&g_cov_a, ring);
+        InterlockedExchange(&g_cov_req, 11);
+        std::snprintf(reply, size, "forest %s %s ring %d: in the log", map, host, ring);
+        return true;
+    }
     if (std::strcmp(cmd, "coopprotect") == 0) {
         InterlockedExchange(&g_cov_req, 7);
         std::snprintf(reply, size, "coopprotect");
@@ -836,6 +855,11 @@ void tick() {
             session::join();
         } else if (c == 6) {
             session::test_invade(g_cov_text);
+        } else if (c == 11) {
+            char map[8] = "", host[40] = "";
+            sscanf_s(g_cov_text, "%7s %39s", map, static_cast<unsigned>(sizeof(map)), host,
+                     static_cast<unsigned>(sizeof(host)));
+            session::test_forest(map, host, static_cast<int>(g_cov_a));
         } else if (c == 7) {
             session::protect();
         } else if (c == 8) {

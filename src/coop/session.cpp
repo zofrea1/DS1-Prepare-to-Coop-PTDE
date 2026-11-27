@@ -647,6 +647,7 @@ constexpr const wchar_t* kMsgEyeBusy = L"The Eye of Death is still seeking";
 constexpr const wchar_t* kMsgGravelordFound = L"The Gravelord Servant who cursed you is found";
 constexpr const wchar_t* kMsgGravelordSlain = L"The Gravelord Servant is defeated";
 constexpr const wchar_t* kMsgBladeSearch = L"Seeking a world under invasion...";
+constexpr const wchar_t* kMsgForestCalled = L"A trespasser is in the forest: summoned as a Forest Hunter";
 constexpr const wchar_t* kMsgBladeNone = L"No world calls for a blade of the Darkmoon";
 constexpr const wchar_t* kMsgBladeCalled = L"A world under invasion calls for a blade of the Darkmoon";
 constexpr const wchar_t* kMsgBladeMission = L"Summoned as a blade of the Darkmoon! Defeat the invader";
@@ -767,6 +768,13 @@ double g_protect_next = 0;        // when the next search of that kind may begin
 double g_protect_peace = 0;       // since when no invader has been in the world we protect (0: one is there)
 bool g_protect_met = false;       // an invader was there while we were
 bool g_protect_fell = false;      // we fell there: home once we stand again
+// 2.8.0, the Cat Covenant Ring: a Forest Hunter's summon is an invasion that only takes a world whose host is in
+// the Darkroot Garden, begun by itself; nothing is said or shown until one is found.
+bool g_forest = false;
+bool g_forest_quiet = false;
+double g_forest_next = 0;           // when the next search of that kind may begin
+std::string g_forest_map = "0C00";  // the host's map that calls (m12_00; diagnostics can change it)
+std::string g_forest_host;          // diagnostics: only a world whose host's name holds this
 bool g_test_invader = false;      // diagnostics: the host counts an invader that is not there (the blades' test)
 std::string g_test_target;        // diagnostics: our next invasion only takes a world whose host's name holds this
 uint64_t g_lobby = 0;
@@ -1283,10 +1291,16 @@ std::vector<std::wstring> box_pieces(std::wstring line) {
     return pieces;
 }
 
+extern bool g_forest_quiet;  // below: a Forest Hunter's search by itself shows nothing until a world is found
+
 void say(const std::wstring& w) {
-    for (const std::wstring& piece : box_pieces(w)) text::show(piece);
     char narrow[512];
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, narrow, sizeof(narrow), nullptr, nullptr);
+    if (g_forest_quiet) {
+        LOG_INFO("[coop] (not shown: a Forest Hunter's search) %s", narrow);
+        return;
+    }
+    for (const std::wstring& piece : box_pieces(w)) text::show(piece);
     LOG_INFO("[coop] %s", narrow);
 }
 
@@ -2301,6 +2315,10 @@ void finish(const std::wstring& why) {
     if (g_protect) g_protect_next = now() + 60.0;  // no new call for a minute after one ended, however it did
     g_protect = false;
     g_protect_quiet = false;
+    // A Forest Hunter's summon that found a world: no new one for two minutes after it ended.
+    if (g_forest && !g_forest_quiet) g_forest_next = now() + 120.0;
+    g_forest = false;
+    g_forest_quiet = false;
     g_test_target.clear();
     g_pending.clear();
     g_peers.clear();
@@ -4131,6 +4149,27 @@ void issue_search() {
             if (found.empty()) {
                 finish(L"Test invasion: that host's world was not found");
                 return;
+            }
+        }
+        if (g_invade && g_forest) {
+            // The Cat Covenant Ring: only a world whose host is in the forest.
+            const std::string map = g_forest_map, host = g_forest_host;
+            found.erase(std::remove_if(found.begin(), found.end(),
+                                       [&map, &host](uint64_t l) {
+                                           if (steam::lobby_data(l, "ptdesc_map") != map) return true;
+                                           if (host.empty()) return false;
+                                           std::string name = steam::lobby_data(l, "ptdesc_name");
+                                           for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                                           return name.find(host) == std::string::npos;
+                                       }),
+                        found.end());
+            if (found.empty()) {
+                finish(L"");
+                return;
+            }
+            if (g_forest_quiet) {
+                g_forest_quiet = false;
+                say(kMsgForestCalled);
             }
         }
         const uint64_t pick = g_invade ? pick_invade_world(found) : found.front();
@@ -8393,6 +8432,7 @@ void test_say(const std::string& utf8) {
 
 void protect_tick();      // below (2.8.0, blades of the Darkmoon)
 void curse_knock_tick();  // below (2.8.0, the Eye of Death out of a session)
+void forest_tick();       // below (2.8.0, the Cat Covenant Ring)
 
 void tick() {
     {
@@ -8558,6 +8598,7 @@ void tick() {
     medal_tick();
     curse_tick();
     curse_knock_tick();
+    forest_tick();
     protect_tick();
     revenge_tick();
     friendly_fire_tick();
@@ -8840,13 +8881,48 @@ void protect() { protect_search(false); }
 
 bool protecting() { return g_protect && g_role == Role::Guest && g_step == Step::InWorld; }
 
+// The Cat Covenant Ring (2.8.0): in the Forest Hunter covenant with the ring on, alone at home and free, we are
+// summoned to invade a world whose host is in the Darkroot Garden, from wherever we are (ForestSummons): the ring's
+// own work in the game. Asked every 40 s; the invasion is the mod's own, with its rules and rewards.
+void forest_tick() {
+    if (g_role != Role::None || !g_cfg.forest_summons || now() < g_forest_next) return;
+    g_forest_next = now() + 40.0;
+    if (!game::in_game() || game::loading() || !game::own_world() || !game::player() || world::local_dead() ||
+        world::boss_fight() || covenant::vow() != covenant::kForest ||
+        !game::ring_equipped(game::kRingCatCovenant)) {
+        return;
+    }
+    g_role = Role::Guest;
+    g_invade = true;
+    g_protect = false;
+    g_forest = true;
+    g_forest_quiet = true;
+    LOG_INFO("[coop] Forest Hunter with the Cat Covenant Ring on: looking for a trespasser's world");
+    guest_search();
+}
+
+void test_forest(const char* map, const char* host, int ring) {
+    if (map && map[0]) g_forest_map = map;
+    g_forest_host = host ? host : "";
+    for (char& c : g_forest_host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ring != 0) game::test_wear_ring(ring);
+    g_forest_next = 0;
+    g_protect_next = 0;
+    LOG_INFO("[diag] forest: the summon goes to hosts in map %s named like '%s'; covenant %d, Cat Covenant Ring %s, "
+             "Darkmoon Blade Covenant Ring %s", g_forest_map.c_str(), g_forest_host.c_str(), covenant::vow(),
+             game::ring_equipped(game::kRingCatCovenant) ? "on" : "off",
+             game::ring_equipped(game::kRingDarkmoonBlade) ? "on" : "off");
+}
+
 void protect_tick() {
-    // In the covenant, alone at home and free: a world that calls is answered (DarkmoonSummons), asked every 40 s.
+    // In the covenant with the Darkmoon Blade Covenant Ring on, alone at home and free: a world that calls is
+    // answered (DarkmoonSummons), asked every 40 s.
     if (g_role == Role::None) {
         if (!g_cfg.darkmoon_summons || now() < g_protect_next) return;
         g_protect_next = now() + 40.0;
         if (!game::in_game() || game::loading() || !game::own_world() || !game::player() || world::local_dead() ||
-            world::boss_fight() || covenant::vow() != covenant::kDarkmoon) {
+            world::boss_fight() || covenant::vow() != covenant::kDarkmoon ||
+            !game::ring_equipped(game::kRingDarkmoonBlade)) {
             return;
         }
         protect_search(true);

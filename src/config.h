@@ -31,6 +31,9 @@ struct CoopConfig {
     // 2.8.0: in the Blade of the Darkmoon covenant, alone in our own world, we are summoned to a world under
     // invasion when one calls (DarkmoonSummons). The Blue Eye Orb looks for one at once either way.
     bool darkmoon_summons = true;
+    // 2.8.0: in the Forest Hunter covenant with the Cat Covenant Ring on, alone in our own world, we are summoned
+    // to invade a world whose host is in the Darkroot Garden (ForestSummons), as the ring did in the game.
+    bool forest_summons = true;
     // 2.8.0: the game's own covenant orbs start the mod's invasions (CovenantItems): the Red Eye Orb, the Cracked Red
     // Eye Orb and the Dragon Eye invade as the Chaos Eye Orb does, the Blue Eye Orb answers a world under invasion.
     bool covenant_items = true;

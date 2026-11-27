@@ -76,6 +76,10 @@ Pay pay_for(Deed deed, int v, int scale, bool forest, bool sunlight_here) {
         case kDarkwraith:
             if (deed == Deed::InvasionWon) pay.per = scale;
             break;
+        case kChaos:
+            // Humanity is the Chaos Servant's own coin too (offered to the Fair Lady): any deed pays it in full.
+            pay.per = scale;
+            break;
         case kDarkmoon:
             pay.goods = kSouvenir;
             pay.item = L"Souvenir of Reprisal";

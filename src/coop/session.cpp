@@ -3816,8 +3816,8 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
         } else if (vow == covenant::kDarkmoon && steam::lobby_data(found[i], "ptdesc_sin") == "1") {
             say(kMsgPullSin);
         }
-        if (pulled) LOG_INFO("[coop] %d of the worlds are our covenant's quarry (%ls): each 4 times as likely", pulled,
-                             covenant::vow_name(vow));
+        if (pulled) LOG_INFO("[coop] %d of the worlds draw us (%ls's quarry 4 times as likely, the Gravelord Servant "
+                             "who cursed our world 16 times)", pulled, covenant::vow_name(vow));
     }
     LOG_INFO("[coop] %zu world(s) to invade at SL %d: %d with a player in our level range, %d without levels, %d with "
              "Dried Fingers; picked one %s Dried Fingers, levels %s (%s), chance %.0f%%",
@@ -4232,8 +4232,10 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s) {
     g_host_coop_players = w.coop_players ? w.coop_players : 1;
     g_home_bonfire = game::last_bonfire();
     g_home_map = game::map_id();
-    if (g_invade) {
-        take_stand(&g_home_stand, "Invading");
+    if (g_invade || g_protect) {
+        // An invader comes back to where they stood, and so does a blade of the Darkmoon (2.8.0), summoned from
+        // wherever they were: not to their bonfire, with the way to do again.
+        take_stand(&g_home_stand, g_protect ? "Summoned" : "Invading");
     } else {
         g_home_stand = Stand{};
     }

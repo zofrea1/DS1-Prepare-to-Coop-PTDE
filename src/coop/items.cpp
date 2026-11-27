@@ -893,6 +893,7 @@ void grant_missing() {
 
 void set_can_use(int (*fn)(int32_t)) { g_can_use_fn = fn; }
 void set_use_handler(bool (*fn)(int32_t)) { g_use_fn = fn; }
+bool test_use(int32_t goods_id) { return g_use_fn ? g_use_fn(goods_id) : false; }
 void set_dialog_text(const wchar_t* (*fn)()) { g_dialog_fn = fn; }
 
 }  // namespace coop::items

@@ -92,6 +92,8 @@ void tick();
 void set_can_use(int (*fn)(int32_t goods_id));
 // Runs a used item's effect for the local player. Return true to skip the game's own effect.
 void set_use_handler(bool (*fn)(int32_t goods_id));
+// Diagnostics: the co-op's part of an item's use (the use handler), without the game's own.
+bool test_use(int32_t goods_id);
 // Text of the Parchment dialog.
 void set_dialog_text(const wchar_t* (*fn)());
 

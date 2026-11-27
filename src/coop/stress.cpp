@@ -579,6 +579,20 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "give %d x%d: in the log", id, n);
         return true;
     }
+    if (std::strcmp(cmd, "useitem") == 0) {
+        // useitem ID: the co-op's part of using the goods ID (not the Red Eye Orbs or the Dragon Eye: those would
+        // invade whatever world the search picks).
+        int id = 0;
+        sscanf_s(line, "%*s %d", &id);
+        if (id == 102 || id == 111 || id == 114 || id == 389002) {
+            std::snprintf(reply, size, "useitem %d: refused (it would invade a stranger's world; use coopinvade HOST)", id);
+            return true;
+        }
+        InterlockedExchange(&g_cov_a, id);
+        InterlockedExchange(&g_cov_req, 10);
+        std::snprintf(reply, size, "useitem %d: in the log", id);
+        return true;
+    }
     if (std::strcmp(cmd, "fakeinvader") == 0) {
         int on = 1;
         sscanf_s(line, "%*s %d", &on);
@@ -826,6 +840,9 @@ void tick() {
             session::protect();
         } else if (c == 8) {
             session::test_invader(g_cov_a != 0);
+        } else if (c == 10) {
+            LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
+                     items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
         } else if (c == 9) {
             const bool ok = items::give(g_cov_a, g_cov_b);
             LOG_INFO("[diag] give %d x%d: %s; now %d", static_cast<int>(g_cov_a), static_cast<int>(g_cov_b),

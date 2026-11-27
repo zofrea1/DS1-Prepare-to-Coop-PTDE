@@ -3129,6 +3129,15 @@ constexpr int kEventsNoMultiplay[] = {11005844, 11015846, 11105846, 11205846, 11
                                       11605846, 11600250, 11705846, 11810150};
 // These act as in single player (lifts and warps the game keeps from multiplayer, e.g. 11020301, 11600200).
 constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 11510230, 11600200};
+// The lifts an invader's game runs as a co-op player's does (2.8.0). An invader's game keeps the vanilla answers
+// (seamless_rules), and these two lifts start only for "single player": an invader could ride them but never call
+// them, and waited at Firelink's for the party to send it down (the Deck, 2026-11-27). Of the lifts in the maps'
+// scripts (an object moved between three or more positions, or two with a player's area), only these two test the
+// session: the Demon Ruins', Sen's Fortress's and New Londo's other lifts test nothing, and the blades of the
+// Darkmoon, co-op players by these rules, pass these as every co-op player does. A run of the invader's game reaches
+// the others as any player's run of a lift does (hk_event_sync, kCrossLifts), so the lift moves in every game.
+// Firelink's up to the Undead Parish (m10_02, areas 1022000-1022003) and New Londo's up to Firelink (m16_00).
+constexpr int kInvaderLifts[] = {11020301, 11600200};
 bool g_world_events = true;
 using MultiplayTestFn = void(__fastcall*)(uint8_t*, void*, float, uint8_t*);
 MultiplayTestFn g_multiplay_orig = nullptr;
@@ -3143,10 +3152,18 @@ bool in_list(const int (&list)[N], int id) {
 
 void __fastcall hk_multiplay_test(uint8_t* cond, void* edx, float dt, uint8_t* event) {
     g_multiplay_orig(cond, edx, dt, event);
-    if (!g_world_events || !seamless_rules() || !cond) return;
+    if (!g_world_events || !cond || !g_state.active) return;
     uint32_t id = 0xFFFFFFFF;
     if (event) read32(reinterpret_cast<uint32_t>(event) + kEventId, &id);
     const int eid = static_cast<int>(id);
+    if (!seamless_rules()) {
+        if (!g_state.invader || g_state.leaving || !in_list(kInvaderLifts, eid)) return;
+        static std::set<int> told;
+        if (told.size() < 8 && told.insert(eid).second) {
+            LOG_INFO("[coop] Lift %d: an invader's game answers its session test as a co-op player's (it may call "
+                     "the lift)", eid);
+        }
+    }
     bool pass;
     if (in_list(kEventsNoMultiplay, eid)) {
         pass = false;

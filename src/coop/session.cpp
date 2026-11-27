@@ -4062,7 +4062,9 @@ void issue_search() {
             const std::string want = g_test_target;
             found.erase(std::remove_if(found.begin(), found.end(),
                                        [&want](uint64_t l) {
-                                           std::string name = steam::persona(steam::lobby_owner(l));
+                                           // the name the host's lobby gives (a stranger's persona may not be known)
+                                           std::string name = steam::lobby_data(l, "ptdesc_name");
+                                           if (name.empty()) name = steam::persona(steam::lobby_owner(l));
                                            for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                                            return name.find(want) == std::string::npos;
                                        }),

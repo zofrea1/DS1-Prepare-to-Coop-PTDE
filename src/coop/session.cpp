@@ -7,6 +7,7 @@
 #include "drops.h"
 #include "game.h"
 #include "hook.h"
+#include "indict.h"
 #include "items.h"
 #include "jolly.h"
 #include "knell.h"
@@ -168,6 +169,8 @@ enum MsgType : uint8_t {
     kKnellSpy = 53,      // 1.7.0, an invader -> the host (-> that guest): my Death Knell watches you (KnellSpyMsg)
     kPraise = 54,        // 1.9.0, co-op player -> co-op players (through the host): I began Praise the Sun (PraiseMsg;
                          // jolly.cpp)
+    kRevenge = 55,       // 2.8.0, co-op player -> each invader its Revenge Request names (directly): it asks to indict
+                         // you, then its answer (RevengeMsg; indict.cpp)
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -308,8 +311,14 @@ struct InfoMore4 {
     InfoMore3 more3;
     uint8_t disguised;  // Chameleon is on the sender (SpEffect 1500): the others hide their floating health bar
     uint8_t max_players;  // 1.4.0: the players the sender's game can hold (MaxPlayers, players.cpp); 0 = the game's 4
-    uint8_t spare[2];
+    uint8_t caps;         // 2.8.0: what the sender's game does (kCap...); older games send 0
+    uint8_t spare;
 };
+// InfoMore4.caps: invaders in one world are on the invader team in each other's games too, so they can harm each
+// other (2.8.0, rules.cpp wanted_team). An invader's game puts another invader on it only when both games do: with
+// one of them older, one game would take the other invader for an enemy and the other for an ally (2.7.1: a backstab
+// began but did no damage).
+constexpr uint8_t kCapInvaderFriendlyFire = 0x01;
 // 1.5.0, behind InfoMore4 the same way: the floor collision the sender's game has them on, as its map and its place
 // among that map's collisions (rules::floor_id; the same in every game, which loads the same map file). A game that
 // spectates them across a map boundary has no floor of its own for their character there (its physics never touched
@@ -526,6 +535,13 @@ struct PraiseMsg {
     Header h;
     uint64_t who;  // the player who began the gesture (the host passes it on as it came)
 };
+// kRevenge (2.8.0): from a co-op player whose Revenge Request (the game's Indictment dialog after a death while
+// invaded) names the invader it goes to.
+enum RevengeState : uint8_t { kRevengeAsking = 1, kRevengeIndicted = 2, kRevengeNotIndicted = 3 };
+struct RevengeMsg {
+    Header h;
+    uint8_t state;  // RevengeState
+};
 struct GroupAnswerMsg {
     Header h;
     uint32_t status;  // a WelcomeStatus
@@ -560,6 +576,11 @@ constexpr const wchar_t* kMsgInvaded = L"Evil spirit {} has invaded!";
 constexpr const wchar_t* kMsgGroupComing = L"Beware! A band of {} evil spirits is breaking into this world!";
 // An invader's Death Knell view is on us (1.7.0, kKnellSpy; at most once every kKnellSpyEvery).
 constexpr const wchar_t* kMsgKnellSpied = L"Your Death Knell tolls uneasily... an invader is spying on you!";
+// An invader among other invaders, who can harm each other (2.8.0, friendly_fire_tick).
+constexpr const wchar_t* kMsgFellowInvader =
+    L"Another evil spirit is in this world. Mind your blows: you can harm each other";
+constexpr const wchar_t* kMsgFellowInvaders =
+    L"{} other evil spirits are in this world. Mind your blows: you can harm each other";
 constexpr const wchar_t* kMsgLeft = L"{} has left";
 constexpr const wchar_t* kMsgInvaderLeft = L"Evil spirit {} has left";
 constexpr const wchar_t* kMsgLost = L"{} lost the connection";
@@ -950,6 +971,17 @@ bool g_won_host_seen = false;  // the host's character was here at the victory
 // guests reload together and stood at their bonfire again 15 s after the last fall, with the invader still in their
 // world and able to hit them. 8 s leaves time to take in the win before the team is back.
 constexpr double kWonLeaveAfter = 8.0;
+// The Indictment (2.8.0, indict.cpp): the co-op players whose Revenge Request asks whether to indict us (kRevenge),
+// and when it asked. Our trip home after a won invasion waits for their answers, as the game's own invader waits for
+// the Revenge Request to close (PK_Sucess_RevengeMenuWait), at most kRevengeWait after each ask: the dialog answers
+// "no" by itself after 10 s.
+std::map<uint64_t, double> g_revenge_asks;
+constexpr double kRevengeWait = 15.0;
+// Invaders who can harm each other (2.8.0, friendly_fire_tick): how many others are here, since when, and how many
+// we were told of.
+int g_ff_seen = -1;
+double g_ff_since = 0;
+int g_ff_told = 0;
 bool g_invade_lost = false;
 bool g_team_fell = false;  // we invade and fell while another invader stood: our outcome is the team's
 // Invasion rewards (InvasionRewards): Humanity for the side that won, given once we stand in the world again, an
@@ -1596,6 +1628,81 @@ bool invader_teammate_standing() {
     return false;
 }
 
+// Invaders who can harm each other (2.8.0, rules.cpp wanted_team): an invader is told when other invaders whose games
+// do the same are in the world with it, and again when more come. A band arrives one by one, so the count is told once
+// it has held for two seconds.
+void friendly_fire_tick() {
+    if (!g_invade || g_step != Step::InWorld || g_invade_won || g_invade_lost) {
+        g_ff_seen = -1;
+        g_ff_told = 0;
+        return;
+    }
+    const uint64_t me = steam::self();
+    int n = 0;
+    for (const auto& p : g_peers) {
+        if (p.invader && p.id != me && (p.caps & kCapInvaderFriendlyFire) && now() - p.last_seen <= 5.0 &&
+            chr_of_peer(p.id)) {
+            ++n;
+        }
+    }
+    if (n != g_ff_seen) {
+        g_ff_seen = n;
+        g_ff_since = now();
+    }
+    if (n < g_ff_told) g_ff_told = n;
+    if (n > g_ff_told && now() - g_ff_since >= 2.0) {
+        g_ff_told = n;
+        LOG_INFO("[coop] Other invaders here who can harm us and we them: %d", n);
+        say(n == 1 ? std::wstring(kMsgFellowInvader) : fmt(kMsgFellowInvaders, std::to_wstring(n)));
+    }
+}
+
+// The Indictment (2.8.0, indict.cpp). A co-op player's game: the session's invaders standing in our world, for the
+// game's Revenge Request, and what it tells each of them (kRevenge, directly). An invader's game: whether a Revenge
+// Request naming us still waits for its answer (asked less than kRevengeWait ago).
+void revenge_tick() {
+    std::vector<indict::Invader> here;
+    const bool coop_player = g_role == Role::Host ? g_step == Step::Hosting
+                                                  : g_role == Role::Guest && !g_invade && g_step == Step::InWorld;
+    if (coop_player) {
+        const uint64_t me = steam::self();
+        for (const auto& p : g_peers) {
+            if (!p.invader || p.id == me) continue;
+            const uint32_t chr = chr_of_peer(p.id);
+            if (chr) here.push_back({p.id, chr, utf8(shown_name(p))});
+        }
+    }
+    indict::set_invaders(here);
+    std::vector<indict::Invader> to;
+    const indict::News news = indict::take_news(&to);
+    if (news == indict::News::None) return;
+    RevengeMsg m{};
+    fill_header(&m, kRevenge);
+    m.state = news == indict::News::Asking     ? kRevengeAsking
+              : news == indict::News::Indicted ? kRevengeIndicted
+                                               : kRevengeNotIndicted;
+    const char* what = news == indict::News::Asking     ? "our Revenge Request asks whether to indict them"
+                       : news == indict::News::Indicted ? "we indicted them"
+                                                        : "we did not indict them";
+    for (const auto& i : to) {
+        const bool sent = send_to(i.id, m);
+        LOG_INFO("[coop] Told %s: %s%s", i.name.c_str(), what, sent ? "" : " (not sent)");
+    }
+}
+
+bool revenge_hold() {
+    for (auto it = g_revenge_asks.begin(); it != g_revenge_asks.end();) {
+        if (now() - it->second >= kRevengeWait) {
+            LOG_INFO("[coop] %s's Revenge Request: no answer in %.0f s, we wait no longer",
+                     steam::persona(it->first).c_str(), kRevengeWait);
+            it = g_revenge_asks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return !g_revenge_asks.empty();
+}
+
 void invasion_won() {
     // Fallen already, with the report of it still to come this frame (send_death): that is the outcome. A fallen
     // invader who spectates a standing one wins with them; their held death then takes them home.
@@ -2013,6 +2120,7 @@ void finish(const std::wstring& why) {
     g_invade_won = false;
     g_invade_won_at = 0;
     g_won_host_seen = false;
+    g_revenge_asks.clear();
     g_invade_lost = false;
     g_team_fell = false;
     g_respawn_waiting = false;
@@ -4276,7 +4384,14 @@ void guest_tick() {
             if (g_invade && g_invade_won && g_invade_won_at > 0 && !world::local_dead()) {
                 const double since = now() - g_invade_won_at;
                 const bool reloading = g_won_host_seen && since >= 1.0 && !chr_of_peer(g_host);
-                if (since >= kWonLeaveAfter || reloading) {
+                if ((since >= kWonLeaveAfter || reloading) && revenge_hold()) {
+                    static double told = 0;
+                    if (now() - told >= 5.0) {
+                        told = now();
+                        LOG_INFO("[coop] The invasion was won: our trip home waits for %zu Revenge Request(s) naming us",
+                                 g_revenge_asks.size());
+                    }
+                } else if (since >= kWonLeaveAfter || reloading) {
                     g_invade_won_at = 0;
                     guest_go_home(L"", reloading ? "the invasion was won and the host's world is reloading"
                                                  : "the invasion was won: every co-op player of this world fell");
@@ -4454,6 +4569,7 @@ void send_info() {
     more3.bones = items::count(kHomewardBone);
     more4.disguised = me && !game::loading() && world::has_effect(me, kChameleonEffect) ? 1 : 0;
     more4.max_players = static_cast<uint8_t>(g_cfg.max_players);
+    more4.caps = kCapInvaderFriendlyFire;
     own_floor_id(&g_info_floor_map, &g_info_floor_index);
     more5.floor_map = g_info_floor_map;
     more5.floor_index = g_info_floor_index;
@@ -6171,6 +6287,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             InfoMore4 more4{};
             p->disguised = as(&more4) && more4.disguised != 0;
             if (as(&more4) && more4.max_players >= 4) p->max_players = more4.max_players;
+            p->caps = as(&more4) ? more4.caps : 0;
             InfoMore5 more5{};
             if (as(&more5)) {
                 p->floor_map = more5.floor_map;
@@ -6856,6 +6973,27 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             jolly::remote_praise(m.who, chr_of_peer(m.who), p ? shown_name(*p) : std::wstring());
             break;
         }
+        case kRevenge: {
+            RevengeMsg m{};
+            if (!as(&m) || !g_invade || g_role != Role::Guest) return;
+            const PeerInfo* by = find_peer(from);
+            if (!by || by->invader) return;
+            const std::string who = utf8(shown_name(*by));
+            if (m.state == kRevengeAsking) {
+                g_revenge_asks[from] = now();
+                LOG_INFO("[coop] %s's Revenge Request asks whether to indict us: a trip home waits for the answer "
+                         "(%.0f s at most)",
+                         who.c_str(), kRevengeWait);
+            } else if (m.state == kRevengeIndicted || m.state == kRevengeNotIndicted) {
+                g_revenge_asks.erase(from);
+                if (m.state == kRevengeIndicted) {
+                    indict::indicted_by(who);
+                } else {
+                    LOG_INFO("[coop] %s did not indict us", who.c_str());
+                }
+            }
+            break;
+        }
         case kGroupComing: {
             Simple m{};
             if (!as(&m) || g_role != Role::Guest || g_invade || from != g_host || g_step != Step::InWorld) return;
@@ -7438,6 +7576,7 @@ void update_remote_players() {
         if (m.peer) {
             rp.known = true;
             rp.invader = m.peer->invader;
+            rp.friendly_fire = (m.peer->caps & kCapInvaderFriendlyFire) != 0;
             rp.host = m.peer->id == g_host && g_role == Role::Guest;
             rp.map = m.peer->map;
             matched[m.chr] = m.peer->id;
@@ -8007,6 +8146,8 @@ void tick() {
         rules::set_peer_spots(spots);
     }
     lift_driver_tick();
+    revenge_tick();
+    friendly_fire_tick();
     // Jolly cooperation: our Praise the Sun goes to the co-op players (jolly.cpp).
     if (jolly::tick() && g_role != Role::None && g_lobby && !g_invade) {
         PraiseMsg m{};

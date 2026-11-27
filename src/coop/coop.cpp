@@ -18,6 +18,7 @@
 #include "handout.h"
 #include "hook.h"
 #include "items.h"
+#include "indict.h"
 #include "jolly.h"
 #include "knell.h"
 #include "log.h"
@@ -567,6 +568,7 @@ void coop_install(const CoopConfig& config) {
     g_miracle = coop::world::set_homeward_state_handler(&homeward_state);
     if (!coop::netrate::install()) LOG_ERROR("[coop] Network rate: some of NetworkTickRate's parts are not available");
     coop::vanillamp::install();
+    coop::indict::install();
     coop::netlog::install(g_cfg.network_event_log);
     coop::steam::set_link_unmodded(g_cfg.link_unmodded_games, &coop::netlog::link_count);
     coop::vagrants::install({g_cfg.vagrant_wanders, g_cfg.vagrant_stay, g_cfg.vagrant_pass_on_at_quit,

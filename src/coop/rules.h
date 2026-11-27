@@ -206,6 +206,7 @@ struct RemotePlayer {
     uint32_t chr = 0;
     bool known = false;    // matched to a session player
     bool invader = false;  // that player invades
+    bool friendly_fire = false;  // their game puts invaders on the invader team in each other's games (2.8.0)
     bool host = false;     // that player hosts (we are a guest)
     int map = -1;          // the map that player last reported standing in (-1 unknown)
 };

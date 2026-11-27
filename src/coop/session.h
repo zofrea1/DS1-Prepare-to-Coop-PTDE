@@ -86,6 +86,7 @@ struct PeerInfo {
     int floor_index = -1;
     double floor_at = 0;
     std::string mod;              // their Prepare to Co-op version, from their hello (a host's guests and invaders)
+    uint8_t caps = 0;             // what their game does (2.8.0, InfoMore4.caps; session.cpp kCap...), 0 older
 };
 
 void configure(const Config& cfg);

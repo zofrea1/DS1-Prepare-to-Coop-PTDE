@@ -2742,7 +2742,14 @@ void __stdcall hk_bonfire_kindle(int bonfire) {
 // (4 hollow). Remastered Seamless Co-op puts allies on 0xF ("allies hostile") or 0x12 ("teams") and invaders on
 // 0x10: Remastered has a second, more hostile relation table in which 0xF is hostile to every team. PTDE has
 // only the first table, where 0xF is friendly to players; its team hostile to everyone (players, enemies,
-// bosses and itself) is 13, and 16 (invaders) is hostile to players only, as in Remastered.
+// bosses and itself) is 13, and 16 (invaders) is hostile to players and to itself (and to 13 .. 18), the game's own
+// black phantoms 3 to players and to 13 .. 18 only.
+// Invaders in one world (2.8.0, the user's wish: a band of invaders must mind its swings): each invader's game used to
+// keep the others on the game's own team 3 and itself on 16, and the table has 3 -> 16 hostile but 16 -> 3 not, so one
+// game took the other invader for an enemy and the other for an ally: a backstab began and did no damage (2026-11-26,
+// a band of three). Now each invader's game puts the other invaders on 16 too, when their game does the same
+// (RemotePlayer::friendly_fire), and 16 harms 16 both ways in every game. Lock-on keeps them out (teams_neutral), as it
+// keeps allies out under the Ominous Tome's friendly fire: they are still one team.
 constexpr uint32_t kTeamType = 0x00E68C80;
 constexpr uint32_t kTeamOffset = 0x74;
 constexpr int kTeamEveryone = 13;
@@ -2769,7 +2776,9 @@ int wanted_team(uint32_t chr) {
     if (chr == game::player()) return g_state.invader ? kTeamInvader : -1;
     for (const auto& r : g_remote) {
         if (r.chr != chr || !r.known) continue;
-        if (g_state.invader) return -1;  // we invade: everyone else keeps a player team, hostile to ours
+        // We invade: the world's players keep a player team, hostile to ours; another invader shares ours (when their
+        // game does the same: see above).
+        if (g_state.invader) return r.invader && r.friendly_fire ? kTeamInvader : -1;
         if (r.invader) return kTeamInvader;
         // Allies hostile, or free for all: everyone fights everyone.
         if (g_state.world_rules == 1 || g_state.world_rules == 3) return kTeamEveryone;
@@ -2843,26 +2852,32 @@ void apply_teams() {
 // and so does free for all (world rules 3, 1.4.0): the same teams as friendly fire, with every ally to lock on to.
 bool friendly_fire_only() { return g_state.active && g_state.world_rules == 1; }
 
+// A character whose team the world rules or an invasion changed for fighting only: an ally under the Tome's friendly
+// fire, or another invader in our invader's game (2.8.0).
+bool fighting_only(uint32_t chr, int want) {
+    if (want == kTeamEveryone) return friendly_fire_only();
+    return want == kTeamInvader && g_state.invader && chr != game::player();
+}
+
 void __cdecl teams_neutral() {
     if (g_neutral++ != 0) return;
-    if (!friendly_fire_only()) return;
     for (const auto& [chr, saved] : g_team_saved) {
-        if (wanted_team(chr) == kTeamEveryone) write_team(chr, saved);
+        if (fighting_only(chr, wanted_team(chr))) write_team(chr, saved);
     }
 }
 
 void __cdecl teams_restore() {
     if (g_neutral <= 0 || --g_neutral != 0) return;
-    if (!friendly_fire_only()) return;
     for (const auto& [chr, saved] : g_team_saved) {
         const int want = wanted_team(chr);
-        if (want == kTeamEveryone) write_team(chr, want);
+        if (fighting_only(chr, want)) write_team(chr, want);
     }
 }
 
 // Lock-on (0xDBACD0, stdcall(LockTgtMan, dt, ?), called every frame at 0xE4025B and 0xE41BD9) keeps the
-// lockable points whose character is hostile to the player. Friendly fire (the Ominous Tome) lets allies hurt each
-// other but not lock on to each other, so the lock-on runs with the teams the game gave them.
+// lockable points whose character is hostile to the player. Friendly fire (the Ominous Tome, and invaders among
+// themselves since 2.8.0) lets allies hurt each other but not lock on to each other, so the lock-on runs with the
+// teams the game gave them.
 constexpr uint32_t kLockOn = 0x00DBACD0;
 constexpr uint32_t kLockOnSites[] = {0x00E4025B, 0x00E41BD9};
 

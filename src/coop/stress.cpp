@@ -18,6 +18,7 @@
 #include "handout.h"
 #include "handout_pair.h"
 #include "hook.h"
+#include "indict.h"
 #include "log.h"
 #include "netlog.h"
 #include "partylist.h"
@@ -49,6 +50,7 @@ constexpr uint32_t kPartyLeave = 0x00EA2A10;   // eax = handle, stdcall(party)
 volatile LONG g_want = -1;       // npcs N (-1: no request)
 volatile LONG g_perf_req = 0;    // perf S
 volatile LONG g_spread = 0;
+volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
 volatile LONG g_session_req = 0;  // coophost 1 / coopleave 2 (the hotkeys' calls, for a game not in front)      // npcs N R: the first ring's radius in tenths of a metre (0: 2.5 m)
 std::vector<uint32_t> g_mine;    // the handles we made phantoms of
 struct Pending {
@@ -669,6 +671,13 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "vagrant %d %d %s: in the log", index, wanders, kind[0] == 'h' ? "humanity" : "item");
         return true;
     }
+    if (std::strcmp(cmd, "revenge") == 0 || std::strcmp(cmd, "indicted") == 0) {
+        // revenge: the game's Revenge Request (Indictment) with our own character as a stand-in invader; indicted: what
+        // an indicted invader's game does (a sin point, "You were indicted").
+        InterlockedExchange(&g_indict_req, cmd[0] == 'r' ? 1 : 2);
+        std::snprintf(reply, size, "%s: next frame (see the log)", cmd);
+        return true;
+    }
     if (std::strcmp(cmd, "perf") == 0) {
         int s = 10;
         sscanf_s(line, "%*s %d", &s);
@@ -699,6 +708,13 @@ void tick() {
         if (now_s() >= g_perf_until) {
             g_perf_until = 0;
             perf_report();
+        }
+    }
+    if (const LONG r = InterlockedExchange(&g_indict_req, 0)) {
+        if (r == 1) {
+            indict::test_request();
+        } else {
+            indict::indicted_by("RemoteControl (test)");
         }
     }
     if (const LONG s = InterlockedExchange(&g_session_req, 0)) {

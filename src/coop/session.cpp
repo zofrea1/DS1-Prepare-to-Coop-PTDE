@@ -176,6 +176,7 @@ enum MsgType : uint8_t {
                          // you, then its answer (RevengeMsg; indict.cpp)
     kCurse = 56,         // 2.8.0, a Gravelord Servant in the session used an Eye of Death: guest or invader -> host,
                          // host -> all (CurseMsg): the host's world is cursed for its CurseMinutes
+    kLiftLever = 57,     // 2.8.0, invader -> all (LiftLeverMsg): it pulled a lever of a lift a co-op game calls for it
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -556,6 +557,11 @@ struct RevengeMsg {
     Header h;
     uint8_t state;  // RevengeState
 };
+// kLiftLever (2.8.0): the ObjAct id of the lever (rules.cpp kInvaderLevers).
+struct LiftLeverMsg {
+    Header h;
+    int32_t objact;
+};
 // kCurse (2.8.0): the Eye of Death, used in a session.
 struct CurseMsg {
     Header h;
@@ -645,7 +651,11 @@ constexpr const wchar_t* kMsgRewardBoss = L"Jolly co-operation! Reward: {}";
 constexpr const wchar_t* kMsgRewardLater = L"Reward (now that there is room): {}";
 constexpr const wchar_t* kMsgCurseBy = L"{} has cursed this world with the Eye of Death";
 constexpr const wchar_t* kMsgCurseFar = L"A Gravelord Servant has cursed your world";
-constexpr const wchar_t* kMsgCurseIndicted = L"Indicted by {}: your world is cursed";
+constexpr const wchar_t* kMsgCurseIndicted =
+    L"Indicted by {}: your world is cursed and must stay open to invaders for {} minutes";
+// Home after an indictment, when our world opens (shown three times, 4 s apart: flash).
+constexpr const wchar_t* kMsgIndictedHome =
+    L"You were indicted: your world is cursed and open to invaders for another {}";
 constexpr const wchar_t* kMsgCurseLasts = L"Black phantoms walk it for {} minutes";
 constexpr const wchar_t* kMsgCursePassed = L"The curse on your world has passed";
 constexpr const wchar_t* kMsgCurseOff = L"This world takes no curses";
@@ -673,7 +683,6 @@ constexpr const wchar_t* kMsgVengeance = L"{}, whose world your Eye of Death cur
 constexpr const wchar_t* kMsgCurseFarHost = L"A Gravelord Servant has cursed this world with the Eye of Death";
 constexpr const wchar_t* kMsgEyeNeedsOpen = L"Your world must be open to use the Eye of Death";
 constexpr const wchar_t* kMsgEyeMarked = L"The Eye of Death marks you: your world stays open to invaders for {} minutes";
-constexpr const wchar_t* kMsgIndictMarked = L"Indicted: your world must stay open to invaders for {} minutes";
 constexpr const wchar_t* kMsgStaysOpen = L"Your world must stay open to invaders for another {}";
 constexpr const wchar_t* kMsgForcedOpenNow = L"Your world is open to invaders: it must stay open for another {}";
 constexpr const wchar_t* kMsgForcedOver = L"Your world may be closed again";
@@ -1331,13 +1340,15 @@ std::string password_key(const std::string& password) {
     return hex64(h);
 }
 
-// The action box shows one line, and the longest of our own notices (kMsgHostLost) is 59 characters. A notice with a
-// player's name that would be longer is shown in its short form.
-constexpr size_t kNoticeMax = 59;
+// The longest line the action box is given in one piece. Up to 2.8.0 it was 59 (the box's one line, it was thought),
+// and longer notices came in pieces, some oddly short (an indictment's "Indicted by X:" alone); the box shows
+// longer lines whole (the Death Knell's 97-character price line always did: the user, 2026-11-27). Of our own
+// notices the longest is 116 characters with a 12-character name in it. A notice with a player's name that would
+// be longer is shown in its short form.
+constexpr size_t kNoticeMax = 120;
 
-// A longer line is cut at the box's edge (2026-11-25: "No world can take an invader right now: 1 invaded recently,
-// 1 on an older version" lost its end), so it is shown in pieces that fit, one after another: after its colon, then
-// after the last comma or space that fits.
+// A longer line is shown in pieces that fit, one after another: after its colon, then after the last comma or space
+// that fits.
 std::vector<std::wstring> box_pieces(std::wstring line) {
     std::vector<std::wstring> pieces;
     while (line.size() > kNoticeMax) {
@@ -1977,7 +1988,9 @@ void pay_owed(const wchar_t* text) {
         o.n -= given;
     }
     g_owed.erase(std::remove_if(g_owed.begin(), g_owed.end(), [](const Owed& o) { return o.n <= 0; }), g_owed.end());
-    if (!got.empty()) say(fmt(text, got));
+    // The game's own item pop-up (items::announce) shows what came; the message box only repeated it and hid the
+    // lines that matter, an indictment's among them (the user, 2026-11-27). The log keeps it.
+    if (!got.empty()) LOG_INFO("[coop] %s", utf8(fmt(text, got)).c_str());
     if (!g_owed.empty()) {
         g_owed_retry_at = now() + 30.0;
         LOG_INFO("[coop] Reward: the rest did not fit in the inventory; it is tried again in 30 s");
@@ -2068,9 +2081,10 @@ void medal_tick() {
     if (want <= 0) return;
     const int given = give_up_to(covenant::kSunlightMedal, want);
     items::announce(items::kGoodsCategory, covenant::kSunlightMedal, given);
-    if (given > 0) {
-        say(fmt(kMsgRewardBoss,
-                std::to_wstring(given + own) + L" " + covenant::item_name(covenant::kSunlightMedal, given + own)));
+    if (given > 0) {  // (the game's own pop-up shows the medals: logged only, as the other rewards)
+        LOG_INFO("[coop] %s", utf8(fmt(kMsgRewardBoss, std::to_wstring(given + own) + L" " +
+                                                         covenant::item_name(covenant::kSunlightMedal, given + own)))
+                                  .c_str());
     }
     if (given < want) {
         owe(covenant::kSunlightMedal, want - given);
@@ -2090,7 +2104,7 @@ void force_open(const wchar_t* line);
 void indicted(const std::wstring& by) {
     indict::indicted_by(utf8(by));
     curse_for(60.0 * kCurseMinutes, by, true);
-    force_open(kMsgIndictMarked);  // its time runs once we are home
+    force_open(nullptr);  // its time runs once we are home (curse_for's line says it)
 }
 
 // A curse another player lays on our own world, for SECONDS: a Gravelord Servant's Eye of Death (in the session,
@@ -2111,8 +2125,15 @@ void curse_for(double seconds, const std::wstring& by, bool indicted) {
              indicted ? "indicted by " : by.empty() ? "a Gravelord Servant's invitation over the game's links" :
                                                       "the Eye of Death of ",
              utf8(by).c_str(), running ? "; a curse was running already" : "");
-    say(indicted ? fmt(kMsgCurseIndicted, by) : by.empty() ? std::wstring(kMsgCurseFar) : fmt(kMsgCurseBy, by));
-    say(fmt(kMsgCurseLasts, std::to_wstring(static_cast<int>(seconds / 60.0 + 0.5))));
+    const std::wstring minutes = std::to_wstring(static_cast<int>(seconds / 60.0 + 0.5));
+    if (indicted) {
+        // One line for all of it (the curse and the forced opening, force_open says nothing more): up to 2.8.0's
+        // tests four boxes came at once, and the invasion's end hid them (the user, 2026-11-27).
+        say(fmt(fmt(kMsgCurseIndicted, by).c_str(), minutes));
+        return;
+    }
+    say(by.empty() ? std::wstring(kMsgCurseFar) : fmt(kMsgCurseBy, by));
+    say(fmt(kMsgCurseLasts, minutes));
 }
 
 std::wstring minutes_seconds(int s);  // below
@@ -2133,7 +2154,7 @@ void force_open(const wchar_t* line) {
         g_invade_open_at = 0;  // no InvasionCooldown while it must stay open
         publish_cooldown();
     }
-    say(fmt(line, std::to_wstring(static_cast<int>(kForcedOpen / 60.0))));
+    if (line) say(fmt(line, std::to_wstring(static_cast<int>(kForcedOpen / 60.0))));
     g_last_state = 0;
     penalties_save();
 }
@@ -2307,7 +2328,14 @@ void penalties_tick() {
         (opened_at == 0 || t - opened_at > 30.0)) {  // (again only after 30 s: a lobby Steam would not make)
         opened_at = t;
         LOG_INFO("[coop] Our world must stay open (%d s left): it opens", forced_left());
-        say(fmt(kMsgForcedOpenNow, minutes_seconds(forced_left())));
+        // Shown three times, 4 s apart, the first time it opens for this penalty (again after we were away), so it
+        // is not lost among the game's own messages as we come home.
+        static double flashed_for = 0;
+        if (g_forced_until != flashed_for) {
+            flashed_for = g_forced_until;
+            const std::wstring left = minutes_seconds(forced_left());
+            flash(g_indict_until > t ? fmt(kMsgIndictedHome, left) : fmt(kMsgForcedOpenNow, left));
+        }
         g_open_quiet = true;
         host();
     }
@@ -7946,6 +7974,13 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             jolly::remote_praise(m.who, chr_of_peer(m.who), p ? shown_name(*p) : std::wstring());
             break;
         }
+        case kLiftLever: {
+            LiftLeverMsg m{};
+            if (!as(&m) || g_invade || !peer_is_invader(from)) return;
+            LOG_INFO("[coop] %s pulled lever %d", steam::persona(from).c_str(), static_cast<int>(m.objact));
+            rules::invader_pulled_lever(m.objact);
+            break;
+        }
         case kRevenge: {
             RevengeMsg m{};
             if (!as(&m) || !g_invade || g_role != Role::Guest) return;
@@ -8920,12 +8955,22 @@ void cutscene_tick() {
     }
 }
 
+// rules.cpp: our player (an invader) pulled a lever of a lift a co-op game calls for us.
+void send_lift_lever(int objact) {
+    if (!g_invade || g_role != Role::Guest) return;
+    LiftLeverMsg m{};
+    fill_header(&m, kLiftLever);
+    m.objact = objact;
+    broadcast(m);
+}
+
 void set_callbacks() {
     if (g_callbacks_set) return;
     g_callbacks_set = true;
     world::set_rest_handler(&send_rest);
     world::set_death_handler(&send_death);
     rules::set_flag_listener(&queue_flag);
+    rules::set_lever_listener(&send_lift_lever);
     world::set_boss_souls_listener(&send_boss_souls);
     rules::set_bonfire_warp_listener(&send_bonfire_warp);
     rules::set_bonfire_lit_listener(&send_bonfire_lit);

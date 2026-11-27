@@ -230,6 +230,10 @@ struct InvaderLift {
 };
 const InvaderLift* invader_lifts(size_t* n);
 void set_invader_lift_caller(int event, bool ours);
+// An invader's game: its player pulled a lever of such a lift (ObjAct id), for the session to pass on. The co-op game
+// that calls the lift: an invader pulled that lever (the message from their game).
+void set_lever_listener(void (*fn)(int objact));
+void invader_pulled_lever(int objact);
 void set_lift_driver(bool someone, bool ours, uint32_t chr, const std::string& who);
 
 // Where the other session players stand, as their own games last reported it (alive, heard from lately).

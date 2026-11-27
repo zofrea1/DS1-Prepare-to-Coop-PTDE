@@ -3143,6 +3143,24 @@ constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 1
 // every game, the invader's included, as the co-op players' runs of a lift always did. An invader's own game calls the
 // lift itself only while no co-op player is in either map (nobody whose lift could disagree with its own).
 const InvaderLift kInvaderLifts[] = {{11020301, 0x0A020000, 0x0A010000}, {11600200, 0x10000000, 0x0A020000}};
+// The levers that call New Londo's lift (11600200's "IF ObjAct Executed": Firelink's 11020202, New Londo's 11600203).
+// That test (EcTestObjActExecuted, vtable 0x11DE238, slot 1 = 0xBB2D80, thiscall(cond, dt, event), ret 8; +0x18 the
+// ObjAct id) passes the frame our own player executes it: [0x137D790]+0x230 holds the id and +0x22C is 0 (0xE8FAF0,
+// 0xE8FC26; -1 again once the frame is over, 0xD69880). Another player's pull never goes through there: an invader
+// pulled Firelink's lever in a host's world (the user's Deck, 2026-11-27), the lever was used up in the host's game,
+// and its lift event never saw it ("The contraption does not move" for the invader, the lever dead for the host).
+// So an invader's game tells the session when its player pulls one (session.cpp kLiftLever), and the co-op game that
+// calls the lift for the invaders passes the lever's test once, as if its own player had pulled it.
+struct InvaderLever {
+    int objact;
+    int event;
+};
+constexpr InvaderLever kInvaderLevers[] = {{11020202, 11600200}, {11600203, 11600200}};
+constexpr uint32_t kObjActRecordVar = 0x0137D790;  // +0x22C 0: executed by our player this frame; +0x230 the id
+constexpr uint32_t kObjActTestVtable = 0x011DE238;
+constexpr uint32_t kObjActTest = 0x00BB2D80;
+void (*g_lever_listener)(int objact) = nullptr;
+std::map<int, double> g_lever_pending;  // ObjAct id -> when an invader pulled it (the co-op game that calls the lift)
 std::set<int> g_invader_lift_ours;  // the lifts this co-op game calls for the invaders
 
 const InvaderLift* invader_lift(int id) {
@@ -3183,8 +3201,35 @@ void __fastcall hk_multiplay_test(uint8_t* cond, void* edx, float dt, uint8_t* e
     if (event) read32(reinterpret_cast<uint32_t>(event) + kEventId, &id);
     const int eid = static_cast<int>(id);
     if (!seamless_rules()) {
+        // New Londo's lift has a companion event (11600250) that shows "The contraption does not move" (10010170) to
+        // a player in multiplayer standing in its call areas; the co-op games fail its multiplayer tests
+        // (kEventsNoMultiplay), and an invader's game now does too: the invader saw it on stepping onto the lift
+        // that a co-op game then moved for them (the user's test, 2026-11-27).
+        if (g_state.invader && !g_state.leaving && eid == 11600250) {
+            cond[8] &= 0xFE;
+            return;
+        }
         const InvaderLift* lift = invader_lift(eid);
         if (!g_state.invader || g_state.leaving || !lift) return;
+        // Our player pulled one of this lift's levers this frame: the session is told (the co-op game that calls the
+        // lift for us moves it; our own copy follows its run).
+        {
+            uint32_t rec = 0, who = 1, objact = 0;
+            if (read32(kObjActRecordVar, &rec) && rec && read32(rec + 0x22C, &who) && who == 0 &&
+                read32(rec + 0x230, &objact)) {
+                for (const InvaderLever& lv : kInvaderLevers) {
+                    if (lv.event != eid || lv.objact != static_cast<int>(objact)) continue;
+                    static double told_at = 0;
+                    static int told_id = 0;
+                    if (lv.objact != told_id || seconds() - told_at > 2.0) {
+                        told_id = lv.objact;
+                        told_at = seconds();
+                        LOG_INFO("[coop] Lift %d: we pulled its lever %d: the session is told", eid, lv.objact);
+                        if (g_lever_listener) g_lever_listener(lv.objact);
+                    }
+                }
+            }
+        }
         // A co-op player near the lift calls it for us (their game sees us in its call area): our own copy follows
         // their runs, as it always followed the co-op players' trips.
         const bool coop_near = coop_player_at_lift(*lift);
@@ -3817,6 +3862,26 @@ void invader_lift_test(uint8_t* cond, uint8_t* event) {
         }
         return;
     }
+}
+
+void __fastcall hk_objact_test(uint8_t* cond, void* edx, float dt, uint8_t* event) {
+    using TestFn = void(__fastcall*)(uint8_t*, void*, float, uint8_t*);
+    reinterpret_cast<TestFn>(kObjActTest)(cond, edx, dt, event);
+    if (!cond || !event || (cond[8] & 1) || g_lever_pending.empty() || g_state.invader || !lift_rules()) return;
+    const int objact = *reinterpret_cast<int32_t*>(cond + 0x18);
+    const auto it = g_lever_pending.find(objact);
+    if (it == g_lever_pending.end()) return;
+    if (seconds() - it->second > 3.0) {
+        g_lever_pending.erase(it);
+        return;
+    }
+    uint32_t id = 0;
+    if (!read32(reinterpret_cast<uint32_t>(event) + kEventId, &id) || !g_invader_lift_ours.count(static_cast<int>(id))) {
+        return;
+    }
+    cond[8] |= 1;
+    g_lever_pending.erase(it);
+    LOG_INFO("[coop] Lift %d: an invader pulled its lever %d: our game calls it for them", static_cast<int>(id), objact);
 }
 
 void __fastcall hk_region_side_test(uint8_t* cond, void* edx, float dt, uint8_t* event) {
@@ -7631,6 +7696,8 @@ int install() {
     failed += install_one("one game moves the Demon Ruins lift",
                           swap_pointer(kRegionSideVtable + 4, kRegionSideTest,
                                        reinterpret_cast<void*>(&hk_region_side_test)));
+    failed += install_one("a lift's lever an invader pulled",
+                          swap_pointer(kObjActTestVtable + 4, kObjActTest, reinterpret_cast<void*>(&hk_objact_test)));
     failed += install_one("random picks of another game's runs",
                           redirect_call(kRandomFlagSite, kRandomFlag, reinterpret_cast<void*>(&hk_random_flag)));
     for (uint32_t site : kAnimWaitSites) {
@@ -7850,6 +7917,21 @@ uint32_t driven_lift_map() { return kDrivenLiftMap; }
 const InvaderLift* invader_lifts(size_t* n) {
     *n = sizeof(kInvaderLifts) / sizeof(kInvaderLifts[0]);
     return kInvaderLifts;
+}
+
+void set_lever_listener(void (*fn)(int objact)) { g_lever_listener = fn; }
+
+void invader_pulled_lever(int objact) {
+    for (const InvaderLever& lv : kInvaderLevers) {
+        if (lv.objact != objact) continue;
+        if (!g_invader_lift_ours.count(lv.event)) {
+            LOG_INFO("[coop] Lift %d: an invader pulled its lever %d; another co-op game calls it for them", lv.event,
+                     objact);
+            return;
+        }
+        g_lever_pending[objact] = seconds();
+        return;
+    }
 }
 
 void set_invader_lift_caller(int event, bool ours) {

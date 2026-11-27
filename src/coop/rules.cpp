@@ -3515,7 +3515,22 @@ void __fastcall hk_event_sync(uint8_t* ev, void* edx, uint32_t conn, uint32_t ty
     uint32_t pc = 0, who = 0, seq = 0;
     const bool saved = ev && read32(e + 0x20, &pc) && pc && read32(e + 0x44, &who) && read32(e + 0x38, &seq);
     const uint16_t at = saved ? *ptr<uint16_t>(pc) : 0;
+    uint32_t wait_before = 0;
+    if (ev) read32(e + 0x34, &wait_before);
     reinterpret_cast<EventSyncFn>(g_event_sync_orig)(ev, edx, conn, type, data, size);
+    // An invader's game and a lift it may call (2.8.0): what came of each run of it (the co-op game that calls it
+    // for us sends its runs; up to 30 lines).
+    if (saved && g_state.invader && invader_lift(*ptr<int>(e + 0x28))) {
+        static int lines = 0;
+        uint32_t sent_wait = 0, word = 0;
+        if (size >= 4 && data) read32(data, &sent_wait);
+        if (size >= 8 && data) read32(data + 4, &word);
+        if (++lines <= 30) {
+            LOG_INFO("[coop] Lift %d: a run came (type %u, size %u, its wait %u, groups %04X; ours was at wait %u, now %u; "
+                     "word %04X -> %04X, player %d)", *ptr<int>(e + 0x28), type & 0xFFFF, size, sent_wait, word & 0xFFFF,
+                     wait_before, *ptr<uint32_t>(e + 0x34), at, *ptr<uint16_t>(pc), *ptr<int>(e + 0x44));
+        }
+    }
     if (!saved || !g_world_events || !seamless_rules()) return;
     const int by = *ptr<int>(e + 0x44);
     if (by < 10001 || by > 10010) return;
@@ -3751,11 +3766,30 @@ void hand_held_run(uint32_t ev, int id) {
     g_lift_held = {};
 }
 
+// The entity id (10001 ..) by which the game's area tests find another player's character: 10001 + chr+0x410, checked
+// with the game's own lookup (0xD6C360), else the id the lookup gives it; 0 none.
+int player_entity(uint32_t chr) {
+    uint32_t slot = 0;
+    if (read32(chr + 0x410, &slot) && slot < 64 && chr_by_entity(10001 + static_cast<int>(slot)) == chr) {
+        return 10001 + static_cast<int>(slot);
+    }
+    for (int e = 10001; e <= 10010; ++e) {
+        if (chr_by_entity(e) == chr) return e;
+    }
+    return 0;
+}
+
 // This co-op game calls a cross-map lift for the invaders (kInvaderLifts): an invader standing in one of its call
-// areas passes the test as our own player would, and our run then reaches every game.
+// areas passes the test as our own player would, and our run then reaches every game. After a trip the lift waits for
+// "the player" to be off its two cages ("Outside Area" tests) before it listens again; here that is our player, who is
+// not the rider, so an invader standing on the cage that brought them called it straight back (the two-PC test,
+// 2026-11-27 18:12: up with the invader, and 19 s later down again without them in our game). Those tests wait for
+// every invader to be off as well.
 void invader_lift_test(uint8_t* cond, uint8_t* event) {
-    if (g_invader_lift_ours.empty() || (cond[8] & 1) || g_state.invader) return;
-    if (cond[0x18] != 0 || cond[0x19] != 1 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000) return;
+    if (g_invader_lift_ours.empty() || g_state.invader) return;
+    if (cond[0x18] != 0 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000) return;
+    const bool inside_test = cond[0x19] == 1;
+    if (cond[0x19] > 1 || (inside_test ? (cond[8] & 1) != 0 : (cond[8] & 1) == 0)) return;
     uint32_t id = 0;
     if (!read32(reinterpret_cast<uint32_t>(event) + kEventId, &id) || !g_invader_lift_ours.count(static_cast<int>(id))) {
         return;
@@ -3763,11 +3797,14 @@ void invader_lift_test(uint8_t* cond, uint8_t* event) {
     const int area = *reinterpret_cast<int32_t*>(cond + 0x20);
     for (const RemotePlayer& r : g_remote) {
         if (!r.known || !r.invader || !r.chr) continue;
-        uint32_t slot = 0, hp = 0;
-        if (!read32(r.chr + 0x410, &slot) || slot >= 64 || !read32(r.chr + 0x2D4, &hp) || static_cast<int>(hp) <= 0) {
-            continue;
+        uint32_t hp = 0;
+        if (!read32(r.chr + 0x2D4, &hp) || static_cast<int>(hp) <= 0) continue;
+        const int pe = player_entity(r.chr);
+        if (!pe || !chr_in_region(pe, area)) continue;
+        if (!inside_test) {
+            cond[8] &= 0xFE;  // an invader is still on it: not yet
+            return;
         }
-        if (!chr_in_region(10001 + static_cast<int>(slot), area)) continue;
         cond[8] |= 1;
         static ULONGLONG last = 0;
         static int last_area = 0;

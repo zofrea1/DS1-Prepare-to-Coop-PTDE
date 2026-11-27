@@ -1,0 +1,34 @@
+// Version resource of PTC-Achievements.exe (build.bat compiles this from the repository root).
+#include <winver.h>
+#include "version.h"
+#include "ptc_build.h"  // build\obj: PTC_VERSION_NUMS from version.h
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PTC_VERSION_NUMS
+PRODUCTVERSION PTC_VERSION_NUMS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "zofrea1"
+            VALUE "FileDescription", "Prepare to Co-op Edition: Dark Souls' Steam achievements helper"
+            VALUE "FileVersion", PREPARE_TO_COOP_VERSION
+            VALUE "InternalName", "PTC-Achievements"
+            VALUE "LegalCopyright", "Copyright (C) 2026 zofrea1. GPL-3.0-or-later."
+            VALUE "OriginalFilename", "PTC-Achievements.exe"
+            VALUE "ProductName", "Prepare to Co-op Edition"
+            VALUE "ProductVersion", PREPARE_TO_COOP_VERSION
+            VALUE "Comments", "Started by the game's xinput1_3.dll. Open source: https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

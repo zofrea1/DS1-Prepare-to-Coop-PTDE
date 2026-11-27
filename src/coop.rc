@@ -1,4 +1,39 @@
 // Resources of Prepare to Co-op's xinput1_3.dll. build.bat compiles this from the repository root.
+#include <winver.h>
+#include "version.h"
+#include "ptc_build.h"  // build\obj: PTC_VERSION_NUMS from version.h, PTC_COMMIT
 
 // The Prepare to Co-op title movie (src/title.cpp), made by tools/build_title_movie.bat.
 101 RCDATA "assets\\PrepareToCoop-Title.wmv"
+
+// What the file is (up to 2.7.1 the DLL had no version resource at all, one more thing malware scanners'
+// machine learning weighs against an unknown file).
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PTC_VERSION_NUMS
+PRODUCTVERSION PTC_VERSION_NUMS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "zofrea1"
+            VALUE "FileDescription", "Prepare to Co-op Edition for Dark Souls: Prepare to Die Edition (loads as xinput1_3.dll)"
+            VALUE "FileVersion", PREPARE_TO_COOP_VERSION
+            VALUE "InternalName", "Prepare-to-Coop"
+            VALUE "LegalCopyright", "Copyright (C) 2026 zofrea1. GPL-3.0-or-later."
+            VALUE "OriginalFilename", "xinput1_3.dll"
+            VALUE "ProductName", "Prepare to Co-op Edition"
+            VALUE "ProductVersion", PREPARE_TO_COOP_VERSION
+            VALUE "Comments", "Open source: https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

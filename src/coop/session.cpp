@@ -8700,6 +8700,40 @@ void lift_driver_tick() {
         }
     }
     rules::set_lift_driver(someone, ours, someone && !ours ? chr_of_peer(best) : 0, who);
+
+    // The lifts an invader may call (rules.cpp kInvaderLifts): of the co-op players standing in either of a lift's
+    // maps, the host first, else the guest of the lowest id, calls it for the invaders. Every co-op game picks the
+    // same one from the same reports; an invader's game picks none.
+    size_t n = 0;
+    const rules::InvaderLift* lifts = rules::invader_lifts(&n);
+    const bool coop_game = (g_role == Role::Host && g_step == Step::Hosting) ||
+                           (g_role == Role::Guest && !g_invade && g_step == Step::InWorld);
+    const std::vector<party::Remote> members = party::remotes();
+    for (size_t i = 0; i < n; ++i) {
+        const rules::InvaderLift& l = lifts[i];
+        auto at_lift = [&l](int m) {
+            const uint32_t mm = static_cast<uint32_t>(m) & 0xFFFF0000u;
+            return m != -1 && (mm == l.map || mm == l.other_map);
+        };
+        bool any = false;
+        uint64_t pick = 0;
+        int pick_rank = 0;
+        auto take = [&](uint64_t id, int rank) {
+            if (!any || rank < pick_rank || (rank == pick_rank && id < pick)) {
+                any = true;
+                pick_rank = rank;
+                pick = id;
+            }
+        };
+        if (coop_game && !game::loading()) {
+            if (at_lift(game::map_id())) take(self, g_role == Role::Host ? 0 : 1);
+            for (const auto& p : g_peers) {
+                if (p.id == self || !at_lift(p.map) || !coop_member(p, members)) continue;
+                take(p.id, g_role == Role::Guest && p.id == g_host ? 0 : 1);
+            }
+        }
+        rules::set_invader_lift_caller(l.event, any && pick == self);
+    }
 }
 
 // Diagnostic for animation sync (bonfire rests not seen by the others): our animations and whether an override

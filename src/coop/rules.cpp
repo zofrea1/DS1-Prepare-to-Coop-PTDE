@@ -3129,15 +3129,41 @@ constexpr int kEventsNoMultiplay[] = {11005844, 11015846, 11105846, 11205846, 11
                                       11605846, 11600250, 11705846, 11810150};
 // These act as in single player (lifts and warps the game keeps from multiplayer, e.g. 11020301, 11600200).
 constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 11510230, 11600200};
-// The lifts an invader's game runs as a co-op player's does (2.8.0). An invader's game keeps the vanilla answers
-// (seamless_rules), and these two lifts start only for "single player": an invader could ride them but never call
-// them, and waited at Firelink's for the party to send it down (the Deck, 2026-11-27). Of the lifts in the maps'
-// scripts (an object moved between three or more positions, or two with a player's area), only these two test the
-// session: the Demon Ruins', Sen's Fortress's and New Londo's other lifts test nothing, and the blades of the
-// Darkmoon, co-op players by these rules, pass these as every co-op player does. A run of the invader's game reaches
-// the others as any player's run of a lift does (hk_event_sync, kCrossLifts), so the lift moves in every game.
-// Firelink's up to the Undead Parish (m10_02, areas 1022000-1022003) and New Londo's up to Firelink (m16_00).
-constexpr int kInvaderLifts[] = {11020301, 11600200};
+// The lifts an invader may call (2.8.0). An invader's game keeps the vanilla answers (seamless_rules), and these two
+// lifts start only for "single player": an invader could ride them but never call them, and waited at Firelink's for
+// the party to send it down (the Deck, 2026-11-27). Of the lifts in the maps' scripts (an object moved between three
+// or more positions, or two with a player's area), only these two test the session: the Demon Ruins', Sen's
+// Fortress's and New Londo's other lifts test nothing, and the blades of the Darkmoon, co-op players by these rules,
+// pass these as every co-op player does. Firelink's up to the Undead Parish (m10_02, areas 1022000-1022003, flag
+// 11020302) and New Londo's up to Firelink (m16_00, flag 11600201); each has its other end in another map.
+// An invader's run of a map event never reaches the co-op games (an invader's game is a client to them; cov20's test:
+// the lift went in the invader's game alone). So a co-op game calls it for the invader: one co-op game standing in
+// either of the lift's maps (session.cpp picks it: the host there, else the guest of the lowest id) passes the lift's
+// "player in the call area" tests (EcTestRegionSide) for an invader standing in that area too, and its run reaches
+// every game, the invader's included, as the co-op players' runs of a lift always did. An invader's own game calls the
+// lift itself only while no co-op player is in either map (nobody whose lift could disagree with its own).
+const InvaderLift kInvaderLifts[] = {{11020301, 0x0A020000, 0x0A010000}, {11600200, 0x10000000, 0x0A020000}};
+std::set<int> g_invader_lift_ours;  // the lifts this co-op game calls for the invaders
+
+const InvaderLift* invader_lift(int id) {
+    for (const InvaderLift& l : kInvaderLifts) {
+        if (l.event == id) return &l;
+    }
+    return nullptr;
+}
+
+bool in_lift_maps(const InvaderLift& l, int map) {
+    const uint32_t m = static_cast<uint32_t>(map) & 0xFFFF0000u;
+    return map != -1 && (m == l.map || m == l.other_map);
+}
+
+// A co-op player of the session stands in either of the lift's maps (as their game last reported it).
+bool coop_player_at_lift(const InvaderLift& l) {
+    for (const RemotePlayer& r : g_remote) {
+        if (r.known && !r.invader && in_lift_maps(l, r.map)) return true;
+    }
+    return false;
+}
 bool g_world_events = true;
 using MultiplayTestFn = void(__fastcall*)(uint8_t*, void*, float, uint8_t*);
 MultiplayTestFn g_multiplay_orig = nullptr;
@@ -3157,12 +3183,20 @@ void __fastcall hk_multiplay_test(uint8_t* cond, void* edx, float dt, uint8_t* e
     if (event) read32(reinterpret_cast<uint32_t>(event) + kEventId, &id);
     const int eid = static_cast<int>(id);
     if (!seamless_rules()) {
-        if (!g_state.invader || g_state.leaving || !in_list(kInvaderLifts, eid)) return;
-        static std::set<int> told;
-        if (told.size() < 8 && told.insert(eid).second) {
-            LOG_INFO("[coop] Lift %d: an invader's game answers its session test as a co-op player's (it may call "
-                     "the lift)", eid);
+        const InvaderLift* lift = invader_lift(eid);
+        if (!g_state.invader || g_state.leaving || !lift) return;
+        // A co-op player near the lift calls it for us (their game sees us in its call area): our own copy follows
+        // their runs, as it always followed the co-op players' trips.
+        const bool coop_near = coop_player_at_lift(*lift);
+        static std::map<int, int> told;  // event -> 1 calls itself, 2 through a co-op game
+        const int how = coop_near ? 2 : 1;
+        if (told.size() < 8 && told[eid] != how) {
+            told[eid] = how;
+            LOG_INFO("[coop] Lift %d: %s", eid,
+                     coop_near ? "a co-op player is in its maps: their game calls it for us"
+                          : "no co-op player in its maps: our game calls it itself");
         }
+        if (coop_near) return;
     }
     bool pass;
     if (in_list(kEventsNoMultiplay, eid)) {
@@ -3717,9 +3751,41 @@ void hand_held_run(uint32_t ev, int id) {
     g_lift_held = {};
 }
 
+// This co-op game calls a cross-map lift for the invaders (kInvaderLifts): an invader standing in one of its call
+// areas passes the test as our own player would, and our run then reaches every game.
+void invader_lift_test(uint8_t* cond, uint8_t* event) {
+    if (g_invader_lift_ours.empty() || (cond[8] & 1) || g_state.invader) return;
+    if (cond[0x18] != 0 || cond[0x19] != 1 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000) return;
+    uint32_t id = 0;
+    if (!read32(reinterpret_cast<uint32_t>(event) + kEventId, &id) || !g_invader_lift_ours.count(static_cast<int>(id))) {
+        return;
+    }
+    const int area = *reinterpret_cast<int32_t*>(cond + 0x20);
+    for (const RemotePlayer& r : g_remote) {
+        if (!r.known || !r.invader || !r.chr) continue;
+        uint32_t slot = 0, hp = 0;
+        if (!read32(r.chr + 0x410, &slot) || slot >= 64 || !read32(r.chr + 0x2D4, &hp) || static_cast<int>(hp) <= 0) {
+            continue;
+        }
+        if (!chr_in_region(10001 + static_cast<int>(slot), area)) continue;
+        cond[8] |= 1;
+        static ULONGLONG last = 0;
+        static int last_area = 0;
+        const ULONGLONG t = GetTickCount64();
+        if (area != last_area || t - last > 10000) {
+            last = t;
+            last_area = area;
+            LOG_INFO("[coop] Lift %d: an invader stands in its call area %d: our game calls it for them",
+                     static_cast<int>(id), area);
+        }
+        return;
+    }
+}
+
 void __fastcall hk_region_side_test(uint8_t* cond, void* edx, float dt, uint8_t* event) {
     using TestFn = void(__fastcall*)(uint8_t*, void*, float, uint8_t*);
     reinterpret_cast<TestFn>(kRegionSideTest)(cond, edx, dt, event);
+    if (cond && event && lift_rules()) invader_lift_test(cond, event);
     if (!g_lift_someone || !cond || !event || !lift_rules()) return;
     if (cond[0x18] != 0 || cond[0x19] != 1 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000) return;
     const uint32_t ev = reinterpret_cast<uint32_t>(event);
@@ -7743,6 +7809,23 @@ bool set_player_chr_type(int chr_type) {
 void set_remote_players(const std::vector<RemotePlayer>& players) { g_remote = players; }
 
 uint32_t driven_lift_map() { return kDrivenLiftMap; }
+
+const InvaderLift* invader_lifts(size_t* n) {
+    *n = sizeof(kInvaderLifts) / sizeof(kInvaderLifts[0]);
+    return kInvaderLifts;
+}
+
+void set_invader_lift_caller(int event, bool ours) {
+    if (ours == (g_invader_lift_ours.count(event) != 0)) return;
+    if (ours) {
+        g_invader_lift_ours.insert(event);
+    } else {
+        g_invader_lift_ours.erase(event);
+    }
+    LOG_INFO("[coop] Lift %d: %s", event,
+             ours ? "our game calls it for the invaders (the co-op player nearest the head of the session in its maps)"
+                  : "our game no longer calls it for the invaders");
+}
 
 void set_lift_driver(bool someone, bool ours, uint32_t chr, const std::string& who) {
     if (!someone) ours = false;

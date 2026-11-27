@@ -221,6 +221,15 @@ bool set_player_chr_type(int chr_type);
 // player is there; `ours`: it is this game; `chr`: that player's character here when it is another game's (0 none
 // yet); `who`: their name, for the log.
 uint32_t driven_lift_map();  // the lift's map (the map id's high 16 bits)
+// The lifts between two maps an invader may call (2.8.0; rules.cpp kInvaderLifts): its event, its own map and the map
+// of its other end. session.cpp picks the one co-op game that calls each for the invaders standing in its call areas.
+struct InvaderLift {
+    int event;
+    uint32_t map;
+    uint32_t other_map;
+};
+const InvaderLift* invader_lifts(size_t* n);
+void set_invader_lift_caller(int event, bool ours);
 void set_lift_driver(bool someone, bool ours, uint32_t chr, const std::string& who);
 
 // Where the other session players stand, as their own games last reported it (alive, heard from lately).

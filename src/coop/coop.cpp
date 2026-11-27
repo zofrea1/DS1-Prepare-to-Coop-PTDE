@@ -214,8 +214,7 @@ bool use_item(int32_t id) {
         }
         case 109:
             // The Eye of Death (2.8.0): in a session it curses the session's world for everyone, for the host's
-            // CurseMinutes. Out of one the game's own use goes on (it sends the curse to the games ours is linked
-            // with; theirs, with Prepare to Co-op, are cursed for their own CurseMinutes).
+            // CurseMinutes; out of one, up to three other worlds, each for its own CurseMinutes (session.cpp).
             return session::gravelord_curse();
         case 330:
             // In a session the bone takes everyone to the host's last bonfire (session tick), whoever used it.

@@ -98,8 +98,9 @@ struct PeerInfo {
 };
 
 void configure(const Config& cfg);
-// 2.8.0, covenants. The Eye of Death, used in a session by a Gravelord Servant: the session's world is cursed for
-// the host's CurseMinutes (one eye is taken). False: not in a session (the game's own use goes on).
+// 2.8.0, covenants. The Eye of Death of a Gravelord Servant (one eye is taken). In a session: the session's world is
+// cursed for the host's CurseMinutes. Out of one: up to three other worlds that take curses are, each for its own
+// CurseMinutes (a knock on each; the eye is kept when none was cursed). False: the game's own use goes on.
 bool gravelord_curse();
 // 2.8.0: looks for a world under invasion that takes blades of the Darkmoon and goes to its aid (the Blue Eye Orb).
 void protect();
@@ -111,6 +112,7 @@ void gravelord_invitation();
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);
 void test_curse(int seconds);
+void test_indicted();  // as if a co-op player we killed had indicted us
 void test_invader(bool on);
 void test_invade(const char* host);  // an invasion that only takes a world whose host's name holds HOST ("": any)  // the host counts an invader that is not there (the blades of the Darkmoon's test)
 // FPS Unlock Settings changed an option (any thread): taken over on the next tick. The overhead display applies at

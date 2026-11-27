@@ -797,7 +797,7 @@ void tick() {
         if (r == 1) {
             indict::test_request();
         } else {
-            indict::indicted_by("RemoteControl (test)");
+            session::test_indicted();
         }
     }
     if (const LONG s = InterlockedExchange(&g_session_req, 0)) {

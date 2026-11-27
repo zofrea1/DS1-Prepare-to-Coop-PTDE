@@ -640,6 +640,12 @@ constexpr const wchar_t* kMsgCurseIndicted = L"Indicted by {}: your world is cur
 constexpr const wchar_t* kMsgCurseLasts = L"Black phantoms walk it for {} minutes";
 constexpr const wchar_t* kMsgCursePassed = L"The curse on your world has passed";
 constexpr const wchar_t* kMsgCurseOff = L"This world takes no curses";
+constexpr const wchar_t* kMsgEyeSeeks = L"The Eye of Death seeks out other worlds...";
+constexpr const wchar_t* kMsgEyeNone = L"The Eye of Death found no world to curse";
+constexpr const wchar_t* kMsgEyeCursed = L"The Eye of Death has cursed {} world(s)";
+constexpr const wchar_t* kMsgEyeBusy = L"The Eye of Death is still seeking";
+constexpr const wchar_t* kMsgGravelordFound = L"The Gravelord Servant who cursed you is found";
+constexpr const wchar_t* kMsgGravelordSlain = L"The Gravelord Servant is defeated";
 constexpr const wchar_t* kMsgBladeSearch = L"Seeking a world under invasion...";
 constexpr const wchar_t* kMsgBladeNone = L"No world calls for a blade of the Darkmoon";
 constexpr const wchar_t* kMsgBladeCalled = L"A world under invasion calls for a blade of the Darkmoon";
@@ -1044,7 +1050,25 @@ constexpr double kMedalWait = 8.0;
 // by whom. The Cursed Pendant's own (g_own_curse) is apart and outlasts it.
 double g_curse_until = 0;
 std::atomic<int> g_nito_seen{0};    // Gravelord invitations that came over the game's links (netlog.cpp)
-double g_nito_quiet_until = 0;      // ... and until when further ones start no new curse
+double g_nito_quiet_until = 0;      // ... and until when further ones (or a far Gravelord's knock) start no new curse
+uint64_t g_curse_by = 0;            // the Gravelord Servant who laid the curse that is running (0: nobody we know)
+// The Eye of Death out of a session (2.8.0): the Gravelord's game knocks on up to kCurseWorlds worlds that take
+// curses ("ptdesc_curse"), one after the other: it enters the world's lobby, sends the host a kCurse, waits for the
+// host's answer (the curse's minutes) and leaves again.
+struct CurseKnock {
+    bool searching = false;
+    bool joining = false;
+    std::vector<uint64_t> worlds;  // lobbies still to knock on
+    uint64_t lobby = 0;            // the one we are in
+    uint64_t owner = 0;
+    double since = 0;
+    bool answered = false;
+    int tried = 0, cursed = 0;
+};
+CurseKnock g_knock;
+int g_knock_gen = 0;
+constexpr size_t kCurseWorlds = 3;
+constexpr double kCurseKnockWait = 5.0;
 // When the last Humanity was added to it. Several invaders of one team lose together, each death message a moment after
 // the other: the host's two came 0.2 s apart and gave two rewards of one, each with its own item window and line, the
 // second over the first, so the host saw "Reward: 1 Humanity" for the two (2026-11-07 14:40:43). They are given as one
@@ -1768,6 +1792,12 @@ void invasion_won() {
     g_invade_won = true;
     g_invade_won_at = now();
     g_won_host_seen = g_host && chr_of_peer(g_host) != 0;
+    // "Disasters are gone after the defeat of the Gravelord Servant": the one whose curse lies on our world.
+    if (g_curse_by && g_host == g_curse_by && g_curse_until > now()) {
+        LOG_INFO("[coop] We defeated the Gravelord Servant who cursed our world: the curse is lifted");
+        say(kMsgGravelordSlain);
+        g_curse_until = now();
+    }
     say(kMsgBreakInSuccess);
     if (!fallen) game::call_lua("HostDead");  // the game's own invader victory
     if (g_cfg.invasion_rewards) {  // one per co-op player defeated, as "Defeat {} players" counted them
@@ -1919,11 +1949,21 @@ void medal_tick() {
 }
 
 void apply_curse();
+void curse_for(double seconds, const std::wstring& by, bool indicted);
+
+// We invaded and a co-op player we killed indicted us: the game's own consequence (a sin point and its line,
+// indict.cpp), and Prepare to Co-op's (2.8.0): the indicted are haunted. Our own world is cursed for CurseMinutes, as
+// a Gravelord's curse would curse it.
+void indicted(const std::wstring& by) {
+    indict::indicted_by(utf8(by));
+    if (g_cfg.indictment_curse && g_cfg.curse_minutes > 0) curse_for(60.0 * g_cfg.curse_minutes, by, true);
+}
 
 // A curse another player lays on our own world, for SECONDS: a Gravelord Servant's Eye of Death (in the session,
 // `by` named; or over the game's links, `by` empty), or an indictment (`indicted`).
 void curse_for(double seconds, const std::wstring& by, bool indicted) {
     if (seconds <= 0) return;
+    g_curse_by = 0;  // the caller names a Gravelord Servant after this
     const bool running = g_curse_until > now();
     g_curse_until = std::max(g_curse_until, now() + seconds);
     apply_curse();
@@ -1946,6 +1986,7 @@ void curse_tick() {
     }
     if (g_curse_until <= 0 || now() < g_curse_until) return;
     g_curse_until = 0;
+    g_curse_by = 0;
     apply_curse();
     g_last_state = 0;
     LOG_INFO("[coop] The curse laid on our world has passed%s", g_own_curse ? " (the Cursed Pendant's stays)" : "");
@@ -3166,7 +3207,9 @@ void publish_covenant_data() {
     const bool blue = g_cfg.darkmoon_protectors > 0 && invaders_here(0) > 0 && !game::loading() &&
                       protectors_here(0) < g_cfg.darkmoon_protectors;
     const std::string vow = std::to_string(covenant::vow());
-    const std::string all = std::string(map) + "/" + vow + "/" + (sin > 0 ? "1" : "0") + "/" + (blue ? "1" : "0");
+    const bool curse = g_cfg.curse_minutes > 0 && now() >= g_nito_quiet_until && g_curse_until <= 0;
+    const std::string all = std::string(map) + "/" + vow + "/" + (sin > 0 ? "1" : "0") + "/" + (blue ? "1" : "0") +
+                            "/" + (curse ? "1" : "0");
     if (lobby == g_lobby && all == last) return;
     lobby = g_lobby;
     last = all;
@@ -3174,6 +3217,7 @@ void publish_covenant_data() {
     steam::set_lobby_data(g_lobby, "ptdesc_vow", vow.c_str());
     steam::set_lobby_data(g_lobby, "ptdesc_sin", sin > 0 ? "1" : "0");
     steam::set_lobby_data(g_lobby, "ptdesc_blue", blue ? "1" : "0");
+    steam::set_lobby_data(g_lobby, "ptdesc_curse", curse ? "1" : "0");
 }
 
 void host_invasions_open() {
@@ -3742,6 +3786,11 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
             }
             if (steam::lobby_data(l, "ptdesc_vow") == "1") weight.back() *= kWayOfWhiteShelter;
         }
+        // The Gravelord Servant whose curse lies on our world: found first, as their sign was in the game.
+        if (g_curse_by && g_curse_until > now() && steam::lobby_owner(l) == g_curse_by) {
+            weight.back() *= kCovenantPull * 4.0;
+            ++pulled;
+        }
         total += weight.back();
     }
     double r = std::uniform_real_distribution<double>(0.0, total)(rng);
@@ -3751,6 +3800,7 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
         steam::lobby_data(found[i], "ptdesc_fingers") == "1" || steam::lobby_data(found[i], "ptdesc_taunt") == "1";
     const std::string levels = steam::lobby_data(found[i], "ptdesc_levels");
     const double picked_gap = level_gap(sl, lobby_levels(found[i]));
+    if (g_curse_by && g_curse_until > now() && steam::lobby_owner(found[i]) == g_curse_by) say(kMsgGravelordFound);
     if (g_cfg.covenant_items) {
         const int vow = covenant::vow();
         if (vow == covenant::kForest && steam::lobby_data(found[i], "ptdesc_map") == "0C00") {
@@ -6421,7 +6471,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     // the host of another world, and a player of our group still out says so while not in our session (each checks who
     // it is from).
     if (g_role == Role::Host && h.type != kHello && h.type != kBye && h.type != kPing && h.type != kGroupAsk &&
-        h.type != kGroupAnswer && h.type != kGroupHere && !admitted(from)) {
+        h.type != kGroupAnswer && h.type != kGroupHere && h.type != kCurse && !admitted(from)) {
         static int lines = 0;
         // a joiner's status, gait and animations are sent before the answer comes
         if (h.type != kInfo && h.type != kGait && h.type != kAnim && ++lines <= 50) {
@@ -6757,7 +6807,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             // A fallen invader's team lost after their fall (invasion_team_lost): the outcome only.
             if (m.invader && m.lost == kLostLater) {
                 if (!g_invade && g_cfg.invasion_rewards) {
-                    LOG_INFO("[coop] The invasion of %s is repelled (they had fallen before): a Humanity for us",
+                    LOG_INFO("[coop] The invasion of %s is repelled (they had fallen before): a reward for us",
                              utf8(event_name(m)).c_str());
                     ++g_reward;
                     g_reward_at = now();
@@ -6777,7 +6827,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (invasion_undecided() && coop_team_down()) invasion_won();
             // An invader's death that lost its invasion (its game decides): the co-op team won, fallen players too.
             if (m.invader && m.lost && !g_invade && g_cfg.invasion_rewards) {
-                LOG_INFO("[coop] The invasion of %s is repelled: a Humanity for us", utf8(event_name(m)).c_str());
+                LOG_INFO("[coop] The invasion of %s is repelled: a reward for us", utf8(event_name(m)).c_str());
                 ++g_reward;
                 g_reward_at = now();
                 g_reward_text = kMsgRewardTeam;
@@ -7280,12 +7330,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             } else if (m.state == kRevengeIndicted || m.state == kRevengeNotIndicted) {
                 g_revenge_asks.erase(from);
                 if (m.state == kRevengeIndicted) {
-                    indict::indicted_by(who);
-                    // 2.8.0: the indicted are haunted. Our own world is cursed for CurseMinutes (ours: it is our
-                    // world), as a Gravelord's curse would.
-                    if (g_cfg.indictment_curse && g_cfg.curse_minutes > 0) {
-                        curse_for(60.0 * g_cfg.curse_minutes, shown_name(*by), true);
-                    }
+                    indicted(shown_name(*by));
                 } else {
                     LOG_INFO("[coop] %s did not indict us", who.c_str());
                 }
@@ -7296,18 +7341,42 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             CurseMsg m{};
             if (!as(&m)) return;
             if (g_role == Role::Host) {
-                // A guest's or an invader's Eye of Death: our world is cursed, and everyone is told.
+                // A guest's or an invader's Eye of Death, or a Gravelord Servant's far away who knocked for it (in
+                // our lobby only to curse): our world is cursed, and everyone is told.
+                const bool member = admitted(from);
                 const PeerInfo* by = find_peer(from);
-                if (!by) return;
-                if (g_cfg.curse_minutes <= 0) {
-                    LOG_INFO("[coop] %s used an Eye of Death: this world takes no curses (CurseMinutes 0)",
-                             utf8(shown_name(*by)).c_str());
+                const std::wstring name = member && by ? shown_name(*by) : text::widen(steam::persona(from));
+                if (g_step != Step::Hosting || g_cfg.curse_minutes <= 0) {
+                    LOG_INFO("[coop] %s used an Eye of Death: this world takes no curses (CurseMinutes %d)",
+                             utf8(name).c_str(), g_cfg.curse_minutes);
                     break;
                 }
-                curse_for(60.0 * g_cfg.curse_minutes, shown_name(*by), false);
+                if (!member) {
+                    // One far curse at a time, and none for as long again after it has passed.
+                    if (now() < g_nito_quiet_until || g_curse_until > 0) {
+                        LOG_INFO("[coop] %s's Eye of Death knocked: this world was cursed lately, not again yet",
+                                 utf8(name).c_str());
+                        break;
+                    }
+                    g_nito_quiet_until = now() + 2.0 * 60.0 * g_cfg.curse_minutes;
+                }
+                curse_for(60.0 * g_cfg.curse_minutes, name, false);
+                g_curse_by = from;
                 m.minutes = static_cast<uint8_t>(g_cfg.curse_minutes);
                 m.who = from;
                 broadcast(m);
+                if (!member) {
+                    steam::accept(from);
+                    send_to(from, m);  // the answer: cursed, for so long
+                }
+            } else if (g_role == Role::None) {
+                // The answer to our knock (the Eye of Death out of a session).
+                if (g_knock.lobby && from == g_knock.owner && m.minutes && !g_knock.answered) {
+                    g_knock.answered = true;
+                    ++g_knock.cursed;
+                    LOG_INFO("[coop] Eye of Death: %s's world is cursed for %u minute(s)",
+                             steam::persona(from).c_str(), m.minutes);
+                }
             } else if (from == g_host) {
                 // The host's world, where we stand, is cursed (its state says so too): who did it.
                 if (m.who == steam::self()) {
@@ -8312,7 +8381,8 @@ void test_say(const std::string& utf8) {
     g_test_say.push_back(text::widen(utf8));
 }
 
-void protect_tick();  // below (2.8.0, blades of the Darkmoon)
+void protect_tick();      // below (2.8.0, blades of the Darkmoon)
+void curse_knock_tick();  // below (2.8.0, the Eye of Death out of a session)
 
 void tick() {
     {
@@ -8477,6 +8547,7 @@ void tick() {
     lift_driver_tick();
     medal_tick();
     curse_tick();
+    curse_knock_tick();
     protect_tick();
     revenge_tick();
     friendly_fire_tick();
@@ -8922,8 +8993,105 @@ void cycle_rules() {
 // 2.8.0: the Eye of Death, used in a session by a Gravelord Servant. The session's world (the host's) is cursed for
 // the host's CurseMinutes, as the Cursed Pendant curses it: black phantoms in every area that has them, for every
 // player there. One eye is taken, as the game's own use takes one.
+// Out of a session: up to kCurseWorlds other worlds that take curses, picked at random.
+bool gravelord_far_curse() {
+    if (g_knock.searching || g_knock.joining || g_knock.lobby || !g_knock.worlds.empty()) {
+        say(kMsgEyeBusy);
+        return true;
+    }
+    if (!game::in_game() || !game::own_world()) return true;
+    if (items::take(covenant::kEyeOfDeath, 1) < 1) return true;
+    g_knock = CurseKnock{};
+    g_knock.searching = true;
+    say(kMsgEyeSeeks);
+    LOG_INFO("[coop] Eye of Death (no session): looking for worlds to curse");
+    const int gen = ++g_knock_gen;
+    steam::find_lobbies({{"ptdesc", "1"}}, 50, [gen](std::vector<uint64_t> found) {
+        if (gen != g_knock_gen) return;
+        g_knock.searching = false;
+        const uint64_t me = steam::self();
+        const size_t all = found.size();
+        found.erase(std::remove_if(found.begin(), found.end(),
+                                   [me](uint64_t l) {
+                                       return steam::lobby_owner(l) == me || !same_version(lobby_version(l)) ||
+                                              steam::lobby_data(l, "ptdesc_curse") != "1";
+                                   }),
+                    found.end());
+        static std::mt19937_64 rng(static_cast<uint64_t>(GetTickCount64()) ^ me);
+        std::shuffle(found.begin(), found.end(), rng);
+        if (found.size() > kCurseWorlds) found.resize(kCurseWorlds);
+        LOG_INFO("[coop] Eye of Death: %zu world(s) found, %zu take a curse now", all, found.size());
+        if (found.empty()) {
+            say(kMsgEyeNone);
+            items::give(covenant::kEyeOfDeath, 1);  // nothing was cursed: the eye is kept
+            return;
+        }
+        g_knock.worlds = found;
+        g_knock.tried = 0;
+    });
+    return true;
+}
+
+void curse_knock_tick() {
+    const bool active = g_knock.searching || g_knock.joining || g_knock.lobby || !g_knock.worlds.empty() ||
+                        g_knock.tried > 0;
+    if (!active) return;
+    if (g_role != Role::None) {
+        // We host, join or invade now: the knocking ends where it is.
+        if (g_knock.lobby && g_knock.lobby != g_lobby) steam::leave_lobby(g_knock.lobby);
+        ++g_knock_gen;
+        g_knock = CurseKnock{};
+        return;
+    }
+    if (g_knock.lobby) {
+        if (!g_knock.answered && now() - g_knock.since < kCurseKnockWait) return;
+        steam::leave_lobby(g_knock.lobby);
+        steam::close(g_knock.owner);
+        g_knock.lobby = 0;
+        g_knock.owner = 0;
+    }
+    if (g_knock.searching || g_knock.joining) return;
+    if (g_knock.worlds.empty()) {
+        if (g_knock.tried > 0) {
+            LOG_INFO("[coop] Eye of Death: %d of %d world(s) knocked on are cursed", g_knock.cursed, g_knock.tried);
+            if (g_knock.cursed > 0) {
+                say(fmt(kMsgEyeCursed, std::to_wstring(g_knock.cursed)));
+            } else {
+                say(kMsgEyeNone);
+                items::give(covenant::kEyeOfDeath, 1);
+            }
+            g_knock = CurseKnock{};
+        }
+        return;
+    }
+    const uint64_t next = g_knock.worlds.back();
+    g_knock.worlds.pop_back();
+    g_knock.joining = true;
+    ++g_knock.tried;
+    const int gen = g_knock_gen;
+    steam::join_lobby(next, [gen](bool ok, uint64_t lobby) {
+        if (gen != g_knock_gen) {
+            if (ok && lobby) steam::leave_lobby(lobby);
+            return;
+        }
+        g_knock.joining = false;
+        if (!ok || !lobby) return;
+        g_knock.lobby = lobby;
+        g_knock.owner = steam::lobby_owner(lobby);
+        g_knock.since = now();
+        g_knock.answered = false;
+        steam::accept(g_knock.owner);
+        CurseMsg m{};
+        fill_header(&m, kCurse);
+        m.who = steam::self();
+        send_to(g_knock.owner, m);
+        LOG_INFO("[coop] Eye of Death: knocked on %s's world", steam::persona(g_knock.owner).c_str());
+    });
+}
+
 bool gravelord_curse() {
-    if (g_role == Role::None || g_step != (g_role == Role::Host ? Step::Hosting : Step::InWorld)) return false;
+    if (g_role == Role::None) return gravelord_far_curse();
+    if (g_step != (g_role == Role::Host ? Step::Hosting : Step::InWorld)) return false;
     if (items::take(covenant::kEyeOfDeath, 1) < 1) return true;  // none left: nothing happens
     CurseMsg m{};
     fill_header(&m, kCurse);
@@ -8963,6 +9131,8 @@ void test_deed(int deed, int units, bool forest) {
 }
 
 void test_curse(int seconds) { curse_for(seconds, L"a test", false); }
+
+void test_indicted() { indicted(L"a test"); }
 
 void test_invade(const char* host) {
     g_test_target = host ? host : "";

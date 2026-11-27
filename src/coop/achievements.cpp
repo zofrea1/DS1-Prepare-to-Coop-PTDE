@@ -9,14 +9,16 @@
 // achievements) when none is missing; a failed GetAchievement counts as unlocked (0xF7FDC3), so under Spacewar every
 // unlock would also claim ACH_00. ClearAchievement (slot 8) only comes from a debug reset (0xF7FBC0).
 //
-// A helper process (this DLL under rundll32, PtcAchievements below: DllMain leaves a host that is not the game alone)
-// runs as Dark Souls (SteamAppId 211420), as Steam Achievement Manager does. The game's stats object gets a copy of
+// A helper process (PTC-Achievements.exe next to this DLL, src/helper/ptc_achievements.cpp; up to 2.7.1 this DLL under
+// rundll32, which Windows Defender's machine learning took for malware) runs as Dark Souls (SteamAppId 211420), as
+// Steam Achievement Manager does. The game's stats object gets a copy of
 // its vtable where SetAchievement and StoreStats are also sent to the helper (as lines on its standard input) and
 // GetAchievement answers ACH_xx from Dark Souls' own state (the helper's lines on its standard output). ACH_00 is never
 // taken from the game: the helper unlocks it itself once Steam says ACH_01..ACH_40 are all unlocked. Clears never
 // leave the game.
 #include "achievements.h"
 
+#include "achievements_ipc.h"
 #include "hook.h"
 #include "log.h"
 #include "steam.h"
@@ -25,26 +27,15 @@
 #include <windows.h>
 
 #include <atomic>
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <mutex>
 #include <string>
-
-#pragma comment(linker, "/EXPORT:PtcAchievements=_PtcAchievements@16")
 
 namespace coop::achievements {
 namespace {
 
-constexpr uint32_t kDarkSouls = 211420;
-constexpr int kCount = 41;  // ACH_00 (every other one) .. ACH_40
-// ISteamUserStats011 slots (PTDE's steam_api).
-constexpr int kRequestCurrentStats = 0;
-constexpr int kGetAchievement = 6;
-constexpr int kSetAchievement = 7;
-constexpr int kStoreStats = 10;
 constexpr int kSlots = 48;  // the interface has 43; the copy only needs to cover every slot the game calls
 
 // The achievement's number for a name ACH_00..ACH_40, else -1.
@@ -85,10 +76,6 @@ void send(const char* line) {
         LOG_INFO("[coop] Achievements: the helper is gone (%lu); the game's unlocks stay with Spacewar", GetLastError());
     }
 }
-
-using GetFn = bool(__thiscall*)(void*, const char*, bool*);
-using SetFn = bool(__thiscall*)(void*, const char*);
-using StoreFn = bool(__thiscall*)(void*);
 
 bool __fastcall hk_get(void* self, void*, const char* name, bool* achieved) {
     const int i = index_of(name);
@@ -194,16 +181,23 @@ std::wstring helper_environment() {
 }
 
 bool start_helper() {
-    wchar_t dll[MAX_PATH] = {}, dir[MAX_PATH] = {};
+    wchar_t dll[MAX_PATH] = {};
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&start_helper), &self) ||
         !GetModuleFileNameW(self, dll, MAX_PATH)) {
         return false;
     }
-    if (!GetSystemWow64DirectoryW(dir, MAX_PATH) && !GetSystemDirectoryW(dir, MAX_PATH)) return false;
-    const std::wstring exe = std::wstring(dir) + L"\\rundll32.exe";
-    std::wstring cmd = L"\"" + exe + L"\" \"" + dll + L"\",PtcAchievements " + std::to_wstring(GetCurrentProcessId());
+    // The helper is a file of its own next to this DLL (the release zip and the update scripts put it there).
+    std::wstring exe(dll);
+    const size_t slash = exe.find_last_of(L"\\/");
+    exe = (slash == std::wstring::npos ? std::wstring() : exe.substr(0, slash + 1)) + kHelperExe;
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_INFO("[coop] Achievements: PTC-Achievements.exe is not next to xinput1_3.dll; Dark Souls' achievements stay "
+                 "off (the game's unlocks stay with Spacewar)");
+        return false;
+    }
+    std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(GetCurrentProcessId());
 
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
@@ -373,166 +367,3 @@ void tick(bool enabled) {
 }
 
 }  // namespace coop::achievements
-
-// ---------------------------------------------------------------- the helper (rundll32)
-namespace {
-
-HANDLE g_out = nullptr;
-
-void say(const char* fmt, ...) {
-    char line[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = std::vsnprintf(line, sizeof(line) - 1, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n > static_cast<int>(sizeof(line)) - 2) n = static_cast<int>(sizeof(line)) - 2;
-    line[n++] = '\n';
-    DWORD w = 0;
-    WriteFile(g_out, line, static_cast<DWORD>(n), &w, nullptr);
-}
-
-std::mutex g_queue_lock;
-std::deque<std::string> g_queue;
-std::atomic<bool> g_input_closed{false};
-
-DWORD WINAPI read_commands(void* in) {
-    std::string buf;
-    char chunk[256];
-    DWORD n = 0;
-    while (ReadFile(static_cast<HANDLE>(in), chunk, sizeof(chunk), &n, nullptr) && n) {
-        buf.append(chunk, n);
-        size_t eol;
-        while ((eol = buf.find('\n')) != std::string::npos) {
-            std::lock_guard<std::mutex> lock(g_queue_lock);
-            g_queue.push_back(buf.substr(0, eol));
-            buf.erase(0, eol + 1);
-        }
-    }
-    g_input_closed = true;
-    return 0;
-}
-
-}  // namespace
-
-extern "C" void CALLBACK PtcAchievements(HWND, HINSTANCE, LPSTR cmd, int) {
-    using namespace coop::achievements;
-    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    if (!g_out || !in) return;
-    const DWORD parent_pid = cmd ? std::strtoul(cmd, nullptr, 10) : 0;
-    HANDLE parent = parent_pid ? OpenProcess(SYNCHRONIZE, FALSE, parent_pid) : nullptr;
-
-    SetEnvironmentVariableW(L"SteamAppId", L"211420");
-    SetEnvironmentVariableW(L"SteamGameId", L"211420");
-    wchar_t path[MAX_PATH] = {};
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&PtcAchievements), &self);
-    GetModuleFileNameW(self, path, MAX_PATH);
-    if (wchar_t* slash = wcsrchr(path, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"steam_api.dll");
-    HMODULE api = LoadLibraryW(path);
-    if (!api) {
-        say("fail steam_api.dll did not load (%lu)", GetLastError());
-        return;
-    }
-    using InitFn = bool(__cdecl*)();
-    using VoidFn = void(__cdecl*)();
-    using GetIfaceFn = void*(__cdecl*)();
-    auto init = reinterpret_cast<InitFn>(GetProcAddress(api, "SteamAPI_Init"));
-    auto run_callbacks = reinterpret_cast<VoidFn>(GetProcAddress(api, "SteamAPI_RunCallbacks"));
-    auto shutdown = reinterpret_cast<VoidFn>(GetProcAddress(api, "SteamAPI_Shutdown"));
-    auto user_stats = reinterpret_cast<GetIfaceFn>(GetProcAddress(api, "SteamUserStats"));
-    auto utils_fn = reinterpret_cast<GetIfaceFn>(GetProcAddress(api, "SteamUtils"));
-    if (!init || !run_callbacks || !user_stats || !utils_fn) {
-        say("fail steam_api.dll lacks the calls needed");
-        return;
-    }
-    if (!init()) {
-        say("fail SteamAPI_Init failed (Steam not running, or Dark Souls not owned by this account)");
-        return;
-    }
-    void* stats = user_stats();
-    auto* utils = static_cast<ISteamUtils006*>(utils_fn());
-    const uint32_t app = utils ? utils->GetAppID() : 0;
-    if (!stats || app != kDarkSouls) {
-        say("fail Steam answered as app %u, not Dark Souls (%u)", app, kDarkSouls);
-        if (shutdown) shutdown();
-        return;
-    }
-    void** vt = *reinterpret_cast<void***>(stats);
-    auto request = reinterpret_cast<bool(__thiscall*)(void*)>(vt[kRequestCurrentStats]);
-    auto get = reinterpret_cast<GetFn>(vt[kGetAchievement]);
-    auto set = reinterpret_cast<SetFn>(vt[kSetAchievement]);
-    auto store = reinterpret_cast<StoreFn>(vt[kStoreStats]);
-    request(stats);
-    bool b = false;
-    bool have = false;
-    for (int i = 0; i < 300 && !have; ++i) {
-        run_callbacks();
-        have = get(stats, "ACH_01", &b);
-        if (!have) Sleep(100);
-    }
-    if (!have) {
-        say("fail Steam did not send Dark Souls' achievements in 30 s");
-        if (shutdown) shutdown();
-        return;
-    }
-    auto mask = [&]() {
-        uint64_t m = 0;
-        char name[8];
-        for (int i = 0; i < kCount; ++i) {
-            std::snprintf(name, sizeof(name), "ACH_%02d", i);
-            bool on = false;
-            if (get(stats, name, &on) && on) m |= 1ull << i;
-        }
-        return m;
-    };
-    say("ready %llx", static_cast<unsigned long long>(mask()));
-    if (HANDLE t = CreateThread(nullptr, 0, read_commands, in, 0, nullptr)) CloseHandle(t);
-
-    bool dirty = false;
-    auto store_now = [&]() {
-        // ACH_00 (all achievements) is Steam's own state's to decide: every other one unlocked.
-        const uint64_t m = mask();
-        const uint64_t others = ((1ull << kCount) - 1) & ~1ull;
-        if ((m & others) == others && !(m & 1)) {
-            set(stats, "ACH_00");
-            say("log every achievement is unlocked: ACH_00 too");
-        }
-        store(stats);
-        dirty = false;
-        say("state %llx", static_cast<unsigned long long>(mask()));
-    };
-    for (;;) {
-        run_callbacks();
-        std::deque<std::string> work;
-        {
-            std::lock_guard<std::mutex> lock(g_queue_lock);
-            work.swap(g_queue);
-        }
-        for (const std::string& line : work) {
-            if (line.compare(0, 4, "set ") == 0) {
-                const int i = std::atoi(line.c_str() + 4);
-                if (i < 1 || i >= kCount) continue;
-                char name[8];
-                std::snprintf(name, sizeof(name), "ACH_%02d", i);
-                bool on = false;
-                if (get(stats, name, &on) && on) continue;
-                const bool ok = set(stats, name);
-                say("log %s unlocked on Steam's Dark Souls%s", name, ok ? "" : " (Steam refused it)");
-                dirty = dirty || ok;
-            } else if (line == "store" && dirty) {
-                store_now();
-            }
-        }
-        if (g_input_closed || (parent && WaitForSingleObject(parent, 0) == WAIT_OBJECT_0)) break;
-        Sleep(100);
-    }
-    if (dirty) store_now();
-    for (int i = 0; i < 10; ++i) {
-        run_callbacks();
-        Sleep(100);
-    }
-    if (shutdown) shutdown();
-}

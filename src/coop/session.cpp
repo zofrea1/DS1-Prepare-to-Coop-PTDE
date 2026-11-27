@@ -2384,6 +2384,9 @@ void host_open_lobby() {
         steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
         steam::set_lobby_data(lobby, "ptdesc_key", g_key.c_str());
         steam::set_lobby_data(lobby, "ptdesc_name", steam::persona(steam::self()).c_str());
+        // 2.8.0: the host's Steam id (Steam tells a lobby's owner only to its members): the cursed find the Gravelord
+        // Servant's world by it.
+        steam::set_lobby_data(lobby, "ptdesc_host", std::to_string(steam::self()).c_str());
         steam::set_lobby_data(lobby, "ptdesc_invade", g_cfg.allow_invaders ? "1" : "0");
         g_invade_open = g_cfg.allow_invaders;
         steam::set_lobby_data(lobby, "ptdesc_taunt", "0");  // stays 0: see kFingersWeight
@@ -3729,6 +3732,11 @@ double since_invaded(uint64_t lobby) {
     return -1;
 }
 
+// A world's host by its lobby's "ptdesc_host" (2.8.0; 0 from an older host).
+uint64_t lobby_host(uint64_t lobby) {
+    return std::strtoull(steam::lobby_data(lobby, "ptdesc_host").c_str(), nullptr, 10);
+}
+
 // An invader's pick among the worlds found: at random, weighed by level matching (level_weight) and Dried Fingers
 // (kFingersWeight), after the worlds invaded in the last kRecentInvasion seconds are set aside while others are
 // there. A 1.0.0 host with Dried Fingers says so in "ptdesc_taunt", a newer one in "ptdesc_fingers".
@@ -3787,7 +3795,7 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
             if (steam::lobby_data(l, "ptdesc_vow") == "1") weight.back() *= kWayOfWhiteShelter;
         }
         // The Gravelord Servant whose curse lies on our world: found first, as their sign was in the game.
-        if (g_curse_by && g_curse_until > now() && steam::lobby_owner(l) == g_curse_by) {
+        if (g_curse_by && g_curse_until > now() && lobby_host(l) == g_curse_by) {
             weight.back() *= kCovenantPull * 4.0;
             ++pulled;
         }
@@ -3800,7 +3808,7 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
         steam::lobby_data(found[i], "ptdesc_fingers") == "1" || steam::lobby_data(found[i], "ptdesc_taunt") == "1";
     const std::string levels = steam::lobby_data(found[i], "ptdesc_levels");
     const double picked_gap = level_gap(sl, lobby_levels(found[i]));
-    if (g_curse_by && g_curse_until > now() && steam::lobby_owner(found[i]) == g_curse_by) say(kMsgGravelordFound);
+    if (g_curse_by && g_curse_until > now() && lobby_host(found[i]) == g_curse_by) say(kMsgGravelordFound);
     if (g_cfg.covenant_items) {
         const int vow = covenant::vow();
         if (vow == covenant::kForest && steam::lobby_data(found[i], "ptdesc_map") == "0C00") {

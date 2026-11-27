@@ -30,6 +30,13 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.curse_minutes = n < 0 ? 0 : n > 60 ? 60 : n;
         } else if (key == "indictmentcurse") {
             c.indictment_curse = settings_parse_bool(val);
+        } else if (key == "darkmoonprotectors") {
+            const int n = std::atoi(val.c_str());
+            c.darkmoon_protectors = n < 0 ? 0 : n > 4 ? 4 : n;
+        } else if (key == "darkmoonsummons") {
+            c.darkmoon_summons = settings_parse_bool(val);
+        } else if (key == "covenantitems") {
+            c.covenant_items = settings_parse_bool(val);
         } else if (key == "invasioncooldown") {
             // Minutes, fractions allowed (1.5 = 90 s), 0 to 10.
             const double minutes = std::atof(val.c_str());

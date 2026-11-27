@@ -568,6 +568,19 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "npcs %d: in the log", n);
         return true;
     }
+    if (std::strcmp(cmd, "fakeinvader") == 0) {
+        int on = 1;
+        sscanf_s(line, "%*s %d", &on);
+        InterlockedExchange(&g_cov_a, on);
+        InterlockedExchange(&g_cov_req, 8);
+        std::snprintf(reply, size, "fakeinvader %d", on);
+        return true;
+    }
+    if (std::strcmp(cmd, "coopprotect") == 0) {
+        InterlockedExchange(&g_cov_req, 7);
+        std::snprintf(reply, size, "coopprotect");
+        return true;
+    }
     if (std::strcmp(cmd, "coopjoin") == 0 || std::strcmp(cmd, "coopinvade") == 0) {
         InterlockedExchange(&g_cov_req, cmd[4] == 'j' ? 5 : 6);
         std::snprintf(reply, size, "%s", cmd);
@@ -784,6 +797,10 @@ void tick() {
             session::join();
         } else if (c == 6) {
             session::invade();
+        } else if (c == 7) {
+            session::protect();
+        } else if (c == 8) {
+            session::test_invader(g_cov_a != 0);
         }
     }
     const LONG want = InterlockedExchange(&g_want, -1);

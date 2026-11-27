@@ -512,7 +512,8 @@ struct FlagsMsg {
 struct HelloMore {
     Hello hello;
     uint8_t max_players;  // the players the joiner's game can hold (MaxPlayers); an older joiner's game holds 4
-    uint8_t spare[3];
+    uint8_t protector;    // 2.8.0: the joiner comes as a blade of the Darkmoon, to a world under invasion (no password)
+    uint8_t spare[2];
 };
 // 1.6.0, group invasions.
 // The group messages' fixed room (their layout: older games read the fields after it at the same place).
@@ -639,6 +640,15 @@ constexpr const wchar_t* kMsgCurseIndicted = L"Indicted by {}: your world is cur
 constexpr const wchar_t* kMsgCurseLasts = L"Black phantoms walk it for {} minutes";
 constexpr const wchar_t* kMsgCursePassed = L"The curse on your world has passed";
 constexpr const wchar_t* kMsgCurseOff = L"This world takes no curses";
+constexpr const wchar_t* kMsgBladeSearch = L"Seeking a world under invasion...";
+constexpr const wchar_t* kMsgBladeNone = L"No world calls for a blade of the Darkmoon";
+constexpr const wchar_t* kMsgBladeCalled = L"A world under invasion calls for a blade of the Darkmoon";
+constexpr const wchar_t* kMsgBladeMission = L"Summoned as a blade of the Darkmoon! Defeat the invader";
+constexpr const wchar_t* kMsgBladeDone = L"No invader is left. Returning to your world";
+constexpr const wchar_t* kMsgBladeFell = L"You fell in another's defense. Returning to your world";
+constexpr const wchar_t* kMsgBladeCame = L"{}, a blade of the Darkmoon, has come to your aid";
+constexpr const wchar_t* kMsgPullForest = L"Trespassers walk the Darkroot Garden";
+constexpr const wchar_t* kMsgPullSin = L"The Darkmoon hunts the guilty";
 constexpr const wchar_t* kMsgHostTimeout = L"Failed to create session";
 constexpr const wchar_t* kMsgJoinTimeout = L"Failed to find session";
 constexpr const wchar_t* kMsgBreakInTimeout = L"Failed to find session to invade";
@@ -728,6 +738,7 @@ struct Pending {
     double since = 0;
     bool knows_refusals = false;  // 1.3.0 or later (kRefusalsVersion): an invader is told kBossFight and kCooldown
     int max_players = 4;          // what the joiner's game can hold (HelloMore)
+    bool protector = false;       // 2.8.0: a blade of the Darkmoon (HelloMore.protector)
 };
 
 struct RestPoint {
@@ -742,6 +753,15 @@ Config g_cfg;
 Role g_role = Role::None;
 Step g_step = Step::Idle;
 bool g_invade = false;
+// 2.8.0, blades of the Darkmoon: we search for, join or stand in a world under invasion as its protector (a co-op
+// guest without the password, for as long as an invader is there).
+bool g_protect = false;
+bool g_protect_quiet = false;     // the search began by itself (DarkmoonSummons): nothing is said when none calls
+double g_protect_next = 0;        // when the next search of that kind may begin
+double g_protect_peace = 0;       // since when no invader has been in the world we protect (0: one is there)
+bool g_protect_met = false;       // an invader was there while we were
+bool g_protect_fell = false;      // we fell there: home once we stand again
+bool g_test_invader = false;      // diagnostics: the host counts an invader that is not there (the blades' test)
 uint64_t g_lobby = 0;
 uint64_t g_host = 0;
 std::string g_key;
@@ -1399,6 +1419,7 @@ void show_invade_mismatch_host(const PeerVersion& host) {
 
 // `invading`: read before finish(), which ends the search (and its g_invade).
 void finish_search(const wchar_t* fallback);  // below
+int protectors_here(uint64_t except);          // below (2.8.0, blades of the Darkmoon)
 void finish(const std::wstring& why);           // below
 void show_mismatch(const PeerVersion& host, bool invading);  // below
 
@@ -2235,6 +2256,9 @@ void finish(const std::wstring& why) {
     g_host = 0;
     g_role = Role::None;
     g_invade = false;
+    if (g_protect) g_protect_next = now() + 60.0;  // no new call for a minute after one ended, however it did
+    g_protect = false;
+    g_protect_quiet = false;
     g_pending.clear();
     g_peers.clear();
     g_admitted.clear();
@@ -2427,7 +2451,7 @@ int held_places(uint64_t except) {
 
 // The invaders in our world (admitted and heard from lately, fallen ones too), `except` not counted.
 int invaders_here(uint64_t except) {
-    int n = 0;
+    int n = g_test_invader ? 1 : 0;
     for (const auto& p : g_peers) {
         if (p.invader && p.id != except && admitted(p.id) && now() - p.last_seen <= 10.0) ++n;
     }
@@ -2706,6 +2730,18 @@ void host_answer(const Pending& p) {
     const bool limited = w.status == kOk && p.invade && !holder && invaders + held + 1 > limit;
     if (limited) w.status = kFull;
     if (p.invade && !g_cfg.allow_invaders) w.status = kRefused;
+    // A blade of the Darkmoon (2.8.0) comes without the password, so only while an invader is here, and only as
+    // many as DarkmoonProtectors says.
+    if (p.protector && w.status == kOk) {
+        if (g_cfg.darkmoon_protectors <= 0 || invaders_here(0) <= 0) {
+            w.status = kRefused;
+        } else if (protectors_here(p.from) >= g_cfg.darkmoon_protectors) {
+            w.status = kFull;
+        }
+        LOG_INFO("[coop] A blade of the Darkmoon knocked: %s (%d invader(s) here, %d blade(s), DarkmoonProtectors %d)",
+                 w.status == kOk ? "let in" : "turned away", invaders_here(0), protectors_here(p.from),
+                 g_cfg.darkmoon_protectors);
+    }
     // InvasionCooldown: no invader for a while after an invasion of our world ended. Checked before a boss fight: the
     // wait is the least the invader has to wait in any case.
     uint32_t wait = 0;
@@ -2741,7 +2777,7 @@ void host_answer(const Pending& p) {
         // (invader_arrival), else on the host.
         const int bonfire = game::last_bonfire();
         game::InvasionPoint ip;
-        if (!p.invade && g_rest.valid && g_rest.bonfire == bonfire) {
+        if (!p.invade && !p.protector && g_rest.valid && g_rest.bonfire == bonfire) {
             w.map = g_rest.map;
             w.pos[0] = g_rest.pos.x;
             w.pos[1] = g_rest.pos.y;
@@ -3105,12 +3141,46 @@ void host_lobby_watch() {
 // why none could take them (issue_search).
 // A world whose own group looks for a world to invade (1.6.0) stays open to invaders all the while, as the user wants:
 // only the group's going closes it (group_go).
+// 2.8.0, covenants: what the invaders' and the blades' searches read of our world. "ptdesc_map": the map the host
+// stands in (hex, area and block); "ptdesc_vow": the host's covenant; "ptdesc_sin": the host has sin; "ptdesc_blue":
+// "1" while an invader is here and a blade of the Darkmoon may still come.
+int protectors_here(uint64_t except) {
+    int n = 0;
+    for (const auto& p : g_peers) {
+        if (p.protector && p.id != except && admitted(p.id) && now() - p.last_seen <= 10.0) ++n;
+    }
+    return n;
+}
+
+void publish_covenant_data() {
+    static uint64_t lobby = 0;
+    static std::string last;
+    if (!g_lobby || !game::in_game()) return;
+    char map[16];
+    std::snprintf(map, sizeof(map), "%04X", static_cast<unsigned>(game::map_id()) >> 16);
+    const uint32_t pgd = game::player_game_data();
+    int sin = 0;
+    if (pgd) sin = *reinterpret_cast<const int*>(pgd + 0xEC);
+    const bool blue = g_cfg.darkmoon_protectors > 0 && invaders_here(0) > 0 && !game::loading() &&
+                      protectors_here(0) < g_cfg.darkmoon_protectors;
+    const std::string vow = std::to_string(covenant::vow());
+    const std::string all = std::string(map) + "/" + vow + "/" + (sin > 0 ? "1" : "0") + "/" + (blue ? "1" : "0");
+    if (lobby == g_lobby && all == last) return;
+    lobby = g_lobby;
+    last = all;
+    steam::set_lobby_data(g_lobby, "ptdesc_map", map);
+    steam::set_lobby_data(g_lobby, "ptdesc_vow", vow.c_str());
+    steam::set_lobby_data(g_lobby, "ptdesc_sin", sin > 0 ? "1" : "0");
+    steam::set_lobby_data(g_lobby, "ptdesc_blue", blue ? "1" : "0");
+}
+
 void host_invasions_open() {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
     publish_invader_places();
     publish_world_levels();
+    publish_covenant_data();
     const bool fight = boss_fight_in_world();
     const bool open = g_cfg.allow_invaders && !fight;
     if (open == g_invade_open) return;
@@ -3491,7 +3561,7 @@ void host_tick() {
         s.map = game::map_id();
         s.bonfire = game::last_bonfire();
         s.players = static_cast<uint8_t>(game::member_count());
-        bool invader = false;
+        bool invader = g_test_invader;  // diagnostics: an invader that is not there (RemoteControl fakeinvader)
         // Admitted only: an invader that knocked and was refused still broadcasts its status for a moment.
         for (const auto& p : g_peers) invader |= p.invader && admitted(p.id) && now() - p.last_seen <= 10.0;
         const int coop = 1 + coop_guest_count();
@@ -3523,6 +3593,7 @@ void guest_send_hello() {
     fill_header(&h, kHello);
     h.protocol = g_protocol;
     h.invade = g_invade ? 1 : 0;
+    more.protector = g_protect ? 1 : 0;
     h.soul_level = game::soul_level();
     strncpy_s(h.name, utf8(own_name()).c_str(), _TRUNCATE);
     strncpy_s(h.version, g_version.c_str(), _TRUNCATE);
@@ -3643,7 +3714,9 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
     const int sl = invasion_level();
     std::vector<double> weight;
     double total = 0;
-    int fingers = 0, in_range = 0, unknown = 0;
+    int fingers = 0, in_range = 0, unknown = 0, pulled = 0;
+    constexpr double kCovenantPull = 4.0;        // a covenant's quarry, against any other world
+    constexpr double kWayOfWhiteShelter = 0.5;   // a host in the Way of White
     for (uint64_t l : found) {
         const bool f = steam::lobby_data(l, "ptdesc_fingers") == "1" || steam::lobby_data(l, "ptdesc_taunt") == "1";
         const double gap = level_gap(sl, lobby_levels(l));
@@ -3651,6 +3724,22 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
         in_range += gap == 0.0 ? 1 : 0;
         unknown += gap < 0 ? 1 : 0;
         weight.push_back(level_weight(sl, gap) * (f ? kFingersWeight : 1.0));
+        // 2.8.0, the covenants: a Forest Hunter is drawn to worlds whose host stands in the Darkroot Garden, a Blade
+        // of the Darkmoon to hosts with sin; the Way of White shelters its own (half as likely).
+        if (g_cfg.covenant_items) {
+            const int vow = covenant::vow();
+            const bool forest = steam::lobby_data(l, "ptdesc_map") == "0C00";
+            const bool sin = steam::lobby_data(l, "ptdesc_sin") == "1";
+            if (vow == covenant::kForest && forest) {
+                weight.back() *= kCovenantPull;
+                ++pulled;
+            }
+            if (vow == covenant::kDarkmoon && sin) {
+                weight.back() *= kCovenantPull;
+                ++pulled;
+            }
+            if (steam::lobby_data(l, "ptdesc_vow") == "1") weight.back() *= kWayOfWhiteShelter;
+        }
         total += weight.back();
     }
     double r = std::uniform_real_distribution<double>(0.0, total)(rng);
@@ -3660,6 +3749,16 @@ uint64_t pick_invade_world(const std::vector<uint64_t>& all) {
         steam::lobby_data(found[i], "ptdesc_fingers") == "1" || steam::lobby_data(found[i], "ptdesc_taunt") == "1";
     const std::string levels = steam::lobby_data(found[i], "ptdesc_levels");
     const double picked_gap = level_gap(sl, lobby_levels(found[i]));
+    if (g_cfg.covenant_items) {
+        const int vow = covenant::vow();
+        if (vow == covenant::kForest && steam::lobby_data(found[i], "ptdesc_map") == "0C00") {
+            say(kMsgPullForest);
+        } else if (vow == covenant::kDarkmoon && steam::lobby_data(found[i], "ptdesc_sin") == "1") {
+            say(kMsgPullSin);
+        }
+        if (pulled) LOG_INFO("[coop] %d of the worlds are our covenant's quarry (%ls): each 4 times as likely", pulled,
+                             covenant::vow_name(vow));
+    }
     LOG_INFO("[coop] %zu world(s) to invade at SL %d: %d with a player in our level range, %d without levels, %d with "
              "Dried Fingers; picked one %s Dried Fingers, levels %s (%s), chance %.0f%%",
              found.size(), sl, in_range, unknown, fingers, picked_fingers ? "with" : "without",
@@ -3802,6 +3901,9 @@ void issue_search() {
         // Every world (each version's lobby says "ptdesc"), not only those with ptdesc_invade "1" as until 1.2.0: a
         // world in a boss fight is found too, so the invader can be told why it cannot take them.
         filters.push_back({"ptdesc", "1"});
+    } else if (g_protect) {
+        // A world under invasion that takes a blade of the Darkmoon (2.8.0), whatever its password.
+        filters.push_back({"ptdesc_blue", "1"});
     } else {
         filters.push_back({"ptdesc_key", g_key});
     }
@@ -3835,8 +3937,19 @@ void issue_search() {
                         found.end());
         }
         if (found.empty()) {
-            finish(kMsgNoOne);
+            finish(g_protect ? (g_protect_quiet ? L"" : kMsgBladeNone) : kMsgNoOne);
             return;
+        }
+        if (g_protect) {
+            // Another version's world is passed over in silence: its own blades can answer it.
+            found.erase(std::remove_if(found.begin(), found.end(),
+                                       [](uint64_t l) { return !same_version(lobby_version(l)); }),
+                        found.end());
+            if (found.empty()) {
+                finish(g_protect_quiet ? L"" : kMsgBladeNone);
+                return;
+            }
+            say(kMsgBladeCalled);
         }
         // Sessions of another Prepare to Co-op version cannot be joined or invaded: they are set apart and,
         // when nothing else was found, reported.
@@ -4288,7 +4401,9 @@ void guest_arrived() {
         int defeat = g_host_coop_players;
         say(fmt(kMsgBreakInMission, std::to_wstring(defeat)));
     } else {
-        say(kMsgGuestMission);
+        say(g_protect ? kMsgBladeMission : kMsgGuestMission);
+        g_protect_peace = 0;
+        g_protect_met = g_protect_fell = false;
         knell::joined();  // the summon arrival, once we stand (1.5.0)
     }
     PlayerEvent e = player_event(kArrived, steam::self(), g_invade, utf8(own_name()));
@@ -6332,7 +6447,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 HelloMore more{};
                 std::memcpy(&more, data, sizeof(more));
                 if (more.max_players >= 4) pending.max_players = more.max_players;
+                pending.protector = more.protector != 0 && !pending.invade;
             }
+            p->protector = pending.protector;
             p->max_players = pending.max_players;
             g_pending.push_back(pending);
             break;
@@ -6495,7 +6612,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             if (m.who == steam::self()) return;
             unmark_lost(m.who);
-            say(fmt(m.invader ? kMsgInvaded : kMsgJoined, event_name(m)));
+            {
+                const PeerInfo* who = find_peer(m.who);
+                say(fmt(m.invader ? kMsgInvaded : who && who->protector ? kMsgBladeCame : kMsgJoined, event_name(m)));
+            }
             break;
         }
         case kWorldFlags: {
@@ -8172,6 +8292,8 @@ void test_say(const std::string& utf8) {
     g_test_say.push_back(text::widen(utf8));
 }
 
+void protect_tick();  // below (2.8.0, blades of the Darkmoon)
+
 void tick() {
     {
         std::vector<std::wstring> lines;
@@ -8335,6 +8457,7 @@ void tick() {
     lift_driver_tick();
     medal_tick();
     curse_tick();
+    protect_tick();
     revenge_tick();
     friendly_fire_tick();
     // Jolly cooperation: our Praise the Sun goes to the co-op players (jolly.cpp).
@@ -8597,6 +8720,64 @@ void host() {
     host_open_lobby();
 }
 
+// 2.8.0, a blade of the Darkmoon: to the aid of a world under invasion. It is found by its lobby's "ptdesc_blue"
+// (no password), joined as a co-op guest who arrives beside the host, and left when no invader remains (protect_tick).
+void protect_search(bool quiet) {
+    if (g_role != Role::None || !game::in_game() || !game::own_world()) return;
+    g_role = Role::Guest;
+    g_invade = false;
+    g_protect = true;
+    g_protect_quiet = quiet;
+    if (!quiet) {
+        say(kMsgBladeSearch);
+        LOG_INFO("[coop] Searching for a world under invasion (a blade of the Darkmoon)");
+    }
+    guest_search();
+}
+
+void protect() { protect_search(false); }
+
+bool protecting() { return g_protect && g_role == Role::Guest && g_step == Step::InWorld; }
+
+void protect_tick() {
+    // In the covenant, alone at home and free: a world that calls is answered (DarkmoonSummons), asked every 40 s.
+    if (g_role == Role::None) {
+        if (!g_cfg.darkmoon_summons || now() < g_protect_next) return;
+        g_protect_next = now() + 40.0;
+        if (!game::in_game() || game::loading() || !game::own_world() || !game::player() || world::local_dead() ||
+            world::boss_fight() || covenant::vow() != covenant::kDarkmoon) {
+            return;
+        }
+        protect_search(true);
+        return;
+    }
+    if (!protecting() || game::loading() || !game::player()) return;
+    if (world::local_dead()) {
+        g_protect_fell = true;
+        return;
+    }
+    if (g_protect_fell) {
+        LOG_INFO("[coop] Blade of the Darkmoon: we fell in the world we protect; going home");
+        say(kMsgBladeFell);
+        leave();
+        return;
+    }
+    if (rules::state().invader_present) {
+        g_protect_met = true;
+        g_protect_peace = 0;
+        return;
+    }
+    if (g_protect_peace <= 0) g_protect_peace = now();
+    // The last invader has gone (their defeat is paid a moment later, with the team's), or none was left when we
+    // arrived.
+    if (now() - g_protect_peace >= (g_protect_met ? 8.0 : 25.0)) {
+        LOG_INFO("[coop] Blade of the Darkmoon: no invader is left in the world we protect (%s); going home",
+                 g_protect_met ? "one was here" : "none was here when we came");
+        say(kMsgBladeDone);
+        leave();
+    }
+}
+
 void join() {
     if (g_role != Role::None) {
         LOG_INFO("[coop] Join request ignored (already in a session)");
@@ -8608,6 +8789,7 @@ void join() {
     }
     g_role = Role::Guest;
     g_invade = false;
+    g_protect = false;
     LOG_INFO("[coop] Searching for a session");
     guest_search();
 }
@@ -8628,6 +8810,7 @@ void invade() {
     }
     g_role = Role::Guest;
     g_invade = true;
+    g_protect = false;
     LOG_INFO("[coop] Searching for a world to invade");
     guest_search();
 }
@@ -8760,6 +8943,12 @@ void test_deed(int deed, int units, bool forest) {
 }
 
 void test_curse(int seconds) { curse_for(seconds, L"a test", false); }
+
+void test_invader(bool on) {
+    g_test_invader = on;
+    g_last_state = 0;
+    LOG_INFO("[diag] fakeinvader %d: the host counts an invader that is not there", on ? 1 : 0);
+}
 
 void taunt() {
     if (!hosting()) return;

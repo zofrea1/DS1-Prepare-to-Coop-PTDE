@@ -173,6 +173,23 @@ bool use_item(int32_t id) {
     if (knell::swallow_use(id)) return true;
     // The game's own summoning and invading are off (vanillamp.cpp): the soapstone or orb answers with a note and
     // keeps its effect (and a Cracked Red Eye Orb is not used up: the game's UseGoods, which takes it, is not run).
+    // 2.8.0 (CovenantItems): the covenants' own orbs work through the mod. The Red Eye Orb, the Cracked Red Eye Orb
+    // and the Dragon Eye invade as the Chaos Eye Orb does (and none is used up: the game's UseGoods is not run); the
+    // Blue Eye Orb answers a world under invasion as a blade of the Darkmoon.
+    if (g_cfg.covenant_items && (id == 102 || id == 111 || id == 114 || id == 113)) {
+        if (id == 113) {
+            if (session::in_session()) {
+                text::show(L"The Blue Eye Orb answers a world under invasion: not while in a session");
+            } else {
+                session::protect();
+            }
+        } else if (session::in_session() && !session::group_invade_open()) {
+            text::show(L"Not while in a session");
+        } else {
+            session::invade();
+        }
+        return true;
+    }
     if (const wchar_t* note = vanillamp::item_note(id)) {
         LOG_INFO("[coop] Vanilla multiplayer item %d used: refused (the co-op items take its place)", id);
         text::show(note);
@@ -601,6 +618,9 @@ void coop_install(const CoopConfig& config) {
     cfg.covenant_rewards = g_cfg.covenant_rewards;
     cfg.curse_minutes = g_cfg.curse_minutes;
     cfg.indictment_curse = g_cfg.indictment_curse;
+    cfg.darkmoon_protectors = g_cfg.darkmoon_protectors;
+    cfg.darkmoon_summons = g_cfg.darkmoon_summons;
+    cfg.covenant_items = g_cfg.covenant_items;
     cfg.invasion_cooldown_s = g_cfg.invasion_cooldown_s;
     cfg.extra_invaders = g_cfg.extra_invaders;
     cfg.seal_boss_fogs = g_cfg.seal_boss_fogs;
@@ -632,6 +652,10 @@ void coop_install(const CoopConfig& config) {
              "an invader repelled, a boss felled with a Warrior of Sunlight); a Gravelord's Eye of Death or an "
              "indictment curses a world for %d minute(s) (CurseMinutes; IndictmentCurse %s)",
              g_cfg.covenant_rewards, g_cfg.curse_minutes, g_cfg.indictment_curse ? "on" : "off");
+    LOG_INFO("[coop] Blades of the Darkmoon: our invaded world takes %d (DarkmoonProtectors); in that covenant we "
+             "answer worlds under invasion %s (DarkmoonSummons); the covenants' own orbs %s (CovenantItems)",
+             g_cfg.darkmoon_protectors, g_cfg.darkmoon_summons ? "by ourselves" : "with the Blue Eye Orb only",
+             g_cfg.covenant_items ? "work through the mod" : "only say the game's multiplayer is off");
     if (g_cfg.invasion_cooldown_s > 0) {
         LOG_INFO("[coop] Invasion cooldown: no other invader for %d:%02d after an invasion of this world "
                  "(InvasionCooldown)", g_cfg.invasion_cooldown_s / 60, g_cfg.invasion_cooldown_s % 60);

@@ -25,6 +25,15 @@ struct CoopConfig {
     int curse_minutes = 10;
     // 2.8.0: an invader who is indicted has their own world cursed for CurseMinutes (IndictmentCurse).
     bool indictment_curse = true;
+    // 2.8.0, host: while an invader is in the world, this many blades of the Darkmoon may come to its aid without
+    // the password (DarkmoonProtectors, 0 to 4; 0: none).
+    int darkmoon_protectors = 2;
+    // 2.8.0: in the Blade of the Darkmoon covenant, alone in our own world, we are summoned to a world under
+    // invasion when one calls (DarkmoonSummons). The Blue Eye Orb looks for one at once either way.
+    bool darkmoon_summons = true;
+    // 2.8.0: the game's own covenant orbs start the mod's invasions (CovenantItems): the Red Eye Orb, the Cracked Red
+    // Eye Orb and the Dragon Eye invade as the Chaos Eye Orb does, the Blue Eye Orb answers a world under invasion.
+    bool covenant_items = true;
     // Host: after an invasion of the world ends, no other invader comes in for this long (InvasionCooldown, in minutes
     // in the INI: 0 to 10).
     int invasion_cooldown_s = 180;

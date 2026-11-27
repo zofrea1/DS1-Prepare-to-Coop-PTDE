@@ -22,6 +22,14 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.allow_invaders = settings_parse_bool(val);
         } else if (key == "invasionrewards") {
             c.invasion_rewards = settings_parse_bool(val);
+        } else if (key == "covenantrewards") {
+            const int n = std::atoi(val.c_str());
+            c.covenant_rewards = n < 0 ? 0 : n > 5 ? 5 : n;
+        } else if (key == "curseminutes") {
+            const int n = std::atoi(val.c_str());
+            c.curse_minutes = n < 0 ? 0 : n > 60 ? 60 : n;
+        } else if (key == "indictmentcurse") {
+            c.indictment_curse = settings_parse_bool(val);
         } else if (key == "invasioncooldown") {
             // Minutes, fractions allowed (1.5 = 90 s), 0 to 10.
             const double minutes = std::atof(val.c_str());

@@ -37,6 +37,7 @@ src\coop\vagrants.cpp
 src\coop\achievements.cpp
 src\coop\jolly.cpp
 src\coop\indict.cpp
+src\coop\covenant.cpp
 src\coop\netsafe.cpp
 src\coop\visible.cpp
 src\coop\farenemies.cpp

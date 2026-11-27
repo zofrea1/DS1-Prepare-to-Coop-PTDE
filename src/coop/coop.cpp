@@ -195,6 +195,11 @@ bool use_item(int32_t id) {
                            : std::wstring(L"Summon sign placed: the others' Death Knell can bring them here"));
             return true;
         }
+        case 109:
+            // The Eye of Death (2.8.0): in a session it curses the session's world for everyone, for the host's
+            // CurseMinutes. Out of one the game's own use goes on (it sends the curse to the games ours is linked
+            // with; theirs, with Prepare to Co-op, are cursed for their own CurseMinutes).
+            return session::gravelord_curse();
         case 330:
             // In a session the bone takes everyone to the host's last bonfire (session tick), whoever used it.
             if (!session::in_session()) return false;
@@ -593,6 +598,9 @@ void coop_install(const CoopConfig& config) {
     cfg.password = g_cfg.password;
     cfg.allow_invaders = g_cfg.allow_invaders;
     cfg.invasion_rewards = g_cfg.invasion_rewards;
+    cfg.covenant_rewards = g_cfg.covenant_rewards;
+    cfg.curse_minutes = g_cfg.curse_minutes;
+    cfg.indictment_curse = g_cfg.indictment_curse;
     cfg.invasion_cooldown_s = g_cfg.invasion_cooldown_s;
     cfg.extra_invaders = g_cfg.extra_invaders;
     cfg.seal_boss_fogs = g_cfg.seal_boss_fogs;
@@ -620,6 +628,10 @@ void coop_install(const CoopConfig& config) {
     const int overhead = g_cfg.overhead_display >= 0 && g_cfg.overhead_display <= 5 ? g_cfg.overhead_display : 5;
     LOG_INFO("[coop] Companion health bars show the %s", kOverhead[overhead]);
     LOG_INFO("[coop] Invasion rewards: %s", g_cfg.invasion_rewards ? "Humanity for the side that wins" : "off");
+    LOG_INFO("[coop] Covenants: a deed pays in the covenant's own coin %d time(s) (CovenantRewards; an invasion won, "
+             "an invader repelled, a boss felled with a Warrior of Sunlight); a Gravelord's Eye of Death or an "
+             "indictment curses a world for %d minute(s) (CurseMinutes; IndictmentCurse %s)",
+             g_cfg.covenant_rewards, g_cfg.curse_minutes, g_cfg.indictment_curse ? "on" : "off");
     if (g_cfg.invasion_cooldown_s > 0) {
         LOG_INFO("[coop] Invasion cooldown: no other invader for %d:%02d after an invasion of this world "
                  "(InvasionCooldown)", g_cfg.invasion_cooldown_s / 60, g_cfg.invasion_cooldown_s % 60);

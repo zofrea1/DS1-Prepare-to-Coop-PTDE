@@ -19,6 +19,9 @@
 // An NPC's gift works the same way: the talk script turns a shared flag on and a common event in every game awards
 // the gift, wherever its player is; a game that was loading at that moment gets its roll from here.
 
+#include <string>
+#include <vector>
+
 namespace coop::drops {
 
 // The floor drop hook (0xE806BD). False when this build does not match.
@@ -35,5 +38,9 @@ void flags_rewritten();
 bool allow_award(int lot, int event, int slot);
 // Per frame, game thread: the drops our game missed, rolled and given once the player can take them.
 void tick();
+// Rolls an item lot for us and puts what it draws in the inventory, shown in the game's item-get window as the
+// drops are (a covenant's own reward lot, session.cpp). The names of what came; what did not fit is lost (logged).
+// Call when the player can take items (in the world, standing).
+std::vector<std::wstring> award_lot(int lot);
 
 }  // namespace coop::drops

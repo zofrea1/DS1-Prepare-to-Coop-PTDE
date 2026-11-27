@@ -651,6 +651,19 @@ void poll_flags(double t, bool act, bool loading) {
 
 void flags_rewritten() { g_poll_valid = false; }
 
+std::vector<std::wstring> award_lot(int lot) {
+    std::vector<std::wstring> names, full;
+    State s;
+    if (!roll(lot, &s.owed)) return names;
+    std::vector<std::wstring> shown;
+    for (const Owed& e : s.owed) {
+        for (const Item& it : e.items) shown.push_back(item_name(it));
+    }
+    deliver(&s, &names, &full);
+    if (!s.owed.empty()) LOG_INFO("[coop] Lot %d: %zu entr(ies) did not fit in the inventory and are lost", lot, s.owed.size());
+    return shown;
+}
+
 void tick() {
     if (!g_installed) return;
     poll_flags(now(), active() && game::player_game_data() != 0, game::loading());

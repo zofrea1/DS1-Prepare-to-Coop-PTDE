@@ -18,6 +18,9 @@ struct Config {
     std::string password;
     bool allow_invaders = true;
     bool invasion_rewards = true;  // Humanity for the side that wins an invasion
+    int covenant_rewards = 2;      // CovenantRewards (2.8.0): the covenant's own coin, this many times (covenant.h)
+    int curse_minutes = 10;        // CurseMinutes: a Gravelord's or an indictment's curse on our world lasts this long
+    bool indictment_curse = true;  // IndictmentCurse: indicted, our own world is cursed for CurseMinutes
     int invasion_cooldown_s = 180; // InvasionCooldown: after an invasion of our world, no other invader for this long
     // ExtraInvaders (1.6.0): our world takes at most its co-op players (the host and the guests) plus this many invaders
     // at once; 1 at the least.
@@ -87,9 +90,19 @@ struct PeerInfo {
     double floor_at = 0;
     std::string mod;              // their Prepare to Co-op version, from their hello (a host's guests and invaders)
     uint8_t caps = 0;             // what their game does (2.8.0, InfoMore4.caps; session.cpp kCap...), 0 older
+    uint8_t vow = 0;              // their covenant (2.8.0, InfoMore4.vow; covenant.h), 0 none or older
 };
 
 void configure(const Config& cfg);
+// 2.8.0, covenants. The Eye of Death, used in a session by a Gravelord Servant: the session's world is cursed for
+// the host's CurseMinutes (one eye is taken). False: not in a session (the game's own use goes on).
+bool gravelord_curse();
+// A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).
+void gravelord_invitation();
+// Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,
+// 2 a boss felled), and a curse laid on our world for SECONDS.
+void test_deed(int deed, int units, bool forest);
+void test_curse(int seconds);
 // FPS Unlock Settings changed an option (any thread): taken over on the next tick. The overhead display applies at
 // once; the rest when no session runs (at once when none does, else when it ends).
 void reconfigure(const Config& cfg);

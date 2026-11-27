@@ -17,6 +17,14 @@ struct CoopConfig {
     bool allow_invaders = true;
     // Humanity for the side that wins an invasion (the invader: one per co-op player defeated; else each co-op player).
     bool invasion_rewards = true;
+    // 2.8.0: a deed pays in the coin of the player's covenant, this many times (CovenantRewards, 0 to 5; 0: a
+    // Humanity as before, and no Sunlight Medals of the mod's). covenant.h has the table.
+    int covenant_rewards = 2;
+    // 2.8.0: how long a curse another player lays on a world lasts (CurseMinutes, 0 to 60; 0: no such curses): a
+    // Gravelord Servant's Eye of Death, an indictment.
+    int curse_minutes = 10;
+    // 2.8.0: an invader who is indicted has their own world cursed for CurseMinutes (IndictmentCurse).
+    bool indictment_curse = true;
     // Host: after an invasion of the world ends, no other invader comes in for this long (InvasionCooldown, in minutes
     // in the INI: 0 to 10).
     int invasion_cooldown_s = 180;

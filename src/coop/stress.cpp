@@ -19,6 +19,8 @@
 #include "handout_pair.h"
 #include "hook.h"
 #include "indict.h"
+#include "covenant.h"
+#include "items.h"
 #include "log.h"
 #include "netlog.h"
 #include "partylist.h"
@@ -51,6 +53,10 @@ volatile LONG g_want = -1;       // npcs N (-1: no request)
 volatile LONG g_perf_req = 0;    // perf S
 volatile LONG g_spread = 0;
 volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
+// Covenant tests (2.8.0), done on the game thread: 1 deed (a = which, b = units, c = forest), 2 curse (a = seconds),
+// 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's session use), 5 join, 6 invade.
+volatile LONG g_cov_req = 0;
+volatile LONG g_cov_a = 0, g_cov_b = 0, g_cov_c = 0;
 volatile LONG g_session_req = 0;  // coophost 1 / coopleave 2 (the hotkeys' calls, for a game not in front)      // npcs N R: the first ring's radius in tenths of a metre (0: 2.5 m)
 std::vector<uint32_t> g_mine;    // the handles we made phantoms of
 struct Pending {
@@ -562,6 +568,45 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "npcs %d: in the log", n);
         return true;
     }
+    if (std::strcmp(cmd, "coopjoin") == 0 || std::strcmp(cmd, "coopinvade") == 0) {
+        InterlockedExchange(&g_cov_req, cmd[4] == 'j' ? 5 : 6);
+        std::snprintf(reply, size, "%s", cmd);
+        return true;
+    }
+    if (std::strcmp(cmd, "deed") == 0) {
+        // deed N [UNITS] [FOREST]: a covenant deed as if it had just happened (0 an invasion won, 1 an invader
+        // repelled, 2 a boss felled), paid in the covenant's coin.
+        int which = 0, units = 1, forest = 0;
+        sscanf_s(line, "%*s %d %d %d", &which, &units, &forest);
+        InterlockedExchange(&g_cov_a, which);
+        InterlockedExchange(&g_cov_b, units);
+        InterlockedExchange(&g_cov_c, forest);
+        InterlockedExchange(&g_cov_req, 1);
+        std::snprintf(reply, size, "deed %d x%d%s: in the log", which, units, forest ? " (forest)" : "");
+        return true;
+    }
+    if (std::strcmp(cmd, "curse") == 0) {
+        int seconds = 60;
+        sscanf_s(line, "%*s %d", &seconds);
+        InterlockedExchange(&g_cov_a, seconds);
+        InterlockedExchange(&g_cov_req, 2);
+        std::snprintf(reply, size, "curse %d s: in the log", seconds);
+        return true;
+    }
+    if (std::strcmp(cmd, "vow") == 0) {
+        // vow [N]: the character's covenant; with N it is set (a test: 0 none .. 9 Chaos Servant).
+        int set = -1;
+        sscanf_s(line, "%*s %d", &set);
+        InterlockedExchange(&g_cov_a, set);
+        InterlockedExchange(&g_cov_req, 3);
+        std::snprintf(reply, size, "vow: in the log");
+        return true;
+    }
+    if (std::strcmp(cmd, "eye") == 0) {
+        InterlockedExchange(&g_cov_req, 4);
+        std::snprintf(reply, size, "eye: the Eye of Death's use in a session (see the log)");
+        return true;
+    }
     if (std::strcmp(cmd, "coophost") == 0 || std::strcmp(cmd, "coopleave") == 0) {
         InterlockedExchange(&g_session_req, cmd[4] == 'h' ? 1 : 2);
         std::snprintf(reply, size, "%s", cmd);
@@ -720,6 +765,26 @@ void tick() {
     if (const LONG s = InterlockedExchange(&g_session_req, 0)) {
         if (s == 1) session::host();
         else session::leave();
+    }
+    if (const LONG c = InterlockedExchange(&g_cov_req, 0)) {
+        if (c == 1) {
+            session::test_deed(g_cov_a, g_cov_b, g_cov_c != 0);
+        } else if (c == 2) {
+            session::test_curse(g_cov_a);
+        } else if (c == 3) {
+            const uint32_t pgd = game::player_game_data();
+            if (pgd && g_cov_a >= 0 && g_cov_a <= 9) *reinterpret_cast<uint8_t*>(pgd + 0x10B) = static_cast<uint8_t>(g_cov_a);
+            LOG_INFO("[diag] vow: %d (%ls)%s; Humanity %d, Souvenirs %d, Eyes of Death %d, Dragon Scales %d, Sunlight "
+                     "Medals %d", covenant::vow(), covenant::vow_name(covenant::vow()), g_cov_a >= 0 ? " (set)" : "",
+                     items::count(500), items::count(374), items::count(109), items::count(1110), items::count(375));
+        } else if (c == 4) {
+            if (items::count(109) < 1) items::give(109, 1);
+            LOG_INFO("[diag] eye: %s", session::gravelord_curse() ? "used in the session" : "not in a session");
+        } else if (c == 5) {
+            session::join();
+        } else if (c == 6) {
+            session::invade();
+        }
     }
     const LONG want = InterlockedExchange(&g_want, -1);
     if (want >= 0 && !game::loading()) summon(static_cast<int>(want));

@@ -168,6 +168,9 @@ void note(int n, uint32_t from, uint32_t packet) {
         }
     }
     if (n == 0 && kind == 0) bells::received(static_cast<int>(w[0]));  // the Blighttown bell (bells.cpp)
+    // A Gravelord Servant's invitation (2.8.0): the game's own curse on the worlds it is linked with; ours is
+    // cursed for CurseMinutes (session.cpp, NG+ or not).
+    if (std::strcmp(kTypes[n].name, "NitoInvitation") == 0) session::gravelord_invitation();
     if (g_trace_left > 0 && (std::strcmp(kTypes[n].name, "BloodMessage") == 0 ||
                              std::strcmp(kTypes[n].name, "BloodStain") == 0)) {
         trace_packet(n, from, kind, data);

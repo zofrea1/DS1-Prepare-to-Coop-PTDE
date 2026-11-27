@@ -37,7 +37,7 @@ It is inspired by Yui's **Seamless Co-op** for Dark Souls Remastered. Nothing of
 - **The indicted are haunted.** An invader you indict has their own world cursed for `CurseMinutes` (`IndictmentCurse`), on top of the game's sin. (The Indictment itself works against the mod's invaders since this version.)
 - **The covenants' own orbs work.** The Red Eye Orb, the Cracked Red Eye Orb and the Dragon Eye start the mod's invasion, as the Chaos Eye Orb does; an invader's covenant weighs which world is picked (Forest Hunters are drawn to the Darkroot Garden, Blades of the Darkmoon to hosts with sin, and the Way of White shelters its hosts) (`CovenantItems`).
 - **Invaders can harm each other.** A band of invaders has to mind its swings; each is told when another evil spirit shares the world.
-- **Ledges and falls as at 30 FPS** (the FPS Unlock's `FixStepDown`): at a high frame rate a character was dragged further down a ledge's lip than at 30 FPS before it let go, and fell a little differently. See the FPS Unlock's README.
+- **Ledges, falls, jumps and landings as at 30 FPS** (the FPS Unlock's `FixStepDown`): at a high frame rate a character was dragged further down a ledge's lip than at 30 FPS before it let go and fell a little differently, and a running jump was shorter (2.35 m at 240 FPS where 30 FPS goes 2.56 m; now 2.54 m). See the FPS Unlock's README.
 
 ## What's new in 2.7.1
 

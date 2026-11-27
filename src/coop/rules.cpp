@@ -898,7 +898,12 @@ __declspec(naked) void hk_movemap() {
 
 // ---------------------------------------------------------------- the guest keeps their own body
 // On arrival in the host's world (0xD2DED0) the game turns the summoned player into a phantom of the join type
-// (0xEA15B0: chr type 1 white, 2 black ...). A co-op guest keeps their own type (human or hollow).
+// (0xEA15B0: chr type 1 white, 2 black ...). A co-op guest keeps their own type (human or hollow). A blade of the
+// Darkmoon (2.8.0) arrives as a white phantom (1), the game's own co-op phantom, so that nobody takes them for one of
+// the co-op party; the way home gives their own type back (session.cpp warp_home: GameDataMan+0x60), as for anyone.
+// (The game's own Darkmoon ring summon arrives as type 12, which the game treats like a dark spirit's: no health bars
+// for it, as for an invader; not taken for an ally.)
+constexpr int kChrTypeWhitePhantom = 1;
 constexpr uint32_t kArrivalSite = 0x00D2DF0F;
 constexpr uint32_t kArrivalType = 0x00EA15B0;  // stdcall(uint32_t* out)
 constexpr uint32_t kSetChrType = 0x00455FC0;   // esi = PlayerGameData, stdcall(type)
@@ -917,13 +922,15 @@ void set_chr_type(uint32_t pgd, int chr_type) {
 void __stdcall hk_arrival(uint32_t* out) {
     if (g_state.active && g_state.guest && !g_state.invader && g_state.own_chr_type >= 0) {
         const uint32_t pgd = game::player_game_data();
+        const int type = g_state.protector ? kChrTypeWhitePhantom : g_state.own_chr_type;
         if (pgd) {
-            set_chr_type(pgd, g_state.own_chr_type);
+            set_chr_type(pgd, type);
             if (out) *out = *ptr<uint32_t>(pgd + 0x8C);
         }
         const uint32_t gdm = game::game_data_man();
         if (gdm) *ptr<int>(gdm + 0x60) = -1;  // no pending "next" type that would override it
-        LOG_INFO("[coop] Arrived in the host's world as chr type %d", g_state.own_chr_type);
+        LOG_INFO("[coop] Arrived in the host's world as chr type %d%s", type,
+                 g_state.protector ? " (a blade of the Darkmoon: a white phantom)" : "");
         return;
     }
     using Fn = void(__stdcall*)(uint32_t*);

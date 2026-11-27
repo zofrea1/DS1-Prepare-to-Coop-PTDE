@@ -18,12 +18,8 @@ struct Config {
     std::string password;
     bool allow_invaders = true;
     bool invasion_rewards = true;  // Humanity for the side that wins an invasion
-    int covenant_rewards = 2;      // CovenantRewards (2.8.0): the covenant's own coin, this many times (covenant.h)
-    int curse_minutes = 10;        // CurseMinutes: a Gravelord's or an indictment's curse on our world lasts this long
-    bool indictment_curse = true;  // IndictmentCurse: indicted, our own world is cursed for CurseMinutes
     int darkmoon_protectors = 2;   // DarkmoonProtectors: blades of the Darkmoon our invaded world takes (0: none)
-    bool darkmoon_summons = true;  // DarkmoonSummons: as a Blade of the Darkmoon we answer worlds under invasion
-    bool forest_summons = true;    // ForestSummons: as a Forest Hunter with the Cat Covenant Ring on we are summoned
+    bool covenant_summons = true;  // CovenantSummons: as a Forest Hunter or a Blade of the Darkmoon we are summoned
     bool covenant_items = true;    // CovenantItems: the covenant's weight in an invader's pick (and the orbs, coop.cpp)
     int invasion_cooldown_s = 180; // InvasionCooldown: after an invasion of our world, no other invader for this long
     // ExtraInvaders (1.6.0): our world takes at most its co-op players (the host and the guests) plus this many invaders
@@ -96,17 +92,20 @@ struct PeerInfo {
     uint8_t caps = 0;             // what their game does (2.8.0, InfoMore4.caps; session.cpp kCap...), 0 older
     uint8_t vow = 0;              // their covenant (2.8.0, InfoMore4.vow; covenant.h), 0 none or older
     bool protector = false;       // a blade of the Darkmoon who came to an invaded world's aid (2.8.0)
+    bool forest = false;          // a Forest Hunter summoned to invade (2.8.0, HelloMore.forest)
 };
 
 void configure(const Config& cfg);
-// 2.8.0, covenants. The Eye of Death of a Gravelord Servant (one eye is taken). In a session: the session's world is
-// cursed for the host's CurseMinutes. Out of one: up to three other worlds that take curses are, each for its own
-// CurseMinutes (a knock on each; the eye is kept when none was cursed). False: the game's own use goes on.
+// 2.8.0, covenants. The Eye of Death of a Gravelord Servant (one eye is taken): with our world open, up to three
+// other worlds that take curses are cursed for 10 minutes each (a knock on each; the eye is kept when none was
+// cursed), and ours stays open to invaders for 10 minutes. False: the game's own use goes on.
 bool gravelord_curse();
 // 2.8.0: looks for a world under invasion that takes blades of the Darkmoon and goes to its aid (the Blue Eye Orb).
 void protect();
 // We are in another world as a blade of the Darkmoon.
 bool protecting();
+// We host with nobody in our world: alone for the covenants (the Blue Eye Orb, the covenant summons).
+bool alone_in_open_world();
 // A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).
 void gravelord_invitation();
 // Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,

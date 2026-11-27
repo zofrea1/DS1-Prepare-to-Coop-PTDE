@@ -147,8 +147,10 @@ int can_use(int32_t id) {
         // Estus Flask (full, levels 0-7): the game forbids it to black phantoms (EquipParamGoods enable_black 0; its
         // heal lands on them, effectTargetGhost). An invader in the host's world may drink, with the charges capped
         // for the invasion (session.cpp, kInvaderEstus). Not in ds1sc.
+        // A blade of the Darkmoon (2.8.0) arrives as a white phantom, whom the game's rule would forbid it too: it
+        // drinks as the guest it was before.
         case 201: case 203: case 205: case 207: case 209: case 211: case 213: case 215:
-            return invader && !coop::game::own_world() ? 1 : -1;
+            return (invader || session::protecting()) && !coop::game::own_world() ? 1 : -1;
         case 330:  // Homeward Bone: the host or a co-op guest, and it takes everyone to the host's last bonfire; not
                    // while an invader is here, a teammate is down or a reload is pending, but in a boss fight it is
                    // the way out, as in single player. Every co-op player needs a bone (session::homeward says who
@@ -178,8 +180,10 @@ bool use_item(int32_t id) {
     // Blue Eye Orb answers a world under invasion as a blade of the Darkmoon.
     if (g_cfg.covenant_items && (id == 102 || id == 111 || id == 114 || id == 113)) {
         if (id == 113) {
-            if (session::in_session()) {
-                text::show(L"The Blue Eye Orb answers a world under invasion: not while in a session");
+            // Alone in our own world, closed or open with nobody in it (2.8.0).
+            if (session::in_session() && !session::alone_in_open_world()) {
+                text::show(L"The Blue Eye Orb answers a world under invasion: not while others are in your world or "
+                           L"you are in another's");
             } else {
                 session::protect();
             }
@@ -214,7 +218,7 @@ bool use_item(int32_t id) {
         }
         case 109:
             // The Eye of Death (2.8.0): in a session it curses the session's world for everyone, for the host's
-            // CurseMinutes; out of one, up to three other worlds, each for its own CurseMinutes (session.cpp).
+            // ten minutes; out of one, up to three other worlds, ten minutes each (session.cpp).
             return session::gravelord_curse();
         case 330:
             // In a session the bone takes everyone to the host's last bonfire (session tick), whoever used it.
@@ -470,6 +474,10 @@ void menu_share(const char* v) {
     g_menu_cfg.share_items = on(v);
     menu_apply();
 }
+void menu_covenant_summons(const char* v) {
+    g_menu_cfg.covenant_summons = on(v);
+    menu_apply();  // at once, in or out of a session (session::reconfigure_tick)
+}
 
 const SettingsMenuChoice kMenuPlayers[] = {{"8", L"8"},   {"12", L"12"}, {"16", L"16"}, {"24", L"24"},
                                            {"32", L"32"}, {"48", L"48"}, {"64", L"64"}, {"7", L"7"},
@@ -511,6 +519,10 @@ const SettingsMenuRow kMenuRows[] = {
      L"if someone's upload is slow.", kMenuRate, _countof(kMenuRate), menu_rate, false, kMenuHost},
     {"ShareDroppedItems", L"Shared drops", L"An item a co-op player drops lies on everyone's floor; the first to pick it "
      L"up has it.", kMenuOnOff, _countof(kMenuOnOff), menu_share, false, kMenuHost},
+    {"CovenantSummons", L"Covenant summons", L"As a Forest Hunter or a Blade of the Darkmoon, alone in your own world "
+     L"(closed, or open with nobody in it), you are summoned when a world calls for your covenant, as wearing the "
+     L"covenant's ring did. Off: as with the ring taken off.", kMenuOnOff, _countof(kMenuOnOff),
+     menu_covenant_summons, false, L"Applies at once"},
 };
 }  // namespace
 
@@ -614,12 +626,8 @@ void coop_install(const CoopConfig& config) {
     cfg.password = g_cfg.password;
     cfg.allow_invaders = g_cfg.allow_invaders;
     cfg.invasion_rewards = g_cfg.invasion_rewards;
-    cfg.covenant_rewards = g_cfg.covenant_rewards;
-    cfg.curse_minutes = g_cfg.curse_minutes;
-    cfg.indictment_curse = g_cfg.indictment_curse;
     cfg.darkmoon_protectors = g_cfg.darkmoon_protectors;
-    cfg.darkmoon_summons = g_cfg.darkmoon_summons;
-    cfg.forest_summons = g_cfg.forest_summons;
+    cfg.covenant_summons = g_cfg.covenant_summons;
     cfg.covenant_items = g_cfg.covenant_items;
     cfg.invasion_cooldown_s = g_cfg.invasion_cooldown_s;
     cfg.extra_invaders = g_cfg.extra_invaders;
@@ -648,18 +656,13 @@ void coop_install(const CoopConfig& config) {
     const int overhead = g_cfg.overhead_display >= 0 && g_cfg.overhead_display <= 5 ? g_cfg.overhead_display : 5;
     LOG_INFO("[coop] Companion health bars show the %s", kOverhead[overhead]);
     LOG_INFO("[coop] Invasion rewards: %s", g_cfg.invasion_rewards ? "Humanity for the side that wins" : "off");
-    LOG_INFO("[coop] Covenants: a deed pays in the covenant's own coin %d time(s) (CovenantRewards; an invasion won, "
-             "an invader repelled, a boss felled with a Warrior of Sunlight); a Gravelord's Eye of Death or an "
-             "indictment curses a world for %d minute(s) (CurseMinutes; IndictmentCurse %s)",
-             g_cfg.covenant_rewards, g_cfg.curse_minutes, g_cfg.indictment_curse ? "on" : "off");
-    LOG_INFO("[coop] Blades of the Darkmoon: our invaded world takes %d (DarkmoonProtectors); in that covenant we "
-             "answer worlds under invasion %s (DarkmoonSummons); the covenants' own orbs %s (CovenantItems)",
-             g_cfg.darkmoon_protectors,
-             g_cfg.darkmoon_summons ? "by ourselves with the Darkmoon Blade Covenant Ring on"
-                                    : "with the Blue Eye Orb only",
+    LOG_INFO("[coop] Covenants: a deed pays a Humanity and the covenant's own reward (covenant.h); a Gravelord's Eye "
+             "of Death or an indictment curses a world for 10 minutes and keeps the one who caused it open to "
+             "invaders as long");
+    LOG_INFO("[coop] Covenant summons (Forest Hunters, Blades of the Darkmoon): %s (CovenantSummons); our invaded "
+             "world takes %d blade(s) (DarkmoonProtectors); the covenants' own orbs %s (CovenantItems)",
+             g_cfg.covenant_summons ? "on" : "off", g_cfg.darkmoon_protectors,
              g_cfg.covenant_items ? "work through the mod" : "only say the game's multiplayer is off");
-    LOG_INFO("[coop] Forest Hunters: with the Cat Covenant Ring on we are %s (ForestSummons)",
-             g_cfg.forest_summons ? "summoned to a world whose host is in the Darkroot Garden" : "not summoned");
     if (g_cfg.invasion_cooldown_s > 0) {
         LOG_INFO("[coop] Invasion cooldown: no other invader for %d:%02d after an invasion of this world "
                  "(InvasionCooldown)", g_cfg.invasion_cooldown_s / 60, g_cfg.invasion_cooldown_s % 60);

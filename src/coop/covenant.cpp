@@ -60,47 +60,38 @@ const wchar_t* vow_name(int v) {
     }
 }
 
-Pay pay_for(Deed deed, int v, int scale, bool forest, bool sunlight_here) {
+Pay pay_for(Deed deed, int v, bool forest) {
     Pay pay;
-    if (deed == Deed::BossFelled) {
-        // The game's own rule (BlockClear2_1): a boss cleared with a Warrior of Sunlight in the party pays everyone
-        // the Sunlight Medal's lot. The warrior's own comes CovenantRewards times.
-        pay.goods = kSunlightMedal;
-        pay.item = L"Sunlight Medal";
-        pay.items = L"Sunlight Medals";
-        pay.per = scale <= 0 ? 0 : v == kSunlight ? scale : sunlight_here ? 1 : 0;
-        return pay;
-    }
-    if (scale <= 0) return pay;  // a Humanity, as before the covenants paid
+    const bool won = deed == Deed::InvasionWon;
     switch (v) {
         case kDarkwraith:
-            if (deed == Deed::InvasionWon) pay.per = scale;
+            if (won) {
+                pay.coin = kHumanity;
+                pay.coin_per_unit = 1;
+            }
             break;
         case kChaos:
-            // Humanity is the Chaos Servant's own coin too (offered to the Fair Lady): any deed pays it in full.
-            pay.per = scale;
+            // Humanity is the Chaos Servant's own reward too (offered to the Fair Lady): one more for any deed.
+            pay.coin = kHumanity;
+            pay.coin_per_unit = 1;
             break;
         case kDarkmoon:
-            pay.goods = kSouvenir;
-            pay.item = L"Souvenir of Reprisal";
-            pay.items = L"Souvenirs of Reprisal";
-            pay.per = scale;
+            pay.coin = kSouvenir;
+            pay.coin_per_unit = kCovenantRewards;
             break;
         case kGravelord:
-            pay.goods = kEyeOfDeath;
-            pay.item = L"Eye of Death";
-            pay.items = L"Eyes of Death";
-            pay.per = scale;
+            if (won) {
+                pay.coin = kEyeOfDeath;
+                pay.coin_per_win = 1;
+            }
             break;
         case kDragon:
-            pay.goods = kDragonScale;
-            pay.item = L"Dragon Scale";
-            pay.items = L"Dragon Scales";
-            pay.per = scale;
+            pay.coin = kDragonScale;
+            pay.coin_per_unit = kCovenantRewards;
             break;
         case kForest:
-            if (deed == Deed::InvasionWon && forest) {
-                pay.rank_points = scale;
+            if (won && forest) {
+                pay.rank_points = kCovenantRewards;
                 pay.lot = kForestLot;
             }
             break;
@@ -108,6 +99,24 @@ Pay pay_for(Deed deed, int v, int scale, bool forest, bool sunlight_here) {
             break;
     }
     return pay;
+}
+
+int sunlight_medals(int v, bool sunlight_here) {
+    // The game's own rule (BlockClear2_1): a boss cleared with a Warrior of Sunlight in the party pays everyone the
+    // Sunlight Medal's lot. The warrior's own comes kCovenantRewards times.
+    return v == kSunlight ? kCovenantRewards : sunlight_here ? 1 : 0;
+}
+
+const wchar_t* item_name(int32_t goods, int n) {
+    const bool one = n == 1;
+    switch (goods) {
+        case kHumanity: return L"Humanity";
+        case kSouvenir: return one ? L"Souvenir of Reprisal" : L"Souvenirs of Reprisal";
+        case kEyeOfDeath: return one ? L"Eye of Death" : L"Eyes of Death";
+        case kDragonScale: return one ? L"Dragon Scale" : L"Dragon Scales";
+        case kSunlightMedal: return one ? L"Sunlight Medal" : L"Sunlight Medals";
+        default: return one ? L"item" : L"items";
+    }
 }
 
 void add_rank_points(int n) {

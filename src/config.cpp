@@ -22,21 +22,11 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.allow_invaders = settings_parse_bool(val);
         } else if (key == "invasionrewards") {
             c.invasion_rewards = settings_parse_bool(val);
-        } else if (key == "covenantrewards") {
-            const int n = std::atoi(val.c_str());
-            c.covenant_rewards = n < 0 ? 0 : n > 5 ? 5 : n;
-        } else if (key == "curseminutes") {
-            const int n = std::atoi(val.c_str());
-            c.curse_minutes = n < 0 ? 0 : n > 60 ? 60 : n;
-        } else if (key == "indictmentcurse") {
-            c.indictment_curse = settings_parse_bool(val);
         } else if (key == "darkmoonprotectors") {
             const int n = std::atoi(val.c_str());
             c.darkmoon_protectors = n < 0 ? 0 : n > 4 ? 4 : n;
-        } else if (key == "darkmoonsummons") {
-            c.darkmoon_summons = settings_parse_bool(val);
-        } else if (key == "forestsummons") {
-            c.forest_summons = settings_parse_bool(val);
+        } else if (key == "covenantsummons") {
+            c.covenant_summons = settings_parse_bool(val);
         } else if (key == "covenantitems") {
             c.covenant_items = settings_parse_bool(val);
         } else if (key == "invasioncooldown") {

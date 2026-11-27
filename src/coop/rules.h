@@ -23,6 +23,7 @@ struct State {
     bool teammate_boss_fight = false;  // a living co-op teammate has a boss gauge up: no rest, no travel
     bool team_invasion = false;  // we invade, undecided, another invader stands: our fall waits (spectate.cpp)
     int own_chr_type = -1;    // guest: our chr type at home (0 human, 8 hollow)
+    bool protector = false;   // guest: a blade of the Darkmoon (2.8.0): arrives as a white phantom (hk_arrival)
     // The host's world rules (the host decides, guests mirror them).
     int world_rules = 0;      // Ominous Tome: 0 none, 1 allies are hostile, 2 allies fight in teams, 3 free for all
                               // (1.4.0: allies hostile and locked on to)

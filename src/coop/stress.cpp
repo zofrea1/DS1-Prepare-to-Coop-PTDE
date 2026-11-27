@@ -593,6 +593,13 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "useitem %d: in the log", id);
         return true;
     }
+    if (std::strcmp(cmd, "nancopy") == 0) {
+        // nancopy: an other player's character here is put at (nan, nan, nan), as a copy was on the Deck (2.8.0's
+        // copy_nan_watch test).
+        InterlockedExchange(&g_cov_req, 12);
+        std::snprintf(reply, size, "nancopy: in the log");
+        return true;
+    }
     if (std::strcmp(cmd, "fakeinvader") == 0) {
         // fakeinvader [N]: the host counts N invaders that are not there (1 when left out, 0 none): the blades' test, and
         // the invader limit's (2.8.0).
@@ -866,6 +873,8 @@ void tick() {
             session::protect();
         } else if (c == 8) {
             session::test_invader(static_cast<int>(g_cov_a));
+        } else if (c == 12) {
+            session::test_nan_copy();
         } else if (c == 10) {
             LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
                      items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");

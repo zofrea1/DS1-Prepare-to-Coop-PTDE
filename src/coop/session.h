@@ -114,6 +114,7 @@ void test_deed(int deed, int units, bool forest);
 void test_curse(int seconds);
 void test_indicted();  // as if a co-op player we killed had indicted us
 void test_invader(int n);
+void test_nan_copy();  // diagnostics: an other player's character here put at (nan, nan, nan)
 // Diagnostics: the map code ("0C00" = the Darkroot Garden) a Forest Hunter's summon goes to, and a summon tried now.
 // HOST: only a world whose host's name holds it ("": any, as in play). RING: a ring id put on for the test (0: none).
 void test_forest(const char* map, const char* host, int ring);

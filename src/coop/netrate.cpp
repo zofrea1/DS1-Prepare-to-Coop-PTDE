@@ -320,6 +320,11 @@ float g_out_f = 0.0f;
 void __stdcall player_snap_c(uint32_t manip) {
     note_update(manip, g_in_gap, g_player_slack, false);
     const double gap = g_in_gap;
+    // Two updates in one frame at the same place: nothing to cover, and no 0 / 0 (2.8.0).
+    if (!(gap > 0) && !(g_in_dist > 0)) {
+        g_out_d = 0.0;
+        return;
+    }
     g_out_d = static_cast<double>(g_in_dist) / (gap > 0 && gap < g_player_snap_floor ? g_player_snap_floor : gap);
 }
 

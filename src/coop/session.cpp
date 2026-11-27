@@ -3246,7 +3246,12 @@ void host_answer(const Pending& p) {
     // from its first frame here (and again on arrival, for what changed during the load). Until 1.4.0 the map flags
     // came on arrival only, and a guest's game ran our world's events through the load on its copy of our maps as
     // it was: its own progress, or another world it had visited (2026-11-02: Darksim's, at Firelink).
-    if (w.status == kOk && !p.invade) {
+    // An invader too (2.8.0): its game ran our world on its own progress, so a one-time enemy or a boss we had
+    // killed stood alive there until our games' report took its health, and a boss's death then ran in the
+    // invader's game (2026-11-27, the Deck in kicuch's Darkroot: the halberd Black Knight dropped dead in front of
+    // it, then the Moonlight Butterfly's defeat sent it home). It goes into the invader's visited-world store, as a
+    // guest's copy does, so nothing of it reaches the invader's own world.
+    if (w.status == kOk) {
         send_world_globals(p.from);
         send_world_flags(p.from);
     }
@@ -5563,6 +5568,101 @@ void stray_copy_watch() {
     strays.swap(seen);
 }
 
+// Guarded copies for copy_nan_watch (a function that holds containers cannot use __try itself).
+bool nan_read(void* dst, uint32_t src, size_t n) {
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(src)), n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool nan_write(uint32_t dst, const void* src, size_t n) {
+    __try {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(dst)), src, n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool finite3(const float* v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
+
+// The offsets in [base, base + size) whose 32 bits read as a float that is not a number or infinite (all exponent
+// bits set). Not every such word is a float (a pointer can look like one): a hint for the log, nothing is changed.
+std::string nonfinite_fields(uint32_t base, size_t size) {
+    uint8_t buf[0x400];
+    if (!base || size > sizeof(buf) || !nan_read(buf, base, size)) return " (unreadable)";
+    std::string out;
+    int n = 0;
+    for (size_t at = 0; at + 4 <= size; at += 4) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, buf + at, 4);
+        if ((bits & 0x7F800000u) != 0x7F800000u) continue;
+        if (n++ < 16) {
+            char b[16];
+            std::snprintf(b, sizeof(b), " +0x%X", static_cast<unsigned>(at));
+            out += b;
+        }
+    }
+    if (n > 16) out += " ...";
+    return n ? out : " none";
+}
+
+// A player's character here whose position is not a number (2.8.0; the Deck, 2026-11-27: Rikimaru TM's copy in an
+// invaded Undead Burg stood at (nan, nan, nan) from 3 s after it was made to the end of the invasion: drawn nowhere
+// while their own game hit us, and the Death Knell's camera stayed on the player it showed before). The copy's move
+// steps from where its body stands toward the last position received, so a body at NaN never comes back by itself.
+// It is put where their own game has them (their Info, every second), and the first time the fields of its body,
+// its network move and the character that are not numbers are logged, to find where it came from.
+void copy_nan_watch() {
+    static std::set<uint64_t> told, put, waiting;
+    static int lines = 0;
+    if (g_role == Role::None || game::loading()) {
+        told.clear();
+        put.clear();
+        waiting.clear();
+        return;
+    }
+    const int here = game::map_id();
+    for (const auto& [chr, id] : g_chr_peer) {
+        game::Vec3 at{};
+        if (!game::chr_position(chr, &at)) continue;
+        const float v[3] = {at.x, at.y, at.z};
+        if (finite3(v)) continue;
+        const PeerInfo* p = nullptr;
+        for (const auto& q : g_peers) p = q.id == id ? &q : p;
+        const char* name = p ? p->name.c_str() : "a player";
+        uint32_t ctrl = 0, phys = 0, manip = 0;
+        if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x1C, &phys) || !phys) continue;
+        read32(chr + 0x2C, &manip);
+        if (!told.count(id) && lines < 40) {
+            told.insert(id);
+            ++lines;
+            LOG_INFO("[coop] %s's character %08X here stands at (%f, %f, %f): not numbers in its body %08X:%s; its "
+                     "network move %08X:%s; the character:%s", name, chr, at.x, at.y, at.z, phys,
+                     nonfinite_fields(phys, 0x200).c_str(), manip, nonfinite_fields(manip, 0x300).c_str(),
+                     nonfinite_fields(chr, 0x400).c_str());
+        }
+        if (!p || p->dead || p->map != here || now() - p->pos_at > 2.0 || !finite3(p->pos)) {
+            if (!waiting.count(id) && lines < 40) {
+                waiting.insert(id);
+                ++lines;
+                LOG_INFO("[coop] %s's character waits for a position from their game (none fresh in this map)", name);
+            }
+            continue;
+        }
+        if (!nan_write(phys + 0x10, p->pos, sizeof(float) * 3)) continue;
+        if (!put.count(id) && lines < 40) {
+            put.insert(id);
+            ++lines;
+            LOG_INFO("[coop] %s's character put where their game has them, (%.1f, %.1f, %.1f) in map %08X", name,
+                     p->pos[0], p->pos[1], p->pos[2], static_cast<uint32_t>(here));
+        }
+    }
+}
+
 // The other players' characters are updated every frame wherever they stand, as the event command "Set Network
 // Update Rate: Always" (2004[34], 0xD6D780) does for the Hellkite: chr+0x1FD bit 0 fixes the rate chr+0xF4 at 0.
 // Otherwise WorldChrMan's update (0xE3F7D7..0xE3F8D7) gives a character off screen a lower rate and one whose state
@@ -7096,6 +7196,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 relay.role = role;
                 broadcast(relay, true, from);  // tell the other guests
                 peer(from)->arrived_at = now();
+                if (m.invader) {
+                    // Our world's state for an invader too (2.8.0), as for a guest: what changed during its load.
+                    send_world_globals(from);
+                    send_world_flags(from);
+                }
                 if (!m.invader) {
                     send_world_globals(from);
                     send_world_flags(from);
@@ -7138,14 +7243,14 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             break;
         }
         case kWorldFlags: {
-            // With the welcome (before the load) and on arrival.
-            if (from != g_host || g_role != Role::Guest || g_invade) return;
+            // With the welcome (before the load) and on arrival; an invader's too (2.8.0: see host_answer).
+            if (from != g_host || g_role != Role::Guest) return;
             if (g_step != Step::InWorld && g_step != Step::Joining && g_step != Step::Loading) return;
             on_world_flags(data + sizeof(Header), size - static_cast<uint32_t>(sizeof(Header)));
             break;
         }
         case kWorldGlobals: {
-            if (from != g_host || g_role != Role::Guest || g_invade) return;
+            if (from != g_host || g_role != Role::Guest) return;
             on_world_globals(data + sizeof(Header), size - static_cast<uint32_t>(sizeof(Header)));
             break;
         }
@@ -9109,6 +9214,7 @@ void tick() {
     knell_anims_tick();
     player_net_watch();
     stray_copy_watch();
+    copy_nan_watch();
     itemshare_tick();
     // The host: our bonfires' kindling to the guests whenever it changes (a light, a Kindle, a guest's Kindle).
     if (world::bonfires_changed() && g_role == Role::Host && g_lobby) send_bonfires(0);
@@ -9767,6 +9873,19 @@ void test_invade(const char* host) {
     g_test_target = host ? host : "";
     for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     invade();
+}
+
+void test_nan_copy() {
+    for (const auto& [chr, id] : g_chr_peer) {
+        uint32_t ctrl = 0, phys = 0;
+        if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x1C, &phys) || !phys) continue;
+        const float nan3[3] = {std::nanf(""), std::nanf(""), std::nanf("")};
+        const bool ok = nan_write(phys + 0x10, nan3, sizeof(nan3));
+        LOG_INFO("[diag] nancopy: %s's character %08X put at (nan, nan, nan)%s", steam::persona(id).c_str(), chr,
+                 ok ? "" : ": the write failed");
+        return;
+    }
+    LOG_INFO("[diag] nancopy: no other player's character here");
 }
 
 void test_invader(int n) {

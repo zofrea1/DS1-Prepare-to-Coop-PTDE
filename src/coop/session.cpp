@@ -5702,7 +5702,10 @@ void copy_nan_watch() {
                      nonfinite_fields(phys, 0x200).c_str(), manip, nonfinite_fields(manip, 0x300).c_str(),
                      nonfinite_fields(chr, 0x400).c_str());
         }
-        if (!p || p->dead || p->map != here || now() - p->pos_at > 2.0 || !finite3(p->pos)) {
+        // During a cutscene or a load their position and map do not go together (the crow's flight reports
+        // Firelink's landing with the Asylum's map), as the Death Knell and the group invasions know: no warp then.
+        const bool away = p && (p->event_anim == kReportCutscene || p->event_anim == kReportLoading);
+        if (!p || p->dead || away || p->map != here || now() - p->pos_at > 2.0 || !finite3(p->pos)) {
             if (!waiting.count(id) && lines < 40) {
                 waiting.insert(id);
                 ++lines;
@@ -5712,9 +5715,13 @@ void copy_nan_watch() {
         }
         if (warped.count(id) && now() - warped[id] < 0.5) continue;
         warped[id] = now();
-        const uint32_t floor = p->floor_map >= 0 && p->floor_index >= 0 && now() - p->floor_at <= 3.0
-                                   ? rules::floor_by_id(p->floor_map, p->floor_index)
-                                   : 0;
+        // Their floor only when it is a collision of this map that is loaded here; else the warp alone.
+        uint32_t floor = 0;
+        if (p->floor_map >= 0 && p->floor_index >= 0 && now() - p->floor_at <= 3.0 &&
+            (static_cast<uint32_t>(p->floor_map) & 0xFFFF0000u) == (static_cast<uint32_t>(here) & 0xFFFF0000u)) {
+            floor = rules::floor_by_id(p->floor_map, p->floor_index);
+            if (floor && !rules::floor_ready(floor)) floor = 0;
+        }
         // Every copy of the position first (the warp alone did not always hold: a copy left at NaN in the body or
         // its network move took it back the next frame), then the warp, which starts the body's move over.
         const int mended = mend_positions(phys, kBodyPositions, sizeof(kBodyPositions) / sizeof(kBodyPositions[0]),
@@ -8985,10 +8992,12 @@ void reconfigure_tick() {
             g_cfg.covenant_summons = cfg.covenant_summons;
             LOG_INFO("[coop] Settings page: covenant summons %s", cfg.covenant_summons ? "on" : "off");
             if (!cfg.covenant_summons) {
-                // At once: a lobby list still out is not answered, a summon whose world is still closing does not go.
+                // At once: a lobby list still out is not answered. A summon whose world is still closing keeps
+                // g_cov_go: covenant_summons_tick calls it off once the world has closed (the switch is off by then),
+                // and that keeps g_reopen_world, so the world opens again. Zeroed here (up to Grok review 5d8b2b56),
+                // the tick took the closing world for an open one and dropped the reopening: the world stayed shut.
                 ++g_cov_probe_gen;
                 g_cov_probing = false;
-                if (g_cov_go != 2) g_cov_go = 0;
             }
         }
         if (in_session()) return;  // the rest when the session ends
@@ -9597,7 +9606,8 @@ void covenant_summons_tick() {
     }
     // Home again after a summon that closed our world: it opens again (quietly when it never left). Open already (a
     // forced opening came first): nothing more to open, and a later close of ours stays a close.
-    if (g_reopen_world && g_role == Role::Host) {
+    // A world still closing (Step::Closing keeps Role::Host until the game session has ended) is not open.
+    if (g_reopen_world && g_role == Role::Host && g_step != Step::Closing) {
         g_reopen_world = false;
         LOG_INFO("[coop] Home after a covenant's summon: our world is open already");
     }

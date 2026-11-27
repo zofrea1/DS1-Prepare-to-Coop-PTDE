@@ -677,6 +677,7 @@ constexpr const wchar_t* kMsgIndictMarked = L"Indicted: your world must stay ope
 constexpr const wchar_t* kMsgStaysOpen = L"Your world must stay open to invaders for another {}";
 constexpr const wchar_t* kMsgForcedOpenNow = L"Your world is open to invaders: it must stay open for another {}";
 constexpr const wchar_t* kMsgForcedOver = L"Your world may be closed again";
+constexpr const wchar_t* kMsgForcedWaits = L"Your world must still stay open for {}: that time waits until you are back";
 constexpr const wchar_t* kMsgPenaltyServed = L"The invaders have done what they came for: your world is free again";
 constexpr const wchar_t* kMsgCurseHolds = L"The curse laid on your world by another holds for another {}";
 constexpr const wchar_t* kMsgCurseRemains = L"The curse laid on your world still holds: {} left";
@@ -1093,7 +1094,9 @@ bool g_curse_end_owed = false;      // a curse passed away from home: its disast
 std::wstring g_curse_by_name;       // ... and their name (for the line after a reload)
 // 2.8.0, what a covenant deed costs at home. A Gravelord Servant whose Eye of Death cursed a world, and an invader who
 // was indicted, keep their own world open, to invaders too whatever AllowInvaders says, for kForcedOpen: it cannot be
-// closed, left for another world or invaded from, and it opens again by itself (after a load, a restart). Meanwhile
+// closed or left to join another world (a blade's summon included), and it opens again by itself (after a load, a
+// restart). Invading stays open to them (the orbs, a Forest Hunter's summon; the search runs with the world open, as a
+// group invasion's does): while they are away the time waits, and the world opens again once they are back. Meanwhile
 // it takes invaders without the invader limit (MaxPlayers still holds) and without InvasionCooldown. Like a curse
 // laid on the world, the time runs only while the character stands in their own world, and both are kept per
 // character across a quit (PTDE-Coop-Curses.txt): neither ends early by playing elsewhere, by restarting, or (the
@@ -1110,6 +1113,7 @@ double g_indict_until = 0;
 // When the curse laid on our world ends, whichever of the two lasts longer (0: none).
 double curse_end() { return std::max(g_curse_until, g_indict_until); }
 double g_forced_until = 0;
+bool g_leave_to_invade = false;     // our close is the way out to an invasion: a forced opening lets it through
 // The worlds our Eye of Death cursed (their hosts' Steam ids) and until when one of them invading us comes for
 // vengeance (the line only).
 std::map<uint64_t, double> g_cursed_by_us;
@@ -2297,7 +2301,9 @@ void penalties_tick() {
         g_last_state = 0;
         penalties_save();
     }
+    // (not while our group invasion or a covenant's summon is on its way out: its close comes before its knock)
     if (forced_open() && g_role == Role::None && home && game::player() && !world::local_dead() &&
+        g_group.phase == GroupPhase::None && g_cov_go == 0 &&
         (opened_at == 0 || t - opened_at > 30.0)) {  // (again only after 30 s: a lobby Steam would not make)
         opened_at = t;
         LOG_INFO("[coop] Our world must stay open (%d s left): it opens", forced_left());
@@ -4874,6 +4880,7 @@ void guest_arrived() {
         }
         int defeat = g_host_coop_players;
         say(fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)));
+        if (forced_open()) say(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
     } else {
         say(g_protect ? kMsgBladeMission : kMsgGuestMission);
         g_protect_peace = 0;
@@ -6360,6 +6367,13 @@ void group_list() {
         int closed = 0;
         for (uint64_t l : found) {
             if (l == g_lobby || steam::lobby_owner(l) == me) continue;
+            if (!g_test_target.empty()) {
+                // A test's group invasion (coopinvade HOST while hosting) goes to the named host or nowhere, as a
+                // test's own invasion does: never into a stranger's world.
+                std::string name = steam::lobby_data(l, "ptdesc_name");
+                for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (name.find(g_test_target) == std::string::npos) continue;
+            }
             const bool takes = steam::lobby_data(l, "ptdesc_invade") == "1";
             if (!takes && steam::lobby_data(l, "ptdesc_boss") != "1") {
                 ++closed;  // takes no invaders at all (AllowInvaders off, or an older host's boss fight)
@@ -6513,7 +6527,9 @@ void group_go() {
     // Only now does our world stop taking invaders: the close below hides its lobby and answers no knock (a knock
     // waiting for its answer is dropped). No invader is in it (group_refusal just said so).
     set_group_phase(GroupPhase::Leaving, "a world holds our places");
+    g_leave_to_invade = true;  // a world that must stay open goes invading too (2.8.0)
     leave();  // our close: the Bye, then our game session ends once the guests are gone (host_close_tick)
+    g_leave_to_invade = false;
 }
 
 void group_on_answer(uint64_t from, const GroupAnswerMsg& m) {
@@ -9331,7 +9347,9 @@ void close_for_covenant(int what) {
     g_cov_go_at = now();
     g_reopen_world = true;
     g_reopen_said = false;
+    g_leave_to_invade = what == 1;  // a Forest Hunter's summon invades: it goes from a world that must stay open too
     leave();
+    g_leave_to_invade = false;
 }
 
 // Our world is open: a world that calls for our covenant is looked for first, without closing ours (a lobby list);
@@ -9360,7 +9378,8 @@ void covenant_probe(int what) {
             ++calls;
         }
         LOG_INFO("[coop] Covenant summons (our world open): %zu world(s) call for us", calls);
-        if (calls == 0 || !g_cfg.covenant_summons || g_role != Role::Host || !alone_at_home() || forced_open() ||
+        if (calls == 0 || !g_cfg.covenant_summons || g_role != Role::Host || !alone_at_home() ||
+            (forced_open() && what != 1) ||
             world::local_dead() || world::boss_fight() || knell::viewing()) {
             return;
         }
@@ -9419,7 +9438,11 @@ void covenant_summons_tick() {
     if (!forest && vow != covenant::kDarkmoon) return;
     if (now() < (forest ? g_forest_next : g_protect_next)) return;
     g_cov_next = now() + 40.0;
-    if (forced_open() || world::local_dead() || world::boss_fight() || knell::viewing() || !alone_at_home()) return;
+    // A world that must stay open may still be left to invade (a Forest Hunter), not to join (a blade).
+    if ((forced_open() && !forest) || world::local_dead() || world::boss_fight() || knell::viewing() ||
+        !alone_at_home()) {
+        return;
+    }
     if (g_role == Role::Host) {
         covenant_probe(forest ? 1 : 3);
     } else if (forest) {
@@ -9490,7 +9513,8 @@ void join() {
 }
 
 void invade() {
-    if (refuse_while_forced()) return;  // (a group invasion would close our world too)
+    // A world that must stay open (2.8.0) may still invade: the search runs with the world open (group_invade), and
+    // the time waits while we are away (penalties_tick).
     // Hosting (1.6.0): the whole party invades another world together, or the orb calls our search off.
     if (g_role == Role::Host) {
         group_invade();
@@ -9520,7 +9544,7 @@ void leave() {
         LOG_INFO("[coop] Leave request ignored (the session is already closing)");
         return;
     }
-    if (g_role == Role::Host && refuse_while_forced()) return;
+    if (g_role == Role::Host && !g_leave_to_invade && refuse_while_forced()) return;
     Simple bye{};
     fill_header(&bye, kBye);
     broadcast(bye);

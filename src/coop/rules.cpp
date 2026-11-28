@@ -3224,10 +3224,11 @@ constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 1
 // every game, the invader's included, as the co-op players' runs of a lift always did. An invader's own game calls the
 // lift itself only while no co-op player is in either map (nobody whose lift could disagree with its own).
 // Anor Londo's lift by the first bonfire (event 11510220, object 1511050, area 1512350; m15_01) tests no session:
-// "the player" stepping onto it plays its ride down once, and the event's flag keeps it down. An invader who rode it
-// first in a fresh world went down in its own game alone, the co-op players' lift staying at the top (2.8.0, the
-// user). Listed here, a co-op game in the map takes the invader on it for its own player: its run reaches every game,
-// and the invader's own copy, which went down already, lets it pass.
+// "the player" stepping onto it plays its ride down once, and the event's flag keeps it down. An invader's own run of
+// it already reaches a co-op game in the same map (hk_event_sync takes any remote player's run there: the two-PC test
+// of 2026-11-27 22:08, an invader first on it in a fresh world, the host took "a run from player 10003" and its lift
+// went down too). Listed here as well, so that a co-op game also calls it for an invader standing on it whose run it
+// did not take; the copy that has run already lets the other pass (a one-time event).
 const InvaderLift kInvaderLifts[] = {{11020301, 0x0A020000, 0x0A010000},
                                      {11600200, 0x10000000, 0x0A020000},
                                      {11510220, 0x0F010000, 0x0F010000}};

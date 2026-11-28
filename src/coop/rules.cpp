@@ -3223,7 +3223,14 @@ constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 1
 // "player in the call area" tests (EcTestRegionSide) for an invader standing in that area too, and its run reaches
 // every game, the invader's included, as the co-op players' runs of a lift always did. An invader's own game calls the
 // lift itself only while no co-op player is in either map (nobody whose lift could disagree with its own).
-const InvaderLift kInvaderLifts[] = {{11020301, 0x0A020000, 0x0A010000}, {11600200, 0x10000000, 0x0A020000}};
+// Anor Londo's lift by the first bonfire (event 11510220, object 1511050, area 1512350; m15_01) tests no session:
+// "the player" stepping onto it plays its ride down once, and the event's flag keeps it down. An invader who rode it
+// first in a fresh world went down in its own game alone, the co-op players' lift staying at the top (2.8.0, the
+// user). Listed here, a co-op game in the map takes the invader on it for its own player: its run reaches every game,
+// and the invader's own copy, which went down already, lets it pass.
+const InvaderLift kInvaderLifts[] = {{11020301, 0x0A020000, 0x0A010000},
+                                     {11600200, 0x10000000, 0x0A020000},
+                                     {11510220, 0x0F010000, 0x0F010000}};
 // The levers that call New Londo's lift (11600200's "IF ObjAct Executed": Firelink's 11020202, New Londo's 11600203).
 // That test (EcTestObjActExecuted, vtable 0x11DE238, slot 1 = 0xBB2D80, thiscall(cond, dt, event), ret 8; +0x18 the
 // ObjAct id) passes the frame our own player executes it: [0x137D790]+0x230 holds the id and +0x22C is 0 (0xE8FAF0,

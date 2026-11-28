@@ -2630,6 +2630,55 @@ bool install_param_guard() {
     return patch(kParamLookup, k, jmp, sizeof(jmp));
 }
 
+// ---------------------------------------------------------------- a kill by a player the session does not list
+// Our character killed by another player (0xD5BDE0): the game finds the killer's character (0xE3DA00), its session
+// member by network id (0xD29820: the member's +0x2C, -1 when it is not listed) and that index's record in a table of
+// three (0xC02CC0: 0 for any other index), and reads the record's word +8 for the notice it sends the session
+// (0xD66130, type 0x20). A killer the session did not list (a blade whose game had gone to the title and come back,
+// killed by the invader, 2026-11-27) or one at member index 3 or above (sessions of more than four) made that read
+// fault: the game crashed at 0xD5BE61. The notice is left out then; the death goes on as the game's own.
+constexpr uint32_t kKillRecordUse = 0x00D5BE61;  // movzx edx,word [eax+8] ; mov eax,[0x1378700]
+constexpr uint32_t kKillRecordBack = 0x00D5BE6A;
+constexpr uint32_t kKillNoticeDone = 0x00D5BE86;  // after the notice's call (0xD66130, stdcall, 4 arguments)
+volatile LONG g_kill_records_missing = 0;
+
+static __declspec(naked) void hk_kill_record() {
+    __asm {
+        test eax, eax
+        jz none
+        movzx edx, word ptr [eax + 8]
+        mov eax, dword ptr ds:[0x01378700]
+        push kKillRecordBack
+        ret
+    none:
+        add esp, 4  // the notice's last argument, pushed before 0xC02CC0
+        lock inc g_kill_records_missing
+        push kKillNoticeDone
+        ret
+    }
+}
+
+bool install_kill_record_guard() {
+    static const uint8_t k[9] = {0x0F, 0xB7, 0x50, 0x08, 0xA1, 0x00, 0x87, 0x37, 0x01};
+    if (!bytes_match(kKillRecordUse, k, sizeof(k))) return false;
+    uint8_t jmp[9];
+    std::memset(jmp, 0x90, sizeof(jmp));
+    jmp[0] = 0xE9;
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&hk_kill_record) - (kKillRecordUse + 5));
+    std::memcpy(jmp + 1, &rel, 4);
+    return patch(kKillRecordUse, k, jmp, sizeof(jmp));
+}
+
+void kill_record_tick() {
+    static LONG told = 0;
+    const LONG n = g_kill_records_missing;
+    if (n != told) {
+        told = n;
+        LOG_INFO("[coop] Killed by a player the session does not list (or at member index 3 or above): the game's "
+                 "notice of it left out, not the crash it made at 0xD5BE61 (%ld so far)", n);
+    }
+}
+
 // ---------------------------------------------------------------- a death that does not reach its respawn
 // A death is the global script's chain OnEvent_4000 ("YOU DIED") -> SoloPlayDeath -> SoloPlayDeath_TextWait ->
 // SoloPlayDeath_1 -> SoloPlayDeath_2, which asks for the respawn warp (WarpNextStageKick) and clears flag 4000. One
@@ -2800,6 +2849,10 @@ bool install() {
         ++failed;
         LOG_ERROR("[coop] Player param lookup guard did not match this build");
     }
+    if (!install_kill_record_guard()) {
+        ++failed;
+        LOG_ERROR("[coop] The guard of a kill by an unlisted player (0xD5BE61) did not match this build");
+    }
     for (uint32_t site : kMultiDopingSites) {
         if (!redirect_call(site, kMultiDoping, reinterpret_cast<void*>(&no_multi_doping))) {
             LOG_ERROR("[coop] Enemy scaling: the game's own boss co-op buff at %08X did not match this build", site);
@@ -2886,6 +2939,7 @@ void set_host_scaling(const int* s) {
 }
 
 void tick() {
+    kill_record_tick();
     if (game::loading()) {
         g_settled_at = 0;
     } else if (g_settled_at == 0) {

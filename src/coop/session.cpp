@@ -29,6 +29,7 @@
 #include "text.h"
 #include "world.h"
 #include "version.h"
+#include "../title.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -1174,6 +1175,8 @@ int g_estus_kept = 0;     // charges set aside for the trip home
 int g_estus_arrival = 0;  // the charges the flask held before they were set aside
 // Host: since when we have had no character (0: we have one), and whether the lobby is hidden for it.
 double g_away_since = 0;
+// A co-op teammate whose game has had no character this long (s) is not standing for a held death (title_tick).
+constexpr double kTeammateAwayMax = 45.0;
 bool g_hidden = false;
 // Host: steam::reconnects() when our lobby was made, and the game's own session was lost while we hosted (see
 // host_lobby_watch).
@@ -7264,6 +7267,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 } else if (p->event_anim != 0 || p->event_free_since == 0) {
                     p->event_free_since = now();
                 }
+                if (more2.event_anim == kReportLoading) {
+                    if (p->away_since == 0) p->away_since = now();
+                } else {
+                    p->away_since = 0;
+                }
                 p->event_anim = more2.event_anim;
             }
             InfoMore3 more3{};
@@ -9125,7 +9133,48 @@ void protect_tick();           // below (2.8.0, blades of the Darkmoon)
 void curse_knock_tick();       // below (2.8.0, the Eye of Death)
 void covenant_summons_tick();  // below (2.8.0, Forest Hunters and blades of the Darkmoon)
 
+// The title screen ends a session for a guest, an invader and a blade of the Darkmoon (2.8.0). The game's own leave
+// as the in-game step ends (0xEE2A97) is skipped in a seamless session, as every map load ends that step too, so a
+// return to the title kept the session: a blade whose game went to the title as it arrived stayed in the host's
+// session with no character (the host saw it come, could not see it, and spectated it when it fell), and the next
+// character loaded at the title went straight into the host's world, its own world's flags with it (2026-11-27). The
+// title movie opening is the title screen's start (title.cpp). A host keeps its session (its lobby is hidden while
+// it has no character: host_hide_while_away). Without the movie hook, a guest with no character for 90 s ends it.
+void title_tick() {
+    static unsigned seen = title_entries();
+    static double away_from = 0;
+    const unsigned entries = title_entries();
+    const bool title = entries != seen;
+    seen = entries;
+    if (g_role != Role::Guest) {
+        away_from = 0;
+        return;
+    }
+    bool end = title;
+    if (!title_watched()) {
+        if (game::player()) {
+            away_from = 0;
+        } else if (away_from == 0) {
+            away_from = now();
+        } else if (now() - away_from > 90.0) {
+            end = true;
+        }
+    }
+    if (!end) return;
+    away_from = 0;
+    LOG_INFO("[coop] The title screen: the session ends here (%s; step %d, game session %d)",
+             g_invade ? "we invaded" : g_protect ? "a blade of the Darkmoon" : g_forest ? "a Forest Hunter" : "a guest",
+             static_cast<int>(g_step), game::session_state());
+    Simple bye{};
+    fill_header(&bye, kBye);
+    broadcast(bye);
+    rules::state().leaving = true;
+    if (game::session_state() != 0) game::leave_session();
+    finish(L"");
+}
+
 void tick() {
+    title_tick();
     {
         std::vector<std::wstring> lines;
         {
@@ -9449,13 +9498,17 @@ void tick() {
                 const std::vector<party::Remote> members = party::remotes();
                 for (const auto& p : g_peers) {
                     if (!coop_member(p, members)) continue;
-                    all_dead &= p.dead;
+                    // A teammate whose game has had no character for longer than any load (back at the title
+                    // screen) does not stand: a host's death waited on a blade whose game had gone to the title,
+                    // and spectated a character that was not there (the Deck, 2026-11-27).
+                    const bool gone = p.away_since > 0 && now() - p.away_since > kTeammateAwayMax;
+                    all_dead &= p.dead || gone;
                     if (!boss_mate && !p.dead && p.boss_fight && now() - p.last_seen <= 5.0) boss_mate = &p;
                     spectate::Teammate t;
                     t.id = p.id;
                     t.name = shown_name(p);
                     t.chr = chr_of_peer(p.id);
-                    t.alive = !p.dead;
+                    t.alive = !p.dead && !gone;
                     t.map = p.map;
                     std::copy(std::begin(p.pos), std::end(p.pos), t.pos);
                     t.pos_at = p.pos_at;

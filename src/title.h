@@ -7,3 +7,7 @@
 // as the game opens it (see title.cpp). `coop` is the PrepareToCoop setting; with it off the game keeps its own
 // logo and movie.
 bool title_install(bool coop);
+// How many times the game has opened its title movie (the title screen begins: at start, after Quit Game, and after
+// any other return to the title), and whether that is watched at all (the movie hook is in).
+unsigned title_entries();
+bool title_watched();

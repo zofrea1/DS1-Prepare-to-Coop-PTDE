@@ -196,6 +196,8 @@ uint32_t g_movie_open = kMovieOpen;
 std::wstring g_movie_path;
 std::string g_movie_from;
 LONG g_movie_swaps = 0;
+volatile LONG g_title_entries = 0;
+bool g_title_watched = false;
 
 bool is_title_movie_guarded(const wchar_t* path) {
     __try {
@@ -210,7 +212,9 @@ bool is_title_movie_guarded(const wchar_t* path) {
 }
 
 const wchar_t* __cdecl title_movie_path(const wchar_t* path) {
-    if (!path || g_movie_path.empty() || !is_title_movie_guarded(path)) return path;
+    if (!path || !is_title_movie_guarded(path)) return path;
+    InterlockedIncrement(&g_title_entries);  // the title screen begins (session.cpp ends a session there)
+    if (g_movie_path.empty()) return path;
     if (GetFileAttributesW(g_movie_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         LOG_ERROR("Title: %s is gone; the game's own title movie plays", narrow(g_movie_path).c_str());
         return path;
@@ -298,6 +302,9 @@ bool prepare_movie() {
 
 }  // namespace
 
+unsigned title_entries() { return static_cast<unsigned>(g_title_entries); }
+bool title_watched() { return g_title_watched; }
+
 bool title_install(bool coop) {
     if (!coop) {
         LOG_INFO("Title: the game's own logo (Prepare to Co-op is off)");
@@ -323,6 +330,7 @@ bool title_install(bool coop) {
     if (prepare_movie()) {
         movie = coop::redirect_call(kMovieOpenCall, kMovieOpen, reinterpret_cast<const void*>(&hk_movie_open));
         if (movie) {
+            g_title_watched = true;
             LOG_INFO("Title: \"PREPARE TO CO-OP EDITION\" title movie ready (%s)", g_movie_from.c_str());
             if (own_art && g_movie_from.rfind("built in", 0) == 0) {
                 LOG_INFO("Title: the title movie is the built-in one; for one that ends on your own logo, make "

@@ -7914,6 +7914,100 @@ void set_remote_players(const std::vector<RemotePlayer>& players) { g_remote = p
 
 uint32_t driven_lift_map() { return kDrivenLiftMap; }
 
+// ---------------------------------------------------------------- map objects on a loop, in step in every game
+// Anor Londo's two lifts by the first bonfire (objects 1511401 and 1511402, m15_01) loop their animation 0 for good:
+// the map's load starts it (event 0: 2003[18] [1511401, 0, 1], with flag 12 on), so each game's cages run from that
+// game's own load, and stand at other heights in another game. The user's Deck invaded a world there (2026-11-27):
+// riding a cage down in its own game, it floated and flew about in the host's game, whose cage was elsewhere. The
+// game that leads in a map (session.cpp loop_phase_tick: the host there, else a co-op player, else an invader) sends
+// its cages' time every 2 s, and the other games set theirs to it.
+// The object's animations: obj+0x9C -> {count, slots of 0x60}; a slot's +4 is its animation control (the game's
+// subclass of hkaDefaultAnimationControl, vtable 0x1195A0C, whose update, slot 3, is Havok's 0x7C27F0): +8 the local
+// time (it gains dt x speed (+0x40) each frame and wraps at the duration), +0xC its weight, +0x28 the binding ->
+// +0xC the animation -> +0xC its duration (10.0 s for these cages, read 2026-11-27).
+struct LoopObject {
+    int entity;
+    uint32_t map;  // the map id's high 16 bits
+};
+constexpr LoopObject kLoopObjects[] = {{1511401, 0x0F010000}, {1511402, 0x0F010000}};
+constexpr uint32_t kHavokControlUpdate = 0x007C27F0;
+int g_loop_lines = 0;
+
+float read_float(uint32_t at, bool* ok) {
+    uint32_t v = 0;
+    *ok = read32(at, &v);
+    float f = 0;
+    std::memcpy(&f, &v, 4);
+    return f;
+}
+
+// The control playing the object's loop (the heaviest that runs Havok's update), 0 none.
+uint32_t loop_control(uint32_t obj, float* duration) {
+    uint32_t ctrl = 0, count = 0, slots = 0;
+    if (!obj || !read32(obj + 0x9C, &ctrl) || !ctrl || !read32(ctrl, &count) || !read32(ctrl + 4, &slots) || !slots ||
+        count == 0 || count > 16) {
+        return 0;
+    }
+    uint32_t best = 0;
+    float best_weight = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t c = 0, vt = 0, update = 0, binding = 0, anim = 0;
+        if (!read32(slots + i * 0x60 + 4, &c) || !c || !read32(c, &vt) || !read32(vt + 0xC, &update) ||
+            update != kHavokControlUpdate || !read32(c + 0x28, &binding) || !binding ||
+            !read32(binding + 0xC, &anim) || !anim) {
+            continue;
+        }
+        bool ok1 = false, ok2 = false, ok3 = false;
+        const float weight = read_float(c + 0xC, &ok1);
+        const float dur = read_float(anim + 0xC, &ok2);
+        const float speed = read_float(c + 0x40, &ok3);
+        if (!ok1 || !ok2 || !ok3 || !(dur > 0.05f) || !(speed > 0) || !(weight > best_weight)) continue;
+        best = c;
+        best_weight = weight;
+        *duration = dur;
+    }
+    return best;
+}
+
+std::vector<LoopPhase> loop_phases(uint32_t map) {
+    std::vector<LoopPhase> out;
+    for (const LoopObject& l : kLoopObjects) {
+        if (l.map != map) continue;
+        float dur = 0;
+        const uint32_t c = loop_control(obj_by_entity(l.entity), &dur);
+        bool ok = false;
+        const float t = c ? read_float(c + 8, &ok) : 0;
+        if (c && ok && t >= 0 && t <= dur + 0.01f) out.push_back({l.entity, t, dur});
+    }
+    return out;
+}
+
+bool loop_map(uint32_t map) {
+    for (const LoopObject& l : kLoopObjects) {
+        if (l.map == map) return true;
+    }
+    return false;
+}
+
+void set_loop_phase(int entity, float time, float duration, const char* from) {
+    float dur = 0;
+    const uint32_t c = loop_control(obj_by_entity(entity), &dur);
+    if (!c || std::fabs(dur - duration) > 0.01f || !(duration > 0.05f)) return;
+    bool ok = false;
+    const float ours = read_float(c + 8, &ok);
+    if (!ok) return;
+    float want = std::fmod(time, duration);
+    if (want < 0) want += duration;
+    float off = std::fabs(want - ours);
+    off = (std::min)(off, duration - off);  // around the loop
+    if (off < 0.1f) return;
+    *ptr<float>(c + 8) = want;
+    if (++g_loop_lines <= 40) {
+        LOG_INFO("[coop] Looping object %d: in step with %s's (%.2f s of its %.1f s loop; ours was at %.2f, %.2f s off)",
+                 entity, from, want, duration, ours, off);
+    }
+}
+
 const InvaderLift* invader_lifts(size_t* n) {
     *n = sizeof(kInvaderLifts) / sizeof(kInvaderLifts[0]);
     return kInvaderLifts;

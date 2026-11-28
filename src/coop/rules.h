@@ -221,6 +221,17 @@ bool set_player_chr_type(int chr_type);
 // player is there; `ours`: it is this game; `chr`: that player's character here when it is another game's (0 none
 // yet); `who`: their name, for the log.
 uint32_t driven_lift_map();  // the lift's map (the map id's high 16 bits)
+// Map objects that loop an animation for good (Anor Londo's two lifts by the first bonfire; rules.cpp kLoopObjects),
+// kept in step: the time of each such object loaded here in that map (the map id's high 16 bits), whether a map has
+// any, and our object set to another game's time (`from` names it for the log).
+struct LoopPhase {
+    int entity;
+    float time;
+    float duration;
+};
+std::vector<LoopPhase> loop_phases(uint32_t map);
+bool loop_map(uint32_t map);
+void set_loop_phase(int entity, float time, float duration, const char* from);
 // The lifts between two maps an invader may call (2.8.0; rules.cpp kInvaderLifts): its event, its own map and the map
 // of its other end. session.cpp picks the one co-op game that calls each for the invaders standing in its call areas.
 struct InvaderLift {

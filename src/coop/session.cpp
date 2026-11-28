@@ -178,6 +178,7 @@ enum MsgType : uint8_t {
     kCurse = 56,         // 2.8.0, a Gravelord Servant in the session used an Eye of Death: guest or invader -> host,
                          // host -> all (CurseMsg): the host's world is cursed for its CurseMinutes
     kLiftLever = 57,     // 2.8.0, invader -> all (LiftLeverMsg): it pulled a lever of a lift a co-op game calls for it
+    kLoopPhase = 58,     // 2.8.0, the game that leads in a map -> all (LoopPhaseMsg): its looping objects' times
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -557,6 +558,19 @@ enum RevengeState : uint8_t { kRevengeAsking = 1, kRevengeIndicted = 2, kRevenge
 struct RevengeMsg {
     Header h;
     uint8_t state;  // RevengeState
+};
+// kLoopPhase (2.8.0): the map (high 16 bits) and up to eight looping objects' times there (rules.cpp kLoopObjects).
+uint64_t map_leader(uint32_t map);  // below
+struct LoopPhaseMsg {
+    Header h;
+    uint32_t map;
+    uint8_t count;
+    uint8_t spare[3];
+    struct {
+        int32_t entity;
+        float time;
+        float duration;
+    } e[8];
 };
 // kLiftLever (2.8.0): the ObjAct id of the lever (rules.cpp kInvaderLevers).
 struct LiftLeverMsg {
@@ -7989,6 +8003,21 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             jolly::remote_praise(m.who, chr_of_peer(m.who), p ? shown_name(*p) : std::wstring());
             break;
         }
+        case kLoopPhase: {
+            LoopPhaseMsg m{};
+            if (!as(&m) || m.count > 8 || !game::in_game() || game::loading()) return;
+            const int here = game::map_id();
+            if (here == -1 || (static_cast<uint32_t>(here) & 0xFFFF0000u) != m.map || map_leader(m.map) != from) return;
+            const PeerInfo* by = find_peer(from);
+            // The time it took to get here: half our round trip to them (an older measure counts as 50 ms).
+            const double late = by && by->rtt_ms >= 0 && now() - by->rtt_at < 60.0 ? by->rtt_ms / 2000.0 : 0.05;
+            const std::string who = by ? by->name : steam::persona(from);
+            for (int i = 0; i < m.count; ++i) {
+                rules::set_loop_phase(m.e[i].entity, m.e[i].time + static_cast<float>(late), m.e[i].duration,
+                                      who.c_str());
+            }
+            break;
+        }
         case kLiftLever: {
             LiftLeverMsg m{};
             if (!as(&m) || g_invade || !peer_is_invader(from)) return;
@@ -8713,6 +8742,66 @@ void update_remote_players() {
 // host's, else a co-op guest's (the lowest Steam id), else an invader's. Every game ranks the same players from the
 // maps they report (kInfo, every second), so the games agree within a second of anyone coming or going. A player alone
 // in that map is the one, also a guest whose host is elsewhere.
+// The game that leads in a map for the looping objects there (rules.cpp kLoopObjects): of the session's players
+// standing in it, the host first, then the co-op players, then the invaders, the lowest Steam id within each; 0 none.
+// Every game picks the same one from the same reports.
+uint64_t map_leader(uint32_t map) {
+    const uint64_t self = steam::self();
+    bool any = false;
+    uint64_t best = 0;
+    int best_rank = 0;
+    auto consider = [&](uint64_t id, int rank) {
+        if (!any || rank < best_rank || (rank == best_rank && id < best)) {
+            any = true;
+            best_rank = rank;
+            best = id;
+        }
+    };
+    const int here = game::map_id();
+    if (!game::loading() && here != -1 && (static_cast<uint32_t>(here) & 0xFFFF0000u) == map) {
+        consider(self, g_role == Role::Host ? 0 : g_invade ? 2 : 1);
+    }
+    for (const auto& p : g_peers) {
+        if (p.id == self || p.map == -1 || now() - p.last_seen > 5.0) continue;
+        if ((static_cast<uint32_t>(p.map) & 0xFFFF0000u) != map) continue;
+        consider(p.id, g_role == Role::Guest && p.id == g_host ? 0 : p.invader ? 2 : 1);
+    }
+    return any ? best : 0;
+}
+
+// The leading game sends its looping objects' times every 2 s (kLoopPhase).
+void loop_phase_tick() {
+    static double last = 0;
+    if (now() - last < 2.0) return;
+    last = now();
+    if (g_role == Role::None || !(g_step == Step::Hosting || g_step == Step::InWorld) || g_peers.empty() ||
+        !game::in_game() || game::loading()) {
+        return;
+    }
+    const int here = game::map_id();
+    if (here == -1) return;
+    const uint32_t map = static_cast<uint32_t>(here) & 0xFFFF0000u;
+    if (!rules::loop_map(map) || map_leader(map) != steam::self()) return;
+    const std::vector<rules::LoopPhase> phases = rules::loop_phases(map);
+    if (phases.empty()) return;
+    LoopPhaseMsg m{};
+    fill_header(&m, kLoopPhase);
+    m.map = map;
+    for (const rules::LoopPhase& ph : phases) {
+        if (m.count >= 8) break;
+        m.e[m.count].entity = ph.entity;
+        m.e[m.count].time = ph.time;
+        m.e[m.count].duration = ph.duration;
+        ++m.count;
+    }
+    broadcast(m, false);
+    static int lines = 0;
+    if (++lines <= 5) {
+        LOG_INFO("[coop] Looping objects of map %08X: we lead; sent their times (%d object(s), the first at %.2f s)", map,
+                 m.count, m.e[0].time);
+    }
+}
+
 void lift_driver_tick() {
     static double last = 0;
     if (now() - last < 0.25) return;
@@ -9339,6 +9428,7 @@ void tick() {
         rules::set_peer_spots(spots);
     }
     lift_driver_tick();
+    loop_phase_tick();
     medal_tick();
     curse_tick();
     curse_knock_tick();

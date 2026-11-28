@@ -244,6 +244,13 @@ The full list is in the [1.5.0 release notes](release-notes/v1.5.0.md). 1.4.0 br
 
 The title screen reads PREPARE TO CO-OP EDITION while the co-op is on.
 
+**If Windows Defender removes the mod.** On some PCs Windows Defender reports `xinput1_3.dll` (or `PTC-Achievements.exe`) as `Trojan:Win32/Bearfoos.A!ml` and quarantines it, and the game then starts without the co-op. This is a false positive: `!ml` marks a guess by Defender's machine learning, which a new, unsigned DLL that changes the game in memory can set off. The source of every release is on this page, and this release was reported to Microsoft as a false positive. To get the file back:
+
+1. Open Windows Security, then *Virus & threat protection* > *Protection history*. Select the `Bearfoos.A!ml` entry and choose *Actions* > *Restore* (or *Allow on device*).
+2. So that it is not taken again, add the game's folder as an exclusion: *Virus & threat protection* > *Manage settings* > *Exclusions* > *Add or remove exclusions* > *Add an exclusion* > *Folder*, and choose the folder with `DARKSOULS.exe`.
+
+Do this only for files from this page's Releases or the mod's Nexus page. To check a file, compare its SHA-256 (PowerShell: `Get-FileHash xinput1_3.dll`) with the same file from a fresh download of the release zip.
+
 ## How to play
 
 Rest at any bonfire: each rest gives you every co-op item you do not carry.

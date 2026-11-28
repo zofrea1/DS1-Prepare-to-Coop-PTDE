@@ -2632,11 +2632,12 @@ bool install_param_guard() {
 
 // ---------------------------------------------------------------- a kill by a player the session does not list
 // Our character killed by another player (0xD5BDE0): the game finds the killer's character (0xE3DA00), its session
-// member by network id (0xD29820: the member's +0x2C, -1 when it is not listed) and that index's record in a table of
-// three (0xC02CC0: 0 for any other index), and reads the record's word +8 for the notice it sends the session
-// (0xD66130, type 0x20). A killer the session did not list (a blade whose game had gone to the title and come back,
-// killed by the invader, 2026-11-27) or one at member index 3 or above (sessions of more than four) made that read
-// fault: the game crashed at 0xD5BE61. The notice is left out then; the death goes on as the game's own.
+// member by network id (0xD29820: the member's +0x2C, -1 when it is not listed) and that index's PlayerGameData
+// (0xC02CC0, GameDataMan's block of the other players, widened with MaxPlayers in players.cpp: 0 past the last), and
+// reads its word +8 for the notice it sends the session (0xD66130, type 0x20: who killed whom). A killer the session
+// did not list (a blade whose game had gone to the title and come back, killed by the invader, 2026-11-27) made that
+// read fault: the game crashed at 0xD5BE61. The notice, which had nobody to name, is left out then; the death goes on
+// as the game's own.
 constexpr uint32_t kKillRecordUse = 0x00D5BE61;  // movzx edx,word [eax+8] ; mov eax,[0x1378700]
 constexpr uint32_t kKillRecordBack = 0x00D5BE6A;
 constexpr uint32_t kKillNoticeDone = 0x00D5BE86;  // after the notice's call (0xD66130, stdcall, 4 arguments)
@@ -2674,8 +2675,8 @@ void kill_record_tick() {
     const LONG n = g_kill_records_missing;
     if (n != told) {
         told = n;
-        LOG_INFO("[coop] Killed by a player the session does not list (or at member index 3 or above): the game's "
-                 "notice of it left out, not the crash it made at 0xD5BE61 (%ld so far)", n);
+        LOG_INFO("[coop] Killed by a player the session does not list: the game's notice of it left out, not the "
+                 "crash it made at 0xD5BE61 (%ld so far)", n);
     }
 }
 

@@ -103,14 +103,14 @@ const Def kDefs[kCount] = {
      L"another world, and returns with them after."},
     {-97, 0, 2132, L"Abyssal Eye Orb", L"Leave or disband a co-operative session",
      L"A small black eye orb whose gaze never wavers.\n\nA guest or an invader uses it to return home. A host\n"
-     L"uses it to disband the session."},
+     L"uses it to disband the session, but not before an\ninvader has been in the world for three minutes."},
     {-96, 0, 2007, L"Ominous Tome", L"Change the world rules",
      L"Loose pages of faded writing that describe a rite to\nlay bare one's true nature before one's allies.\n\n"
      L"The host changes the rules of the world with each use."},
     {-95, 0, 2129, L"Dried Fingers", L"Taunt invaders into joining",
-     L"Withered fingers.\n\nThe host uses them to taunt invaders into joining.\n\n"
+     L"Withered fingers.\n\nThe host uses them to taunt invaders into joining,\nand again to stop.\n\n"
      L"Invaders find the world more often, and may come\nagain at once after an invasion, until the world\n"
-     L"is closed."},
+     L"is closed or the taunt is stopped."},
     {-94, 0, 2037, L"Cursed Pendant", L"Cause disasters in one's own world",
      L"An old pendant, scratched and dull. Some say it was\ntaken from the tomb of the Gravelord.\n\n"
      L"Use it in one's own world to bring disaster upon it,\nalone or as host, and again to lift the curse.\n\n"

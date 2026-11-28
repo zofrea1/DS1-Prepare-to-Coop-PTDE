@@ -15,6 +15,7 @@
 #include "vagrants.h"
 
 #include "game.h"
+#include "rules.h"
 #include "handout.h"
 #include "handout_pair.h"
 #include "hook.h"
@@ -569,6 +570,23 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "npcs %d: in the log", n);
         return true;
     }
+    if (std::strcmp(cmd, "look") == 0) {
+        // look N: our own character drawn with look N (0 game, 1 blue, 2 white, 3 dark; -1 back to the role's).
+        int n = -1;
+        sscanf_s(line, "%*s %d", &n);
+        session::set_test_look(n);
+        std::snprintf(reply, size, "look %d", n);
+        return true;
+    }
+    if (std::strcmp(cmd, "chrtype") == 0) {
+        // chrtype N: our own character's chr type set to N (0x455FC0; tests of the phantom looks).
+        int n = 0;
+        sscanf_s(line, "%*s %d", &n);
+        InterlockedExchange(&g_cov_a, n);
+        InterlockedExchange(&g_cov_req, 13);
+        std::snprintf(reply, size, "chrtype %d", n);
+        return true;
+    }
     if (std::strcmp(cmd, "give") == 0) {
         // give ID [N]: N of the goods ID into the inventory (tests).
         int id = 0, n = 1;
@@ -873,6 +891,11 @@ void tick() {
             session::protect();
         } else if (c == 8) {
             session::test_invader(static_cast<int>(g_cov_a));
+        } else if (c == 13) {
+            const int before = game::chr_type();
+            const bool ok = rules::set_player_chr_type(static_cast<int>(g_cov_a));
+            if (const uint32_t me = game::player()) *reinterpret_cast<int*>(me + 0x70) = static_cast<int>(g_cov_a);
+            LOG_INFO("[diag] chrtype: %d -> %d (%s)", before, game::chr_type(), ok ? "set" : "failed");
         } else if (c == 12) {
             session::test_nan_copy();
         } else if (c == 10) {

@@ -336,6 +336,13 @@ struct InfoMore5 {
     int32_t floor_map;    // -1 none
     int32_t floor_index;
 };
+// 2.8.0: how the sender's own character is drawn in every game (rules::kLook...): a blade of the Darkmoon blue, a
+// Forest Hunter white, a Dragon Spirit and a Gravelord Servant whose Eye of Death opened its world dark; 0 the game's.
+struct InfoMore6 {
+    InfoMore5 more5;
+    uint8_t look;
+    uint8_t spare[3];
+};
 struct BonfireMsg {
     Header h;
     int32_t bonfire;
@@ -636,6 +643,7 @@ constexpr const wchar_t* kMsgRulesNeedsNew = L"Free for all needs every player o
 // The first version that knows free for all (world rules 3): an older game takes it for no rules at all.
 constexpr const char* kFreeForAllVersion = "1.4.0";
 constexpr const wchar_t* kMsgTaunt = L"Invaders are taunted into this world";
+constexpr const wchar_t* kMsgTauntOff = L"Invaders are no longer taunted into this world";
 constexpr const wchar_t* kMsgCursed = L"This world is cursed";
 constexpr const wchar_t* kMsgCurseLifted = L"The curse on this world is lifted";
 constexpr const wchar_t* kMsgCurseFaded = L"The curse on this world has faded";  // a curse of a previous game
@@ -1137,6 +1145,11 @@ double g_indict_until = 0;
 // When the curse laid on our world ends, whichever of the two lasts longer (0: none).
 double curse_end() { return std::max(g_curse_until, g_indict_until); }
 double g_forced_until = 0;
+bool g_gravelording = false;  // the forced opening is our own Eye of Death's (2.8.0): drawn dark at home
+bool g_dragon = false;        // our invasion is a Dragon Spirit's (the Dragon Eye, 2.8.0): drawn dark
+bool g_dragon_asked = false;
+double g_invader_since = 0;   // since when an invader has been in the world (0: none; the Abyssal Eye Orb's wait)
+int g_test_look = -1;         // the look forced on our own character (test command "look"), -1 none
 bool g_leave_to_invade = false;     // our close is the way out to an invasion: a forced opening lets it through
 // The worlds our Eye of Death cursed (their hosts' Steam ids) and until when one of them invading us comes for
 // vengeance (the line only).
@@ -2199,6 +2212,7 @@ void penalties_save();  // below
 // keeps the usual rules (AllowInvaders, the invader limit, InvasionCooldown once these invaders have gone).
 void penalties_served() {
     const bool indict = g_indict_until > now();
+    g_gravelording = false;
     LOG_INFO("[coop] We fell with invaders in our world while it had to stay open (%d s left): served%s", forced_left(),
              indict ? "; the indictment's curse ends too" : "");
     g_forced_until = 0;
@@ -2217,6 +2231,7 @@ struct Penalty {
     uint64_t by = 0;
     std::wstring by_name;
     double indict_s = 0;  // the indictment's curse
+    bool gravelording = false;  // the forced opening is our own Eye of Death's (2.8.0)
 };
 std::map<std::wstring, Penalty> g_penalties;
 bool g_penalties_loaded = false;
@@ -2261,6 +2276,7 @@ void penalties_load() {
         if (cols.size() > 3) pen.by = std::strtoull(cols[3].c_str(), nullptr, 10);
         if (cols.size() > 4) pen.by_name = widen_utf8(cols[4]);
         if (cols.size() > 5) pen.indict_s = std::atof(cols[5].c_str());
+        if (cols.size() > 6) pen.gravelording = std::atoi(cols[6].c_str()) != 0;
         if (pen.curse_s > 0 || pen.forced_s > 0 || pen.indict_s > 0) g_penalties[name] = pen;
     }
     std::fclose(f);
@@ -2277,6 +2293,7 @@ void penalties_save() {
     pen.by = g_curse_by;
     pen.by_name = g_curse_by_name;
     pen.indict_s = g_indict_until > now() ? g_indict_until - now() : 0;
+    pen.gravelording = g_gravelording && pen.forced_s > 0;
     if (pen.curse_s > 0 || pen.forced_s > 0 || pen.indict_s > 0) {
         g_penalties[g_curse_owner] = pen;
     } else if (!g_penalties.erase(g_curse_owner)) {
@@ -2288,9 +2305,9 @@ void penalties_save() {
         return;
     }
     for (const auto& e : g_penalties) {
-        std::fprintf(f, "%s\t%.0f\t%.0f\t%llu\t%s\t%.0f\r\n", utf8(e.first).c_str(), e.second.curse_s,
+        std::fprintf(f, "%s\t%.0f\t%.0f\t%llu\t%s\t%.0f\t%d\r\n", utf8(e.first).c_str(), e.second.curse_s,
                      e.second.forced_s, static_cast<unsigned long long>(e.second.by), utf8(e.second.by_name).c_str(),
-                     e.second.indict_s);
+                     e.second.indict_s, e.second.gravelording ? 1 : 0);
     }
     std::fclose(f);
 }
@@ -2303,6 +2320,7 @@ void penalties_take(const std::wstring& name) {
     g_curse_by = 0;
     g_curse_by_name.clear();
     g_indict_until = 0;
+    g_gravelording = false;
     const auto it = g_penalties.find(name);
     if (it == g_penalties.end()) return;
     const Penalty& pen = it->second;
@@ -2320,6 +2338,7 @@ void penalties_take(const std::wstring& name) {
     }
     if (pen.forced_s > 0) {
         g_forced_until = now() + pen.forced_s;
+        g_gravelording = pen.gravelording;
         LOG_INFO("[coop] This character's world must stay open: %.0f s left", pen.forced_s);
     }
 }
@@ -2341,6 +2360,7 @@ void penalties_tick() {
     }
     if (g_forced_until > 0 && t >= g_forced_until) {
         g_forced_until = 0;
+        g_gravelording = false;
         LOG_INFO("[coop] Our world no longer has to stay open");
         say(kMsgForcedOver);
         g_last_state = 0;
@@ -2721,6 +2741,7 @@ void finish(const std::wstring& why) {
     g_host = 0;
     g_role = Role::None;
     g_invade = false;
+    if (g_group.phase == GroupPhase::None) g_dragon = false;  // (a host's group invasion goes on after this finish)
     if (g_protect) g_protect_next = now() + 60.0;  // no new call for a minute after one ended, however it did
     g_protect = false;
     g_protect_quiet = false;
@@ -4621,6 +4642,7 @@ void apply_host_rules(int world_rules, bool infection, bool taunt) {
     if (g_step != Step::InWorld || g_invade) return;
     if (g_seen_rules >= 0 && world_rules != g_seen_rules) say(rules_text(world_rules));
     if (g_seen_taunt == 0 && taunt) say(kMsgTaunt);
+    if (g_seen_taunt == 1 && !taunt) say(kMsgTauntOff);
     if (g_seen_infection != 1 && infection) say(kMsgCursed);
     if (g_seen_infection == 1 && !infection) {
         say(kMsgCurseLifted);
@@ -5338,8 +5360,64 @@ void own_floor_id(int* map, int* index) {
     }
 }
 
+// ---------------------------------------------------------------- how each player is drawn (2.8.0)
+// The game draws a phantom by its chr type and, for a dark spirit, the way it came (0xF65E00); the colours the user
+// asked for go by role instead (rules.cpp, kLook...): a blade of the Darkmoon blue (it arrives as a white phantom,
+// the game's ally type, so that the game takes it for one of the co-op party), a Forest Hunter white and a Dragon
+// Spirit dark (both invaders, red by the game's rules), and a host whose world its own Eye of Death opened dark,
+// seen so by itself, its co-op players and its invaders. The chr types, teams and health bars stay as they were.
+int own_look() {
+    if (g_test_look >= 0) return g_test_look;
+    if (protecting()) return rules::kLookBlue;
+    if (g_role == Role::Guest && g_invade && g_step == Step::InWorld) {
+        if (g_forest) return rules::kLookWhite;
+        if (g_dragon) return rules::kLookDark;
+    }
+    if (g_gravelording && forced_open() && g_role != Role::Guest && game::in_game() && game::own_world()) {
+        return rules::kLookDark;
+    }
+    return rules::kLookGame;
+}
+
+void set_test_look_impl(int look) {
+    g_test_look = look;
+    LOG_INFO("[diag] look: our own character's look %d (-1 the role's)", look);
+}
+
+double invader_present_for_impl() { return g_invader_since > 0 ? now() - g_invader_since : 0; }
+
+// Every character with a look of its own, for the draw (rules::set_looks), and the time an invader has been here.
+void looks_tick() {
+    if (rules::state().invader_present) {
+        if (g_invader_since == 0) g_invader_since = now();
+    } else {
+        g_invader_since = 0;
+    }
+    std::vector<rules::ChrLook> looks;
+    const int mine = own_look();
+    if (const uint32_t me = game::player()) {
+        if (mine != rules::kLookGame) looks.push_back({me, static_cast<uint8_t>(mine)});
+    }
+    for (const auto& p : g_peers) {
+        if (p.look == rules::kLookGame) continue;
+        if (const uint32_t chr = chr_of_peer(p.id)) looks.push_back({chr, static_cast<uint8_t>(p.look)});
+    }
+    rules::set_looks(looks);
+    static int last_mine = -1;
+    if (mine != last_mine) {
+        static const char* const kNames[] = {"the game's own", "blue", "white", "dark"};
+        LOG_INFO("[coop] Our character is drawn %s (%s)", mine >= 0 && mine <= 3 ? kNames[mine] : "?",
+                 g_test_look >= 0 ? "test" : protecting() ? "a blade of the Darkmoon" : g_forest && g_invade ? "a Forest Hunter"
+                 : g_dragon && g_invade ? "a Dragon Spirit" : mine == rules::kLookDark ? "our Eye of Death opened our world"
+                 : "no covenant look");
+        last_mine = mine;
+        g_last_info = 0;  // the others are told at once
+    }
+}
+
 void send_info() {
-    InfoMore5 more5{};
+    InfoMore6 more6{};
+    InfoMore5& more5 = more6.more5;
     InfoMore4& more4 = more5.more4;
     InfoMore3& more3 = more4.more3;
     InfoMore2& more2 = more3.more2;
@@ -5388,7 +5466,8 @@ void send_info() {
     own_floor_id(&g_info_floor_map, &g_info_floor_index);
     more5.floor_map = g_info_floor_map;
     more5.floor_index = g_info_floor_index;
-    broadcast(more5, false);
+    more6.look = static_cast<uint8_t>(own_look());
+    broadcast(more6, false);
 }
 
 // Our floor differs from what our last report said.
@@ -7295,6 +7374,8 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (as(&more4) && more4.max_players >= 4) p->max_players = more4.max_players;
             p->caps = as(&more4) ? more4.caps : 0;
             p->vow = as(&more4) ? more4.vow : 0;
+            InfoMore6 more6{};
+            p->look = as(&more6) ? more6.look : 0;
             InfoMore5 more5{};
             if (as(&more5)) {
                 p->floor_map = more5.floor_map;
@@ -8059,7 +8140,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                     g_cursed_by_us[from] = now() + 4.0 * 60.0 * m.minutes;
                     LOG_INFO("[coop] Eye of Death: %s's world is cursed for %u minute(s)", steam::persona(from).c_str(),
                              m.minutes);
-                    if (g_knock.cursed == 1) force_open(kMsgEyeMarked);
+                    if (g_knock.cursed == 1) {
+                        force_open(kMsgEyeMarked);
+                        g_gravelording = true;  // drawn as a dark spirit at home while it lasts (own_look)
+                        penalties_save();
+                    }
                 } else {
                     LOG_INFO("[coop] Eye of Death: %s's world takes no curse now", steam::persona(from).c_str());
                 }
@@ -9429,6 +9514,7 @@ void tick() {
     }
     lift_driver_tick();
     loop_phase_tick();
+    looks_tick();
     medal_tick();
     curse_tick();
     curse_knock_tick();
@@ -9729,6 +9815,8 @@ void protect() {
 }
 
 bool protecting() { return g_protect && g_role == Role::Guest && g_step == Step::InWorld; }
+void set_test_look(int look) { set_test_look_impl(look); }
+double invader_present_for() { return invader_present_for_impl(); }
 
 // 2.8.0: alone in our own world, for the covenants' summons: no session, or our world open with nobody in it (no
 // guest, no invader, nobody knocking or joining, no group invasion of ours, no Eye of Death knocking from it).
@@ -9928,7 +10016,15 @@ void join() {
     guest_search();
 }
 
+// The Dragon Eye invades as the Chaos Eye Orb does, as a Dragon Spirit (2.8.0): drawn dark in every game (own_look).
+void invade_dragon() {
+    g_dragon_asked = true;
+    invade();
+    g_dragon_asked = false;
+}
+
 void invade() {
+    g_dragon = g_dragon_asked;
     // A world that must stay open (2.8.0) may still invade: the search runs with the world open (group_invade), and
     // the time waits while we are away (penalties_tick).
     // Hosting (1.6.0): the whole party invades another world together, or the orb calls our search off.
@@ -10227,6 +10323,16 @@ void test_invader(int n) {
 
 void taunt() {
     if (!hosting()) return;
+    // Used again, the fingers stop the taunt (2.8.0, the user): invaders find the world as often as any other, and
+    // InvasionCooldown holds again for the invasions that end from now on.
+    if (rules::state().taunt) {
+        rules::state().taunt = false;
+        steam::set_lobby_data(g_lobby, "ptdesc_fingers", "0");
+        LOG_INFO("[coop] Invaders are no longer taunted into this world (Dried Fingers used again)");
+        say(kMsgTauntOff);
+        g_last_state = 0;
+        return;
+    }
     rules::state().taunt = true;
     steam::set_lobby_data(g_lobby, "ptdesc_fingers", "1");  // not ptdesc_taunt: see kFingersWeight
     // No InvasionCooldown while the fingers are in effect: one that is running ends now (invasion_over starts none).

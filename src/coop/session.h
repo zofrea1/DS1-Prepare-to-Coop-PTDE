@@ -70,6 +70,7 @@ struct PeerInfo {
     int event_anim = -1;     // the event animation their own character holds (1.2.0), 0 none, -1 not reported
     double event_free_since = 0;  // since when they have reported holding none (0: they hold one, or unknown)
     double away_since = 0;   // since when they have reported a load or no character (kReportLoading), 0 not
+    int look = 0;            // how their character is drawn (rules::kLook..., InfoMore6), 0 the game's own
     int death_events = 0;    // kDead messages about them this session
     bool boss_fight = false; // a boss gauge is shown in their game (1.1.0 players report it)
     bool team_respawn = false;  // their respawn after a team wipe waits for the others' (kTeamRespawn)
@@ -105,6 +106,12 @@ bool gravelord_curse();
 void protect();
 // We are in another world as a blade of the Darkmoon.
 bool protecting();
+// 2.8.0: the Dragon Eye's invasion (a Dragon Spirit); how long an invader has been in the world (s, 0 none; the host's
+// Abyssal Eye Orb waits kHostLeaveWait); the look forced on our own character (test), -1 none.
+void invade_dragon();
+double invader_present_for();
+constexpr double kHostLeaveWait = 180.0;
+void set_test_look(int look);
 // We host with nobody in our world: alone for the covenants (the Blue Eye Orb, the covenant summons).
 bool alone_in_open_world();
 // A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).

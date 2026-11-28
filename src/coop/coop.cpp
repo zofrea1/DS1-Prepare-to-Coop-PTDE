@@ -122,8 +122,12 @@ int can_use(int32_t id) {
         case items::kHost:
         case items::kJoin:
             return !in_session && area_allows(id) ? 1 : 0;
-        case items::kLeave:  // an invader goes home with it too; the others not while an invader is in the world
-            return in_session && (invader || !invader_present) ? 1 : 0;
+        case items::kLeave:  // 2.8.0: a guest or an invader at any time; the host disbands once no invader is in the
+                             // world, or one has been for kHostLeaveWait (3 minutes): up to then the orb was refused
+                             // to everyone but invaders while one was in the world
+            if (!in_session) return 0;
+            if (!host) return 1;
+            return !invader_present || session::invader_present_for() >= session::kHostLeaveWait ? 1 : 0;
         case items::kRules:
         case items::kTaunt:
             return host && area_allows(id) ? 1 : 0;
@@ -189,6 +193,8 @@ bool use_item(int32_t id) {
             }
         } else if (session::in_session() && !session::group_invade_open()) {
             text::show(L"Not while in a session");
+        } else if (id == 114) {
+            session::invade_dragon();  // the Dragon Eye: a Dragon Spirit, drawn dark (session.cpp own_look)
         } else {
             session::invade();
         }

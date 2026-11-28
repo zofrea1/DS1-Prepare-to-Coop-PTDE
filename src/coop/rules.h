@@ -224,6 +224,14 @@ uint32_t driven_lift_map();  // the lift's map (the map id's high 16 bits)
 // Map objects that loop an animation for good (Anor Londo's two lifts by the first bonfire; rules.cpp kLoopObjects),
 // kept in step: the time of each such object loaded here in that map (the map id's high 16 bits), whether a map has
 // any, and our object set to another game's time (`from` names it for the log).
+// How a player's character is drawn (2.8.0, session.cpp own_look): the game's own, or a phantom of one of these
+// colours whatever its chr type (0xF65E00's choice at 0xE4F65E, and 0xF65F10's "drawn as a phantom" at 0xE4F5E0).
+enum Look : uint8_t { kLookGame = 0, kLookBlue = 1, kLookWhite = 2, kLookDark = 3 };
+struct ChrLook {
+    uint32_t chr;
+    uint8_t look;
+};
+void set_looks(const std::vector<ChrLook>& looks);
 struct LoopPhase {
     int entity;
     float time;

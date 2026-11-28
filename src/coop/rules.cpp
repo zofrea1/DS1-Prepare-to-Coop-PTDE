@@ -930,11 +930,92 @@ void __stdcall hk_arrival(uint32_t* out) {
         const uint32_t gdm = game::game_data_man();
         if (gdm) *ptr<int>(gdm + 0x60) = -1;  // no pending "next" type that would override it
         LOG_INFO("[coop] Arrived in the host's world as chr type %d%s", type,
-                 g_state.protector ? " (a blade of the Darkmoon: a white phantom)" : "");
+                 g_state.protector ? " (a blade of the Darkmoon: a white phantom by the game's rules, drawn blue)" : "");
         return;
     }
     using Fn = void(__stdcall*)(uint32_t*);
     reinterpret_cast<Fn>(kArrivalType)(out);
+}
+
+// ---------------------------------------------------------------- the phantom colours by role (2.8.0)
+// A character's update (0xE4F380, ebx = the character) asks 0xF65F10 whether it is drawn as a phantom (into its draw
+// record +0x90: 1 for chr types 1-4 and 10-12, and for a living or hollow one only in its "iron" state) and 0xF65E00
+// which ghost shader (+0x91, the slots of 0xFF3070: 2 White, 3 Black (the red), 7 Iron_White, 0x12 Blue, 0x13
+// Iron_Blue, 0x14 Black_White (dark with a white rim), 0x15 Iron_Black_White ...). 0xF65E00(cl the iron state, edx
+// the chr type, then the covenant (vt+0x2E4), the way a dark spirit came (vt+0x2D0) and vt 0x80's byte): white
+// phantoms White (Sunlight's gold for covenant 3), dark spirits Black, or Blue, Black_White or White by the way they
+// came, type 12 Black_White. Both calls are wrapped: a character with a look of its own (session.cpp own_look and the
+// others' InfoMore6) is drawn so, the rest as the game chooses. Only the drawing changes.
+constexpr uint32_t kGhostOnCall = 0x00E4F5E0;
+constexpr uint32_t kGhostOn = 0x00F65F10;
+constexpr uint32_t kGhostSlotCall = 0x00E4F65E;
+constexpr uint32_t kGhostSlot = 0x00F65E00;
+constexpr int kMaxLooks = 72;
+ChrLook g_looks[kMaxLooks];
+volatile LONG g_look_count = 0;
+
+uint8_t look_of(uint32_t chr) {
+    const LONG n = g_look_count;
+    for (LONG i = 0; i < n; ++i) {
+        if (g_looks[i].chr == chr) return g_looks[i].look;
+    }
+    return kLookGame;
+}
+
+uint32_t __stdcall ghost_on_for(uint32_t chr, uint32_t on) { return look_of(chr) != kLookGame ? 1 : on; }
+
+uint32_t __stdcall ghost_slot_for(uint32_t chr, uint32_t iron, uint32_t slot) {
+    const bool i = (iron & 0xFF) != 0;
+    switch (look_of(chr)) {
+        case kLookBlue: return i ? 0x13 : 0x12;
+        case kLookWhite: return i ? 0x07 : 0x02;
+        case kLookDark: return i ? 0x15 : 0x14;
+        default: return slot;
+    }
+}
+
+// 0xF65F10: ecx, edx and one argument on the stack (the caller takes it off).
+__declspec(naked) void hk_ghost_on() {
+    __asm {
+        push ecx
+        push dword ptr [esp + 8]
+        mov ecx, dword ptr [esp + 4]
+        mov eax, kGhostOn
+        call eax
+        add esp, 4
+        pop ecx
+        push eax
+        push ebx
+        call ghost_on_for
+        ret
+    }
+}
+
+// 0xF65E00: cl, edx and three arguments on the stack (the caller takes them off).
+__declspec(naked) void hk_ghost_slot() {
+    __asm {
+        push ecx
+        push dword ptr [esp + 0x10]
+        push dword ptr [esp + 0x10]
+        push dword ptr [esp + 0x10]
+        mov ecx, dword ptr [esp + 0xC]
+        mov eax, kGhostSlot
+        call eax
+        add esp, 0xC
+        pop ecx
+        push eax
+        push ecx
+        push ebx
+        call ghost_slot_for
+        ret
+    }
+}
+
+void set_looks_impl(const std::vector<ChrLook>& looks) {
+    const LONG n = static_cast<LONG>((std::min)(looks.size(), static_cast<size_t>(kMaxLooks)));
+    InterlockedExchange(&g_look_count, 0);
+    for (LONG i = 0; i < n; ++i) g_looks[i] = looks[i];
+    InterlockedExchange(&g_look_count, n);
 }
 
 // ---------------------------------------------------------------- the host's death does not end the session
@@ -7696,6 +7777,10 @@ int install() {
     failed += install_one("one game moves the Demon Ruins lift",
                           swap_pointer(kRegionSideVtable + 4, kRegionSideTest,
                                        reinterpret_cast<void*>(&hk_region_side_test)));
+    failed += install_one("phantom colours by role: drawn as a phantom", redirect_call(kGhostOnCall, kGhostOn,
+                                                                                        reinterpret_cast<void*>(&hk_ghost_on)));
+    failed += install_one("phantom colours by role: the ghost shader", redirect_call(kGhostSlotCall, kGhostSlot,
+                                                                                 reinterpret_cast<void*>(&hk_ghost_slot)));
     failed += install_one("a lift's lever an invader pulled",
                           swap_pointer(kObjActTestVtable + 4, kObjActTest, reinterpret_cast<void*>(&hk_objact_test)));
     failed += install_one("random picks of another game's runs",
@@ -7913,6 +7998,8 @@ bool set_player_chr_type(int chr_type) {
 void set_remote_players(const std::vector<RemotePlayer>& players) { g_remote = players; }
 
 uint32_t driven_lift_map() { return kDrivenLiftMap; }
+
+void set_looks(const std::vector<ChrLook>& looks) { set_looks_impl(looks); }
 
 // ---------------------------------------------------------------- map objects on a loop, in step in every game
 // Anor Londo's two lifts by the first bonfire (objects 1511401 and 1511402, m15_01) loop their animation 0 for good:

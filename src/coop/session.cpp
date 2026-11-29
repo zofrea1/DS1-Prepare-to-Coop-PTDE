@@ -7734,7 +7734,17 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 }
                 break;
             }
-            if (g_role == Role::Host && !m.invader) bloody_add(utf8(event_name(m)).c_str());
+            // A blade of the Darkmoon who falls gives the world no Bloody Mary (2.8.0, the user's rule): it came to
+            // help, and goes home once it stands again (protect_tick).
+            const PeerInfo* fallen = find_peer(m.who);
+            if (g_role == Role::Host && !m.invader) {
+                if (fallen && fallen->protector) {
+                    LOG_INFO("[coop] %s fell as a blade of the Darkmoon: no Bloody Mary for the world",
+                             utf8(event_name(m)).c_str());
+                } else {
+                    bloody_add(utf8(event_name(m)).c_str());
+                }
+            }
             if (PeerInfo* p = peer(m.who)) {
                 p->dead = true;
                 p->respawn = kRespawnNone;  // a new death: its respawn has not reached the warp yet

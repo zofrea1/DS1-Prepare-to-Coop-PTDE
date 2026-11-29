@@ -9892,10 +9892,14 @@ void covenant_probe(int what) {
 
 // The covenant summons (CovenantSummons, the settings page's "Covenant summons"): in the Forest Hunter or the Blade of
 // the Darkmoon covenant, alone in our own world (alone_at_home: closed, or open with nobody in it), standing and out
-// of a boss fight, every 40 s: a Forest Hunter invades a world whose host is in the Darkroot Garden, a blade answers a
+// of a boss fight, every 20 s: a Forest Hunter invades a world whose host is in the Darkroot Garden, a blade answers a
 // world under invasion, as the covenant's ring did when worn in the game (2.8.0 test builds asked for the ring, worn,
 // then carried). Nothing is shown until a world is found. Not while our world must stay open (force_open), nor while
 // the Death Knell's view is open (a search's end takes that view's loads for ours).
+// Each try asks Steam for a lobby list (a quiet search, or the probe of an open world); nothing shows when none calls.
+// 20 s (2.8.0 test builds: 40 s; the user, 2026-11-28: summons should come sooner).
+constexpr double kCovenantSummonEvery = 20.0;
+
 void covenant_summons_tick() {
     // A summon that closes our open world: its search, once the world has closed.
     if (g_cov_go) {
@@ -9941,7 +9945,7 @@ void covenant_summons_tick() {
     const bool forest = vow == covenant::kForest;
     if (!forest && vow != covenant::kDarkmoon) return;
     if (now() < (forest ? g_forest_next : g_protect_next)) return;
-    g_cov_next = now() + 40.0;
+    g_cov_next = now() + kCovenantSummonEvery;
     // A world that must stay open may still be left to invade (a Forest Hunter), not to join (a blade).
     if ((forced_open() && !forest) || world::local_dead() || world::boss_fight() || knell::viewing() ||
         !alone_at_home()) {

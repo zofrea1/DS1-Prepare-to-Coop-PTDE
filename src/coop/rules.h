@@ -37,6 +37,10 @@ State& state();
 // disasters end. Every map's disaster flag is cleared and the current map's black phantoms die, as the game's own
 // events do when a disaster ends. cursed_here: the current map was cursed while we were in it, whatever its flag
 // says now. Returns how many maps had a disaster. Game thread.
+// The Death Knell's price (2.8.0): our bloodstain, when one lies in the world, keeps half its souls and humanity
+// (rounded down). False when there is none with anything in it; otherwise the values before and after.
+bool halve_bloodstain(int* souls_was, int* humanity_was, int* souls_now, int* humanity_now);
+
 int end_disasters(bool cursed_here);
 // Whether any map's disaster flag is on (the current world's store).
 bool disasters_active();

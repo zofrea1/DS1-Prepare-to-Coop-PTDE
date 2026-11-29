@@ -858,20 +858,37 @@ void arrive() {
              g_arrival_price ? "the price once the arrival is over" : "no price (we invade)");
 }
 
-// The poise breaks, the riposte's stab sounds, and the bell takes its price (1.5.0, the user's design): the mod's death
-// debuffs, a Crimson Blossom for us and a Bloody Mary for the whole session (the host counts it), as a death gives
-// them; and going to a teammate also takes every soul and all humanity we carry, as the Darksign does (no bloodstain).
-// A summon sign one of them left (Vigil Soapstone) is the co-operative way: the debuffs only. With
-// DeathKnellSoulLevel, going to a teammate takes a soul level instead of the souls and humanity (the first price).
-// The price's line names only what was taken (Grok dcb9359e): the souls and humanity (going to a teammate), the
-// Crimson Blossom when one was given (not while invading, or with five held), and the hardier enemies when the
-// session's Bloody Marys went up (not with five already). Both are the price with DeathDebuffs or BloodyMary off too:
-// those settings are about deaths. Empty when nothing was.
-std::wstring price_line(bool souls, bool blossom, bool mary) {
+// The poise breaks, the riposte's stab sounds, and the bell takes its price (2.8.0, the user's design of 2026-11-29):
+//  * One debuff, picked at random: a Crimson Blossom (ours) or a Bloody Mary (the whole session's: the enemies grow
+//    hardier; the host counts it). The other one when the one picked is already at its five, none when both are; a
+//    Bloody Mary the host's game turned down (five there by the time it asked) becomes the Blossom.
+//  * Our bloodstain, when one lies in the world, keeps half its souls and humanity (rounded down); with none, nothing
+//    more. The souls and humanity we carry are kept (1.5.0 to 2.7.x took all of them going to a co-operator, as the
+//    Darksign does, and gave a Blossom and a Bloody Mary both). With DeathKnellSoulLevel, going to a co-operator takes
+//    a soul level in place of the bloodstain's half.
+//  * A blade of the Darkmoon in the world it protects pays a Crimson Blossom and nothing else: no Bloody Mary for the
+//    world it came to help, nothing of its souls, humanity or bloodstain, going to a co-operator or to a summon sign
+//    alike. Its Blossoms wither when it goes home (the invasion over, or it fell), as a guest's do.
+// Going to a summon sign (the Vigil Soapstone) and going to a co-operator now cost the same. The price's line names
+// only what was taken (Grok dcb9359e). Both debuffs are the price with DeathDebuffs or BloodyMary off too: those
+// settings are about deaths.
+constexpr int kMaxDebuff = 5;  // Crimson Blossoms held, Bloody Marys in a session
+
+struct Stain {
+    bool halved = false;
+    int souls_was = 0, humanity_was = 0, souls_now = 0, humanity_now = 0;
+};
+
+std::wstring price_line(bool blossom, bool mary, const Stain& stain, bool level) {
     std::wstring what;
-    if (souls) what = L"your souls, your humanity";
-    if (blossom) what += what.empty() ? L"a Crimson Blossom" : L" and a Crimson Blossom";
-    if (mary) what += what.empty() ? L"the enemies grow hardier" : L"; the enemies grow hardier";
+    auto add = [&](const std::wstring& part) { what += (what.empty() ? L"" : L"; ") + part; };
+    if (blossom) add(L"a Crimson Blossom");
+    if (mary) add(L"the enemies grow hardier");
+    if (stain.halved) {
+        add(L"your bloodstain halved (" + std::to_wstring(stain.souls_now) + L" souls, " +
+            std::to_wstring(stain.humanity_now) + L" humanity left)");
+    }
+    if (level) add(L"a soul level");
     return what.empty() ? std::wstring() : L"The Death Knell's price: " + what;
 }
 
@@ -879,13 +896,13 @@ std::wstring price_line(bool souls, bool blossom, bool mary) {
 // session::knell_bloody_mary_answer allows.
 struct PendingPrice {
     bool waiting = false;
-    bool souls = false;
-    bool blossom = false;
+    Stain stain;
+    bool level = false;
 };
 PendingPrice g_pending_price;
 
-void show_price(bool souls, bool blossom, bool mary) {
-    const std::wstring line = price_line(souls, blossom, mary);
+void show_price(bool blossom, bool mary, const Stain& stain, bool level) {
+    const std::wstring line = price_line(blossom, mary, stain, level);
     if (!line.empty()) text::show(line);
 }
 
@@ -894,8 +911,72 @@ void pending_price_tick() {
     const int answer = session::knell_bloody_mary_answer();
     if (answer == 0) return;
     g_pending_price.waiting = false;
-    show_price(g_pending_price.souls, g_pending_price.blossom, answer > 0);
-    LOG_INFO("[coop] Death Knell: the host's game %s the Bloody Mary", answer > 0 ? "counted" : "did not count");
+    // Turned down (five Bloody Marys there by the time it asked): the Blossom instead, when we have room for it.
+    const bool blossom = answer <= 0 && world::give_knell_blossom();
+    show_price(blossom, answer > 0, g_pending_price.stain, g_pending_price.level);
+    LOG_INFO("[coop] Death Knell: the host's game %s the Bloody Mary%s", answer > 0 ? "counted" : "did not count",
+             answer > 0 ? "" : (blossom ? "; a Crimson Blossom instead" : "; no Blossom either (five held)"));
+}
+
+// The price itself (pay_price, and RemoteControl's `knellprice`): `sign` when we went to a summon sign, `blade` when we
+// protect the world as a blade of the Darkmoon.
+void settle_price(bool sign, bool blade) {
+    bool blossom = false, level = false;
+    session::KnellMary mary = session::KnellMary::None;
+    Stain stain;
+    const char* pick = "none (both at five)";
+    if (blade) {
+        blossom = world::give_knell_blossom();
+        pick = "a Crimson Blossom (a blade of the Darkmoon)";
+    } else {
+        const bool blossom_full = world::blossoms_held() >= kMaxDebuff;
+        const bool mary_full = world::bloody() >= kMaxDebuff;
+        bool want_mary = std::uniform_int_distribution<int>(0, 1)(g_rng) == 1;
+        const bool rolled_mary = want_mary;
+        if (want_mary && mary_full) want_mary = false;
+        if (!want_mary && blossom_full) want_mary = !mary_full;
+        if (!(blossom_full && mary_full)) {
+            if (want_mary) {
+                mary = session::knell_bloody_mary(sign);
+                // Not counted at once (no session to count it, or five there): the Blossom instead.
+                if (mary == session::KnellMary::None && !blossom_full) blossom = world::give_knell_blossom();
+            } else {
+                blossom = world::give_knell_blossom();
+            }
+            pick = want_mary == rolled_mary ? (want_mary ? "a Bloody Mary (rolled)" : "a Crimson Blossom (rolled)")
+                                            : (want_mary ? "a Bloody Mary (the Blossoms at five)"
+                                                         : "a Crimson Blossom (the Bloody Marys at five)");
+        }
+        if (!sign && g_soul_level) {
+            hud_warning(kDrainedText);
+            const char* why = nullptr;
+            const int stat = drain(&why);
+            level = stat >= 0;
+            if (stat < 0) LOG_INFO("[coop] Death Knell: no soul level was taken (%s)", why ? why : "?");
+        } else {
+            stain.halved = rules::halve_bloodstain(&stain.souls_was, &stain.humanity_was, &stain.souls_now,
+                                                   &stain.humanity_now);
+            if (stain.halved) {
+                LOG_INFO("[coop] Death Knell: our bloodstain halved: %d souls and %d humanity -> %d and %d",
+                         stain.souls_was, stain.humanity_was, stain.souls_now, stain.humanity_now);
+            } else {
+                LOG_INFO("[coop] Death Knell: no bloodstain of ours in the world; nothing of it to halve");
+            }
+        }
+    }
+    if (blossom || stain.halved || mary != session::KnellMary::None) hud_warning(kDebuffedText);
+    if (mary == session::KnellMary::Asked) {
+        g_pending_price = PendingPrice{true, stain, level};
+    } else {
+        show_price(blossom, mary == session::KnellMary::Added, stain, level);
+    }
+    LOG_INFO("[coop] Death Knell: the price for %s: %s; Crimson Blossom %s, Bloody Mary %s, bloodstain %s",
+             blade ? "a blade of the Darkmoon" : sign ? "a summon sign" : g_soul_level ? "a co-operator, a soul level"
+                                                                               : "a co-operator",
+             pick, blossom ? "given" : "not given", mary == session::KnellMary::Added   ? "counted"
+                                                    : mary == session::KnellMary::Asked ? "asked of the host's game"
+                                                                                        : "not counted",
+             stain.halved ? "halved" : blade ? "spared (a blade)" : "none to halve");
 }
 
 void pay_price() {
@@ -904,37 +985,9 @@ void pay_price() {
     motion::send_knell_arrival(kStagger);
     const bool staggered = start_event_anim(me, kStagger);
     const bool sound = play_sound(10000, kRiposteSoundType, kRiposteSound);
-    const bool sign = g_dest.sign;
-    const bool blossom = world::give_knell_blossom();
-    const session::KnellMary mary = session::knell_bloody_mary(sign);
-    bool souls = false;
-    if (!sign && g_soul_level) {
-        hud_warning(kDrainedText);
-        const char* why = nullptr;
-        const int stat = drain(&why);
-        if (stat < 0) LOG_INFO("[coop] Death Knell: no soul level was taken (%s)", why ? why : "?");
-    } else {
-        if (!sign) {
-            const int was_souls = game::souls(), was_humanity = game::humanity();
-            game::set_souls(0);
-            game::set_humanity(0);
-            souls = true;
-            LOG_INFO("[coop] Death Knell: %d souls and %d humanity lost, as to the Darksign", was_souls, was_humanity);
-        }
-        if (souls || blossom || mary != session::KnellMary::None) hud_warning(kDebuffedText);
-        if (mary == session::KnellMary::Asked) {
-            g_pending_price = PendingPrice{true, souls, blossom};
-        } else {
-            show_price(souls, blossom, mary == session::KnellMary::Added);
-        }
-    }
-    LOG_INFO("[coop] Death Knell: the price for %s (stagger %d%s, riposte sound c%d%s, Crimson Blossom %s, Bloody Mary "
-             "%s)", sign ? "a summon sign" : g_soul_level ? "a teammate, a soul level" : "a teammate",
-             kStagger, staggered ? "" : " FAILED", kRiposteSound, sound ? "" : " FAILED",
-             blossom ? "given" : "not given (invading, or five held)",
-             mary == session::KnellMary::Added   ? "counted"
-             : mary == session::KnellMary::Asked ? "asked of the host's game"
-                                                 : "not counted (five already)");
+    LOG_INFO("[coop] Death Knell: the price's stagger %d%s, riposte sound c%d%s", kStagger, staggered ? "" : " FAILED",
+             kRiposteSound, sound ? "" : " FAILED");
+    settle_price(g_dest.sign, session::protecting());
 }
 
 // Until the arrival lets the player act again: its animation leaves ChrCtrl+0x350, or its length passes.
@@ -2023,6 +2076,12 @@ void tick() {
 }
 
 bool viewing() { return g_state == State::View; }
+
+void test_price(bool sign, bool blade) {
+    LOG_INFO("[diag] knellprice: the Death Knell's price as if we had gone to %s%s", sign ? "a summon sign" : "a co-operator",
+             blade ? ", as a blade of the Darkmoon" : "");
+    settle_price(sign, blade);
+}
 
 void set_soul_level_price(bool on) {
     g_soul_level = on;

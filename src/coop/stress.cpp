@@ -22,6 +22,7 @@
 #include "indict.h"
 #include "covenant.h"
 #include "items.h"
+#include "knell.h"
 #include "log.h"
 #include "netlog.h"
 #include "partylist.h"
@@ -607,6 +608,17 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "chrtype %d", n);
         return true;
     }
+    if (std::strcmp(cmd, "knellprice") == 0) {
+        // knellprice SIGN BLADE: the Death Knell's price now, as if we had gone to a summon sign (SIGN 1) or to a
+        // co-operator (0), as a blade of the Darkmoon (BLADE 1) or not; no stagger (2.8.0 tests).
+        int sign = 0, blade = 0;
+        sscanf_s(line, "%*s %d %d", &sign, &blade);
+        InterlockedExchange(&g_cov_a, sign);
+        InterlockedExchange(&g_cov_b, blade);
+        InterlockedExchange(&g_cov_req, 14);
+        std::snprintf(reply, size, "knellprice sign %d blade %d: in the log", sign, blade);
+        return true;
+    }
     if (std::strcmp(cmd, "give") == 0) {
         // give ID [N]: N of the goods ID into the inventory (tests).
         int id = 0, n = 1;
@@ -921,6 +933,8 @@ void tick() {
         } else if (c == 10) {
             LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
                      items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
+        } else if (c == 14) {
+            knell::test_price(g_cov_a != 0, g_cov_b != 0);
         } else if (c == 9) {
             const bool ok = items::give(g_cov_a, g_cov_b);
             LOG_INFO("[diag] give %d x%d: %s; now %d", static_cast<int>(g_cov_a), static_cast<int>(g_cov_b),

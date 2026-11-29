@@ -92,12 +92,12 @@ struct CoopConfig {
     // session. The host's setting decides for its world.
     bool vicinity_scaling = true;
     // Enemy and boss scaling per extra player, in percent.
-    int enemy_health = 50;
+    int enemy_health = 100;
     int enemy_damage = 0;
-    int enemy_posture = 35;
-    int boss_health = 150;
+    int enemy_posture = 50;
+    int boss_health = 175;
     int boss_damage = 0;
-    int boss_posture = 40;
+    int boss_posture = 50;
     // Co-op characters live in their own save file (DRAKS0005.<extension>) so vanilla saves stay apart.
     char save_extension[16] = "co2";
     // Keyboard shortcuts as well as the co-op items (Ctrl+F1 host, Ctrl+F2 join, Ctrl+F3 leave).

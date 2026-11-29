@@ -7977,6 +7977,31 @@ void track_bloodstain() {
     }
 }
 
+// The record above is the one the game pays from when the stain is taken (FrpgEventConditionSelfBlood, the event's
+// pick-up), so halving it there halves what the stain gives back.
+bool halve_bloodstain(int* souls_was, int* humanity_was, int* souls_now, int* humanity_now) {
+    const uint32_t gdm = game::game_data_man();
+    uint32_t flags = 0, rec = 0, souls = 0, humanity = 0;
+    if (!gdm || !read32(gdm + 0x18, &flags) || !read32(gdm + 0x1C, &rec) || !rec || !read32(rec + 0x38, &souls) ||
+        !read32(rec + 0x34, &humanity)) {
+        return false;
+    }
+    const int s = static_cast<int>(souls), h = static_cast<int>(humanity);
+    if ((flags & 0xFF) == 0 || s < 0 || (s <= 0 && h <= 0)) return false;  // none, or nothing in it
+    const int s2 = s / 2, h2 = h > 0 ? h / 2 : 0;
+    __try {
+        *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(rec + 0x38)) = s2;
+        *reinterpret_cast<volatile int32_t*>(static_cast<uintptr_t>(rec + 0x34)) = h2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (souls_was) *souls_was = s;
+    if (humanity_was) *humanity_was = h;
+    if (souls_now) *souls_now = s2;
+    if (humanity_now) *humanity_now = h2;
+    return true;
+}
+
 // A guest keeps the chr type they joined with (own_chr_type): every arrival in the host's world puts it back
 // (hk_arrival) and the way home restores it. Reverse Hollowing at a bonfire in the host's world makes a hollow
 // guest human (8 -> 0) while they stand there; without this, their next death, the next bonfire warp

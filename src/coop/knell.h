@@ -39,6 +39,9 @@ constexpr uint32_t kDebuffedText = 93129711;
 const wchar_t* text(uint32_t id);
 // DeathKnellSoulLevel: going to a teammate takes a soul level instead of their souls and humanity (off by default).
 void set_soul_level_price(bool on);
+// RemoteControl `knellprice SIGN BLADE` (tests): the price (no stagger), as if we had gone to a summon sign (SIGN 1) or a
+// co-operator, as a blade of the Darkmoon (BLADE 1) or not.
+void test_price(bool sign, bool blade);
 // We arrived in the host's world as a co-op guest (a join, not a reload): the summon arrival plays once we stand.
 void joined();
 // The session ended or our trip home started (session.cpp): a join's arrival not played yet is dropped.

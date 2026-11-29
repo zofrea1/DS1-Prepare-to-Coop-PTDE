@@ -96,6 +96,8 @@ void set_blossom_give(bool (*fn)());
 // The Death Knell's price (1.5.0): one Crimson Blossom more, as a death gives one (with DeathDebuffs off too; not for
 // an invader). True when one was added.
 bool give_knell_blossom();
+// The Crimson Blossoms we hold (with the ones a load in another world took, which come back).
+int blossoms_held();
 // A bonfire rest: take off every death-debuff effect immediately. The inventory clear is separate.
 void clear_death_debuff();
 // Another player rested: reset this world (enemies respawn), wither the Crimson Blossoms, end limbo.

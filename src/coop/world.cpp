@@ -1305,6 +1305,8 @@ void give_death_blossom() {
 
 // The Death Knell's price (knell.cpp, 1.5.0): a Crimson Blossom, as a death gives one, with DeathDebuffs off too (the
 // setting is about deaths; the knell's price is its own).
+int blossoms_held() { return g_blossom_count_fn ? g_blossom_count_fn() : 0; }
+
 bool give_knell_blossom() {
     if (g_invader || !g_blossom_give_fn) return false;
     if (!g_blossom_give_fn()) return false;

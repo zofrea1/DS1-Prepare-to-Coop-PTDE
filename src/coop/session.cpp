@@ -27,6 +27,7 @@
 #include "summons.h"
 #include "talk.h"
 #include "vagrants.h"
+#include "aimsync.h"
 #include "text.h"
 #include "world.h"
 #include "version.h"
@@ -182,6 +183,8 @@ enum MsgType : uint8_t {
     kLoopPhase = 58,     // 2.8.0, the game that leads in a map -> all (LoopPhaseMsg): its looping objects' times
     kVagrantShow = 59,   // 2.8.0, host -> all: the vagrants out in our world (VagrantShowMsg; vagrants::shown_spots),
                          // on a change and every kVagrantShowResend; the others' games wake their copies
+    kBulletAim = 60,     // 2.8.0, a player -> all: how one of their locked-on bullets left and its target
+                         // (BulletAimMsg; aimsync.cpp), for their copies of it in our game
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -375,6 +378,11 @@ struct VagrantShowMsg {
     } spots[8];
 };
 constexpr double kVagrantShowResend = 3.0;
+// kBulletAim: one of the sender's aimed bullets (aimsync::Aim).
+struct BulletAimMsg {
+    Header h;
+    aimsync::Aim aim;
+};
 // kHomeward: BonfireMsg (all that 1.2.0 reads and sends) and what the trip costs every guest (1.3.0).
 struct HomewardMsg {
     Header h;
@@ -5448,6 +5456,20 @@ void peer_attributes_tick() {
     }
 }
 
+// Our aimed bullets to everyone in the world (kBulletAim), their reports matched with our copies (aimsync.cpp).
+void send_bullet_aim(const aimsync::Aim& a) {
+    BulletAimMsg m{};
+    fill_header(&m, kBulletAim);
+    m.aim = a;
+    broadcast(m);
+}
+
+void bullet_aim_tick() {
+    const bool active = g_lobby && !g_peers.empty() && (g_step == Step::Hosting || g_step == Step::InWorld) &&
+                        !game::loading();
+    aimsync::tick(active, &send_bullet_aim);
+}
+
 // Host: the vagrants out in our world, to everyone in it (kVagrantShow), on a change and every kVagrantShowResend.
 void vagrant_show_tick() {
     static double last = 0;
@@ -7421,6 +7443,12 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 LOG_INFO("[coop] The host's game %s our Homeward Bones, Darksign and Homeward miracle",
                          takes ? "takes" : "does not take");
             }
+            break;
+        }
+        case kBulletAim: {
+            BulletAimMsg m{};
+            if (!as(&m)) return;
+            aimsync::on_aim(from, m.aim);
             break;
         }
         case kVagrantShow: {
@@ -9639,6 +9667,7 @@ void tick() {
     looks_tick();
     peer_attributes_tick();
     vagrant_show_tick();
+    bullet_aim_tick();
     medal_tick();
     curse_tick();
     curse_knock_tick();

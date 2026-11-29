@@ -42,6 +42,7 @@
 #include "world.h"
 #include "netlog.h"
 #include "vagrants.h"
+#include "aimsync.h"
 #include "bells.h"
 
 #include "footik.h"
@@ -614,6 +615,7 @@ void coop_install(const CoopConfig& config) {
                              g_cfg.network_event_log, g_cfg.vagrant_spots_firelink, g_cfg.vagrant_cooldown,
                              g_cfg.vagrant_humanity, g_cfg.vagrant_check_on_arrival});
     coop::handout::install();
+    if (!coop::aimsync::install()) LOG_ERROR("[coop] Aimed bullets: the bullet start is not the expected game code");
     coop::netrate::set_smoothing(g_cfg.net_smoothing);
     coop::netrate::set_dynamic(g_cfg.dynamic_smoothing);
     coop::world::set_blossom_counter(&blossom_count);

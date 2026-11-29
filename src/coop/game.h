@@ -100,6 +100,9 @@ bool invasion_point(int region, const Vec3& from, int map, float max_dist, float
 // The other players' characters in our world: WorldChrMan's player slots 1.. (+0x24 count, +0x28 array of
 // 0x20-byte entries; slot 0 is the local player).
 std::vector<uint32_t> remote_player_chrs();
+// True for another player's character (WorldChrMan's player list past our own entry); no allocation, for per-character
+// hooks.
+bool is_remote_player(uint32_t chr);
 // A character's current animation on layer 0 or 1, packed as the network samples carry it (0xE2C030: anim id in
 // the low 16 bits), 0xFFFFFFFF none.
 uint32_t anim_state(uint32_t chr, int layer);

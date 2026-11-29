@@ -155,6 +155,12 @@ struct RemoteLight {
 };
 int local_lights();
 void share_lights(const std::vector<RemoteLight>& peers);
+// PlayerLights ([PrepareToCoop], on by default, the Co-op page): every other player's character (co-operators and
+// invaders, not NPC summons) keeps the plain player light the game gives only ours, live.
+void set_player_lights(bool on);
+bool player_lights();
+// Diagnostics: the plain light on every character but ours (stress test of the light's cost).
+void set_lights_everyone(bool on);
 
 // Our character's return-to-bonfire state (stateInfo 16: the Homeward Bone's, the Darksign's and the Homeward
 // miracle's effects) is about to send us to our last bonfire. `fn` returns true to stop the game's own warp. False

@@ -69,6 +69,10 @@ struct CoopConfig {
     // (the FPS Unlock's foot placement for other characters, footik.cpp; FootIkNpcs does the NPCs). Each game's own
     // choice, for what it draws.
     bool foot_ik_players = true;
+    // The other players' characters (co-operators, invaders) carry the player light the game gives only yours (the
+    // point light around your character, world.cpp), not only while they use Cast Light or a lantern. Each game's own
+    // choice, for what it draws; live from the Co-op page.
+    bool player_lights = true;
     // Text over other players: 0 name only, 1 ping, 2 soul level, 3 deaths, 4 soul level and ping, 5 soul level,
     // ping and the smoothing their character is drawn with.
     int overhead_display = 5;

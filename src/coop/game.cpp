@@ -201,6 +201,17 @@ std::vector<uint32_t> remote_player_chrs() {
     return out;
 }
 
+bool is_remote_player(uint32_t chr) {
+    if (!chr) return false;
+    const uint32_t wcm = deref(kWorldChrManVar);
+    const uint32_t n = field<uint32_t>(wcm, 0x24, 0), arr = field<uint32_t>(wcm, 0x28, 0);
+    if (!arr) return false;
+    for (uint32_t i = 1; i < n && i < static_cast<uint32_t>(players::kMaxPlayers); ++i) {
+        if (field<uint32_t>(arr, i * 0x20, 0) == chr) return chr != player();
+    }
+    return false;
+}
+
 uint32_t anim_state(uint32_t chr, int layer) {
     const uint32_t ctrl = field<uint32_t>(chr, 0x28, 0);
     const uint32_t ac = field<uint32_t>(ctrl, 0x2C, 0);

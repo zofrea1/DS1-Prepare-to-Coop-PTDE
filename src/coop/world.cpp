@@ -2531,6 +2531,10 @@ constexpr uint32_t kChrAttachSysVtable = 0x0118FD28;
 constexpr int kLightOn = 0x08, kLanternOn = 0x10;
 std::map<uint32_t, int> g_light_want;  // other players' characters -> slot bits to keep refreshed
 double g_light_heard = 0;              // last share_lights; older than 2 s, the list is dropped
+// PlayerLights: every other player's character keeps the plain light all the time, as ours does (the slot with both
+// variants off), not only while they carry Cast Light or a lantern, the Death Knell watches them or we follow them.
+volatile bool g_player_lights = true;
+volatile bool g_lights_everyone = false;  // diagnostics (`plights all`): every character but ours, for measuring
 
 template <typename F>
 void each_remote_player(F&& fn) {
@@ -2552,19 +2556,23 @@ int slot_light_bits(uint32_t chr) {
     return 0;
 }
 
-// In place of the character update's call to 0xE79770: the call itself, then another player's light slot.
+// In place of the character update's call to 0xE79770: the call itself, then another player's light slot: the bits
+// that player reports (Cast Light, Sunlight Maggot, Skull Lantern), else with PlayerLights the plain light.
 void __stdcall hk_chr_light(uint32_t chr) {
     reinterpret_cast<void(__stdcall*)(uint32_t)>(kChrLight)(chr);
-    if (g_light_want.empty()) return;
-    if (now() - g_light_heard > 2.0) {
-        g_light_want.clear();
-        return;
-    }
+    if (g_light_want.empty() && !g_player_lights && !g_lights_everyone) return;
+    if (!g_light_want.empty() && now() - g_light_heard > 2.0) g_light_want.clear();
+    int bits = -1;
     const auto it = g_light_want.find(chr);
+    if (it != g_light_want.end()) {
+        bits = it->second;
+    } else if ((g_player_lights && game::is_remote_player(chr)) || (g_lights_everyone && chr != game::player())) {
+        bits = 0;
+    }
     uint32_t vt = 0;
-    if (it == g_light_want.end() || !read32(chr + 0x2B4, &vt) || vt != kChrAttachSysVtable) return;
+    if (bits < 0 || !read32(chr + 0x2B4, &vt) || vt != kChrAttachSysVtable) return;
     const uint32_t sys = chr + 0x2B4;
-    const uint32_t light = (it->second & kLightOn) ? 1 : 0, lantern = (it->second & kLanternOn) ? 1 : 0;
+    const uint32_t light = (bits & kLightOn) ? 1 : 0, lantern = (bits & kLanternOn) ? 1 : 0;
     __try {
         __asm {
             push lantern
@@ -2574,7 +2582,7 @@ void __stdcall hk_chr_light(uint32_t chr) {
             call ecx
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_light_want.erase(chr);
+        if (it != g_light_want.end()) g_light_want.erase(chr);
     }
 }
 
@@ -2583,6 +2591,18 @@ void __stdcall hk_chr_light(uint32_t chr) {
 void session_over_blossoms(const char* why) { wither_blossoms(why, false); }
 
 int local_lights() { return slot_light_bits(game::player()); }
+
+void set_player_lights(bool on) {
+    LOG_INFO("[coop] Other players' own light: %s (PlayerLights)", on ? "on" : "off");
+    g_player_lights = on;
+}
+
+bool player_lights() { return g_player_lights; }
+
+void set_lights_everyone(bool on) {
+    g_lights_everyone = on;
+    LOG_INFO("[coop] Player light on every character (diagnostics): %s", on ? "on" : "off");
+}
 
 void share_lights(const std::vector<RemoteLight>& peers) {
     std::map<uint32_t, int> want;

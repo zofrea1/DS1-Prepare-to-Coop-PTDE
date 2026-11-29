@@ -161,6 +161,8 @@ void set_player_lights(bool on);
 bool player_lights();
 // Diagnostics: the plain light on every character but ours (stress test of the light's cost).
 void set_lights_everyone(bool on);
+// Diagnostics: lights refreshed on other characters since the last call.
+long take_lights_given();
 
 // Our character's return-to-bonfire state (stateInfo 16: the Homeward Bone's, the Darksign's and the Homeward
 // miracle's effects) is about to send us to our last bonfire. `fn` returns true to stop the game's own warp. False

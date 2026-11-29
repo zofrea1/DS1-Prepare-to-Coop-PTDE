@@ -2535,6 +2535,7 @@ double g_light_heard = 0;              // last share_lights; older than 2 s, the
 // variants off), not only while they carry Cast Light or a lantern, the Death Knell watches them or we follow them.
 volatile bool g_player_lights = true;
 volatile bool g_lights_everyone = false;  // diagnostics (`plights all`): every character but ours, for measuring
+volatile long g_lights_given = 0;         // lights refreshed on other characters (diagnostics: `plights count`)
 
 template <typename F>
 void each_remote_player(F&& fn) {
@@ -2573,6 +2574,7 @@ void __stdcall hk_chr_light(uint32_t chr) {
     if (bits < 0 || !read32(chr + 0x2B4, &vt) || vt != kChrAttachSysVtable) return;
     const uint32_t sys = chr + 0x2B4;
     const uint32_t light = (bits & kLightOn) ? 1 : 0, lantern = (bits & kLanternOn) ? 1 : 0;
+    InterlockedIncrement(&g_lights_given);
     __try {
         __asm {
             push lantern
@@ -2598,6 +2600,8 @@ void set_player_lights(bool on) {
 }
 
 bool player_lights() { return g_player_lights; }
+
+long take_lights_given() { return InterlockedExchange(&g_lights_given, 0); }
 
 void set_lights_everyone(bool on) {
     g_lights_everyone = on;

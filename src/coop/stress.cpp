@@ -575,6 +575,15 @@ bool remote(const char* line, char* reply, size_t size) {
         // plights 0|1|all: the other players' light (PlayerLights) off / on; all = on every character but ours too.
         char what[8] = {};
         sscanf_s(line, "%*s %7s", what, static_cast<unsigned>(sizeof(what)));
+        if (std::strcmp(what, "count") == 0) {
+            // plights count: lights refreshed on other characters since the last count, and how long that was
+            static ULONGLONG last = GetTickCount64();
+            const ULONGLONG now = GetTickCount64();
+            const long n = world::take_lights_given();
+            std::snprintf(reply, size, "plights count %ld in %llu ms", n, now - last);
+            last = now;
+            return true;
+        }
         const bool all = std::strcmp(what, "all") == 0;
         world::set_player_lights(all || what[0] == '1');
         world::set_lights_everyone(all);

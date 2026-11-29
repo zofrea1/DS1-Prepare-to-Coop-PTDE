@@ -40,4 +40,20 @@ void add_test(int map_index, int wanders, bool humanity, uint32_t item = 0);
 // Test (RemoteControl "vagrantcheck N"): on the next frame, the map check for map index N, as a load runs it.
 void check_test(int map_index);
 
+// A vagrant that came into a world is the host's alone: the game wakes the spot enemy only in the world's own game
+// (its record says which), and the guests' and invaders' copies of that enemy stay hidden at their spot. Seen by the
+// host only, at the Undead Parish's sunlight altar in a two-player session (2026-11-28; the guest's copy was then
+// killed there by the host's health report). The host names its vagrants that are out (2.8.0, session.cpp
+// kVagrantShow) and the others' games wake their copies as the game wakes the host's; the game's own enemy sync moves
+// them and carries their health from there.
+struct Spot {
+    int32_t entity = 0;
+    uint16_t flags = 0;  // the spot record's: 0x10 humanity, 0x08 an item's second kind ("enemy B"); kSpotDead
+};
+constexpr uint16_t kSpotDead = 0x8000;  // dead in the host's game (named until the map is made again)
+// Host (our own world): the vagrants out now: woken, alive and in view (up to 8).
+size_t shown_spots(Spot* out, size_t max);
+// Guest or invader: the host's list as it last came (applied on the next frame); an empty list hides what it woke.
+void set_host_spots(const Spot* spots, size_t n);
+
 }  // namespace coop::vagrants

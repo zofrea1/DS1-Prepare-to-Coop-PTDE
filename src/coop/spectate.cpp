@@ -1644,16 +1644,23 @@ void log_enemies(float reach) {
             read32(c + 0x2C, &cur);
             read32(c + 0x410, &com);
             read32(c + 0x414, &net);
-            uint32_t aset = 0, tbits = 0;
+            uint32_t aset = 0, tbits = 0, body = 0;
             float atime = -1.0f;
+            uint8_t air = 0, held = 0, ground = 0;
             if (read32(c + 0x28, &ctrl) && ctrl) {
                 read32(ctrl + 0x350, &anim);
                 if (read32(ctrl + 0x14, &aset) && aset && read32(aset + 0x18, &tbits)) std::memcpy(&atime, &tbits, 4);
+                if (read32(ctrl + 0x1C, &body) && body) {
+                    read8(body + 0x1CC, &air);
+                    read8(body + 0x1CF, &held);
+                    read8(body + 0x32, &ground);
+                }
             }
             LOG_INFO("[coop] enemies: %08X at (%.1f, %.1f, %.1f) %.1f m, hp %d, team %u, rate %d%s, entity %u ask %u, "
-                     "moved by %s, anim %d t %.2f",
+                     "moved by %s, anim %d t %.2f, air %u held %u ground %u",
                      c, p.x, p.y, p.z, d, static_cast<int>(hp), team, rate, (fixed & 1) ? " fixed" : "", state, ask,
-                     cur == com ? "our AI" : cur == net ? "the network" : "other", static_cast<int>(anim), atime);
+                     cur == com ? "our AI" : cur == net ? "the network" : "other", static_cast<int>(anim), atime, air,
+                     held, ground);
             ++listed;
         }
     }

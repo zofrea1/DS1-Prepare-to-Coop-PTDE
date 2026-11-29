@@ -95,6 +95,10 @@ struct PeerInfo {
     uint8_t vow = 0;              // their covenant (2.8.0, InfoMore4.vow; covenant.h), 0 none or older
     bool protector = false;       // a blade of the Darkmoon who came to an invaded world's aid (2.8.0)
     bool forest = false;          // a Forest Hunter summoned to invade (2.8.0, HelloMore.forest)
+    // Their attributes as their own game has them (2.8.0, InfoMore7): vitality, attunement, endurance, strength,
+    // dexterity, intelligence, faith, resistance, soul level. attrs_known: an InfoMore7 came.
+    int32_t attrs[9] = {};
+    bool attrs_known = false;
 };
 
 void configure(const Config& cfg);

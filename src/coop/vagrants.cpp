@@ -78,6 +78,8 @@ constexpr double kPassWait = 4.0;              // a hand-off at most this long
 constexpr UINT_PTR kCloseTimer = 0x56A9;
 constexpr UINT kCloseWaitMs = 3000;
 
+void host_spots_tick();
+
 Settings g_s;
 bool g_installed = false;
 bool g_arrival_on = false;
@@ -1065,6 +1067,7 @@ void tick() {
         if (!loading) check_arrivals();
     }
     watch_window();
+    host_spots_tick();
     if (g_s.log && game::player()) {
         std::string list;
         {
@@ -1091,6 +1094,193 @@ void tick() {
 }
 
 void check_test(int map_index) { InterlockedExchange(&g_check_pending, map_index); }
+
+namespace {
+
+constexpr uint32_t kChrByEntity = 0x00D6C360;  // eax = entity id -> character, or 0
+constexpr uint32_t kApplyState = 0x00E32120;   // stdcall(ChrCtrl): puts the character's state flags (+0xC4) in place
+
+uint32_t chr_by_entity(int entity) {
+    uint32_t chr = 0;
+    __try {
+        __asm {
+            mov eax, entity
+            mov edx, kChrByEntity
+            call edx
+            mov chr, eax
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        chr = 0;
+    }
+    return chr;
+}
+
+// A spot enemy waits hidden: its entity block's bit 0 ([[chr+0xC]+0x14]), and its controller's state bit 0x40.
+bool spot_hidden(uint32_t chr) {
+    uint32_t ent = 0;
+    uint8_t b = 0;
+    return read32(chr + 0xC, &ent) && ent && read8(ent + 0x14, &b) && (b & 1) != 0;
+}
+
+// The game's own wake of a spot enemy (0xBD3E40: an item's kind first, then chr+0x14, the controller's state bit
+// 0x40 off and put in place, the entity block's bit 0 off); `wake` false sets them back (hidden).
+bool set_spot_awake(uint32_t chr, uint16_t flags, bool wake) {
+    uint32_t ent = 0, ctrl = 0, vt = 0, fn = 0;
+    if (!read32(chr + 0xC, &ent) || !ent || !read32(chr + 0x28, &ctrl) || !ctrl || !read32(chr, &vt) ||
+        !read32(vt + 0x84, &fn)) {
+        return false;
+    }
+    __try {
+        if (wake && !(flags & 0x10)) {
+            const uint32_t second = (flags >> 3) & 1;
+            __asm {
+                push second
+                mov ecx, chr
+                mov eax, fn
+                call eax
+            }
+        }
+        if (wake) *ptr<uint8_t>(chr + 0x14) = 0;
+        uint16_t st = *ptr<uint16_t>(ctrl + 0xC4);
+        st = wake ? static_cast<uint16_t>(st & 0xFFBF) : static_cast<uint16_t>(st | 0x40);
+        *ptr<uint16_t>(ctrl + 0xC4) = st;
+        __asm {
+            push ctrl
+            mov eax, kApplyState
+            call eax
+        }
+        uint8_t b = *ptr<uint8_t>(ent + 0x14);
+        *ptr<uint8_t>(ent + 0x14) = wake ? static_cast<uint8_t>(b & 0xFE) : static_cast<uint8_t>(b | 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+std::mutex g_host_lock;
+std::vector<Spot> g_host_spots;      // the host's list as it last came
+bool g_host_spots_new = false;
+std::map<int, uint16_t> g_woken;     // the spot enemies we woke for the host (entity -> flags)
+uint32_t g_woken_map = 0xFFFFFFFF;   // the map they were woken in (a load makes them anew)
+
+void host_spots_tick() {
+    const bool loading = game::loading() || !game::player();
+    if (loading) {
+        g_woken.clear();
+        return;
+    }
+    std::vector<Spot> want;
+    {
+        std::lock_guard<std::mutex> lock(g_host_lock);
+        if (!g_host_spots_new && g_woken.empty() && g_host_spots.empty()) return;
+        g_host_spots_new = false;
+        want = g_host_spots;
+    }
+    const uint32_t map = static_cast<uint32_t>(game::map_id());
+    if (map != g_woken_map) {
+        g_woken.clear();
+        g_woken_map = map;
+    }
+    std::set<int> listed;
+    for (const Spot& sp : want) {
+        listed.insert(sp.entity);
+        if (sp.flags & kSpotDead) continue;  // dead in the host's game: ours dies by its health report, if we woke it
+        const uint32_t chr = chr_by_entity(sp.entity);
+        if (!chr) continue;
+        uint32_t hp = 0;
+        if (!read32(chr + 0x2D4, &hp) || static_cast<int>(hp) <= 0) continue;
+        if (!spot_hidden(chr)) {
+            g_woken.emplace(sp.entity, sp.flags);
+            continue;
+        }
+        if (set_spot_awake(chr, sp.flags, true)) {
+            g_woken[sp.entity] = sp.flags;
+            LOG_INFO("[net] Vagrants: the host's %s vagrant (spot enemy %d) shown here too", (sp.flags & 0x10) ? "humanity"
+                     : "item", sp.entity);
+        }
+    }
+    for (auto it = g_woken.begin(); it != g_woken.end();) {
+        if (listed.count(it->first)) {
+            ++it;
+            continue;
+        }
+        const uint32_t chr = chr_by_entity(it->first);
+        uint32_t hp = 0;
+        // Gone from the host's list: hidden again as the host's game hid it (one that fled), unless it died.
+        if (chr && read32(chr + 0x2D4, &hp) && static_cast<int>(hp) > 0 && !spot_hidden(chr)) {
+            set_spot_awake(chr, it->second, false);
+            LOG_INFO("[net] Vagrants: the host's vagrant (spot enemy %d) is out no more: hidden here again", it->first);
+        }
+        it = g_woken.erase(it);
+    }
+}
+
+}  // namespace
+
+size_t shown_spots(Spot* out, size_t max) {
+    // The ones named last time, and those that left the record list dead (the game empties it on a kill): named on, as
+    // dead, for kDeadNamed seconds, so the others' copies die by the health report and are not hidden first.
+    static std::map<int, uint16_t> last;
+    static std::map<int, std::pair<uint16_t, ULONGLONG>> dead;
+    static uint32_t map_was = 0xFFFFFFFF;
+    constexpr ULONGLONG kDeadNamed = 60000;
+    const uint32_t map_now = static_cast<uint32_t>(game::map_id());
+    if (map_now != map_was || game::loading()) {
+        last.clear();
+        dead.clear();
+        map_was = map_now;
+    }
+    size_t n = 0;
+    each(db(), 0x3C, [&](uint32_t slot) {
+        if (n >= max) return;
+        uint32_t ent = 0;
+        uint16_t f = 0;
+        if (!read32(slot, &ent) || !ent) return;
+        __try {
+            f = *ptr<uint16_t>(slot + 6);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return;
+        }
+        if (!(f & 1) || !(f & 2)) return;  // in use and woken
+        const uint32_t chr = chr_by_entity(static_cast<int>(ent));
+        uint32_t hp = 0;
+        // Hidden again (an item vagrant that fled hides itself): not out. A dead one stays named, as dead, until the
+        // map is made again, so the others' copies die as ours did and are not hidden first.
+        if (!chr || !read32(chr + 0x2D4, &hp) || spot_hidden(chr)) return;
+        out[n].entity = static_cast<int32_t>(ent);
+        out[n].flags = static_cast<uint16_t>(f | (static_cast<int>(hp) <= 0 || (f & 4) ? kSpotDead : 0));
+        ++n;
+    });
+    std::map<int, uint16_t> now_named;
+    for (size_t k = 0; k < n; ++k) now_named[out[k].entity] = out[k].flags;
+    const ULONGLONG t = GetTickCount64();
+    for (const auto& e : last) {
+        if (now_named.count(e.first) || dead.count(e.first)) continue;
+        const uint32_t chr = chr_by_entity(e.first);
+        uint32_t hp = 0;
+        if (chr && read32(chr + 0x2D4, &hp) && static_cast<int>(hp) <= 0) dead[e.first] = {e.second, t};
+    }
+    for (auto it = dead.begin(); it != dead.end();) {
+        if (t - it->second.second > kDeadNamed) {
+            it = dead.erase(it);
+            continue;
+        }
+        if (!now_named.count(it->first) && n < max) {
+            out[n].entity = it->first;
+            out[n].flags = static_cast<uint16_t>(it->second.first | kSpotDead);
+            ++n;
+        }
+        ++it;
+    }
+    last = now_named;
+    return n;
+}
+
+void set_host_spots(const Spot* spots, size_t n) {
+    std::lock_guard<std::mutex> lock(g_host_lock);
+    g_host_spots.assign(spots, spots + n);
+    g_host_spots_new = true;
+}
 
 void add_test(int map_index, int wanders, bool humanity, uint32_t item) {
     g_test_item = item;

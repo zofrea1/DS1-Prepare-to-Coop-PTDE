@@ -27,6 +27,8 @@ struct Remote {
 std::vector<Remote> remotes();
 // Our own character name (PlayerGameData+0xA0).
 std::wstring local_name();
+// The remote player data record of a slot (Remote::slot), 0 none: a PlayerGameData of the game's own layout.
+uint32_t remote_record(int slot);
 
 // What the session knows about a player, by character name.
 struct PeerState {

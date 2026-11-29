@@ -313,6 +313,13 @@ std::wstring local_name() {
     return pgd ? read_name(pgd + kNameOffset) : std::wstring();
 }
 
+uint32_t remote_record(int slot) {
+    const uint32_t gdm = game::game_data_man();
+    uint32_t data = 0;
+    if (slot < 0 || slot >= remote_slots() || !gdm || !read32(gdm + kRemoteData, &data) || !data) return 0;
+    return data + static_cast<uint32_t>(slot) * kRemoteSize;
+}
+
 std::vector<Remote> remotes() {
     std::vector<Remote> out;
     const uint32_t gdm = game::game_data_man();

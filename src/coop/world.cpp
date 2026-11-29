@@ -1707,8 +1707,56 @@ std::map<uint32_t, int> g_near_mover;  // the mover of each enemy near us, last 
 std::map<uint32_t, HandOff> g_handoffs;
 int g_handoff_lines = 0;
 
+// Enemies in the fall pose on the ground (2.8.0 diagnostics; the user's 2026-11-28 session): another game's enemy, its
+// copy here airborne ([body+0x1CC]) and playing the fall while the updates slid it along the floor, until it snapped
+// into its own animation (the Undead Burg's Black Knight among them, standing still). Each enemy within kHandOffNear
+// whose copy here stays airborne over kAirWatch without dropping (a fall drops) gets one line with its flags.
+constexpr double kAirWatch = 1.0;
+struct AirWatch {
+    double since = 0;
+    float y = 0;
+    bool told = false;
+};
+std::map<uint32_t, AirWatch> g_air;
+int g_air_lines = 0;
+
+void air_watch(uint32_t chr, const game::Vec3& at, int mover, double t) {
+    uint32_t ctrl = 0, body = 0;
+    uint8_t air = 0, held = 0, ground = 0;
+    if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x1C, &body) || !body || !read8(body + 0x1CC, &air)) return;
+    if (air != 1) {
+        g_air.erase(chr);
+        return;
+    }
+    auto it = g_air.find(chr);
+    if (it == g_air.end()) {
+        g_air[chr] = AirWatch{t, at.y, false};
+        return;
+    }
+    AirWatch& w = it->second;
+    if (at.y < w.y - 0.5f) {  // dropping: a real fall
+        w.since = t;
+        w.y = at.y;
+        return;
+    }
+    if (w.told || t - w.since < kAirWatch || g_air_lines >= 30) return;
+    w.told = true;
+    ++g_air_lines;
+    read8(body + 0x1CF, &held);
+    read8(body + 0x32, &ground);
+    uint32_t entity = 0, anim = 0xFFFFFFFF;
+    read32(chr + 0x208, &entity);
+    read32(ctrl + 0x350, &anim);
+    LOG_INFO("[coop] Enemy %08X (entity %d) has been in the air here %.1f s without falling (the fall pose): at (%.1f, "
+             "%.1f, %.1f), moved by %s, held %u, ground found %u, animation %d",
+             chr, static_cast<int>(entity), t - w.since, at.x, at.y, at.z,
+             mover == 1 ? "this game" : mover == 2 ? "another game" : "?", held, ground, static_cast<int>(anim));
+}
+
 void handoff_tick() {
-    if (!g_active || game::loading() || g_handoff_lines >= 40) return;
+    if (!g_active || game::loading()) return;
+    if (g_air.size() > 1024) g_air.clear();
+    if (g_handoff_lines >= 40 && g_air_lines >= 30) return;
     game::Vec3 me{};
     if (!game::position(&me, nullptr)) return;
     const double t = now();
@@ -1727,6 +1775,7 @@ void handoff_tick() {
         read32(chr + 0x414, &net_ai);
         if (read32(chr + 0x28, &ctrl) && ctrl) read32(ctrl + 0x350, &anim);
         const int mover = current && current == own_ai ? 1 : current && current == net_ai ? 2 : 0;
+        air_watch(chr, at, mover, t);
         auto it = g_near_mover.find(chr);
         if (it != g_near_mover.end() && it->second != mover && mover != 0 && it->second != 0) {
             HandOff h;

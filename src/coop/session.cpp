@@ -26,6 +26,7 @@
 #include "itemshare.h"
 #include "summons.h"
 #include "talk.h"
+#include "vagrants.h"
 #include "text.h"
 #include "world.h"
 #include "version.h"
@@ -179,6 +180,8 @@ enum MsgType : uint8_t {
                          // host -> all (CurseMsg): the host's world is cursed for its CurseMinutes
     kLiftLever = 57,     // 2.8.0, invader -> all (LiftLeverMsg): it pulled a lever of a lift a co-op game calls for it
     kLoopPhase = 58,     // 2.8.0, the game that leads in a map -> all (LoopPhaseMsg): its looping objects' times
+    kVagrantShow = 59,   // 2.8.0, host -> all: the vagrants out in our world (VagrantShowMsg; vagrants::shown_spots),
+                         // on a change and every kVagrantShowResend; the others' games wake their copies
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -343,10 +346,35 @@ struct InfoMore6 {
     uint8_t look;
     uint8_t spare[3];
 };
+// 2.8.0, behind InfoMore6 the same way: the sender's attributes as its game has them now. A game holds the others'
+// attributes (their PlayerGameData in GameDataMan+0xC, party::remote_record) as they came with the player's data when
+// they joined or their character was last made, and the game never sends them again: a co-op player who levelled up
+// at a bonfire kept their old strength and dexterity in the others' games until a reload, so a weapon they could now
+// wield still fell short of its requirements there, and their hits showed small damage numbers in the others' games
+// (user report 2026-11-28; the damage itself is their own game's). Each game now writes these into the sender's
+// record when they differ (peer_attributes_tick).
+struct InfoMore7 {
+    InfoMore6 more6;
+    int32_t attrs[9];  // vitality, attunement, endurance, strength, dexterity, intelligence, faith, resistance, soul level
+};
+// Where PlayerGameData keeps them (the same in our own record and in the others' records).
+constexpr uint32_t kAttrOffsets[9] = {0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x80, 0x88};
+const char* const kAttrNames[9] = {"vitality", "attunement", "endurance", "strength", "dexterity",
+                                   "intelligence", "faith", "resistance", "soul level"};
 struct BonfireMsg {
     Header h;
     int32_t bonfire;
 };
+// kVagrantShow: up to eight spot enemies (entity, the spot record's flags); count 0: none out.
+struct VagrantShowMsg {
+    Header h;
+    uint8_t count;
+    struct {
+        int32_t entity;
+        uint16_t flags;
+    } spots[8];
+};
+constexpr double kVagrantShowResend = 3.0;
 // kHomeward: BonfireMsg (all that 1.2.0 reads and sends) and what the trip costs every guest (1.3.0).
 struct HomewardMsg {
     Header h;
@@ -5387,6 +5415,67 @@ void set_test_look_impl(int look) {
 double invader_present_for_impl() { return g_invader_since > 0 ? now() - g_invader_since : 0; }
 
 // Every character with a look of its own, for the draw (rules::set_looks), and the time an invader has been here.
+// The others' attributes in our game follow what their own games report (InfoMore7): written into each one's player
+// data record when they differ, a level-up within a second of their next report.
+void peer_attributes_tick() {
+    static double last = 0;
+    if (now() - last < 0.5) return;
+    last = now();
+    if (g_peers.empty()) return;
+    const std::vector<party::Remote> remotes = party::remotes();
+    for (PeerInfo& p : g_peers) {
+        if (!p.attrs_known || !p.id) continue;
+        for (const party::Remote& r : remotes) {
+            if (r.steam_id != p.id || !r.data_ready) continue;
+            const uint32_t rec = party::remote_record(r.slot);
+            if (!rec) break;
+            std::string changes;
+            for (int k = 0; k < 9; ++k) {
+                int32_t have = 0;
+                if (!read32(rec + kAttrOffsets[k], reinterpret_cast<uint32_t*>(&have)) || have == p.attrs[k]) continue;
+                char part[64];
+                std::snprintf(part, sizeof(part), "%s%s %d -> %d", changes.empty() ? "" : ", ", kAttrNames[k], have,
+                              p.attrs[k]);
+                changes += part;
+                *ptr<int32_t>(rec + kAttrOffsets[k]) = p.attrs[k];
+            }
+            if (!changes.empty()) {
+                LOG_INFO("[coop] %s's attributes in our game now as their own game has them: %s", p.name.c_str(),
+                         changes.c_str());
+            }
+            break;
+        }
+    }
+}
+
+// Host: the vagrants out in our world, to everyone in it (kVagrantShow), on a change and every kVagrantShowResend.
+void vagrant_show_tick() {
+    static double last = 0;
+    static std::string last_sig;
+    if (g_role != Role::Host || g_peers.empty()) {
+        last_sig.clear();
+        return;
+    }
+    vagrants::Spot spots[8];
+    const size_t n = game::loading() ? 0 : vagrants::shown_spots(spots, 8);
+    std::string sig;
+    for (size_t k = 0; k < n; ++k) sig += std::to_string(spots[k].entity) + "/" + std::to_string(spots[k].flags) + " ";
+    if (sig == last_sig && now() - last < kVagrantShowResend) return;
+    if (sig != last_sig) {
+        LOG_INFO("[net] Vagrants: out in our world now: %s (the others' games are told)", sig.empty() ? "none" : sig.c_str());
+    }
+    last_sig = sig;
+    last = now();
+    VagrantShowMsg m{};
+    fill_header(&m, kVagrantShow);
+    m.count = static_cast<uint8_t>(n);
+    for (size_t k = 0; k < n; ++k) {
+        m.spots[k].entity = spots[k].entity;
+        m.spots[k].flags = spots[k].flags;
+    }
+    broadcast(m, true);
+}
+
 void looks_tick() {
     if (rules::state().invader_present) {
         if (g_invader_since == 0) g_invader_since = now();
@@ -5416,7 +5505,8 @@ void looks_tick() {
 }
 
 void send_info() {
-    InfoMore6 more6{};
+    InfoMore7 more7{};
+    InfoMore6& more6 = more7.more6;
     InfoMore5& more5 = more6.more5;
     InfoMore4& more4 = more5.more4;
     InfoMore3& more3 = more4.more3;
@@ -5467,7 +5557,14 @@ void send_info() {
     more5.floor_map = g_info_floor_map;
     more5.floor_index = g_info_floor_index;
     more6.look = static_cast<uint8_t>(own_look());
-    broadcast(more6, false);
+    if (const uint32_t pgd = game::player_game_data()) {
+        for (int k = 0; k < 9; ++k) {
+            int32_t v = 0;
+            read32(pgd + kAttrOffsets[k], reinterpret_cast<uint32_t*>(&v));
+            more7.attrs[k] = v;
+        }
+    }
+    broadcast(more7, false);
 }
 
 // Our floor differs from what our last report said.
@@ -7326,6 +7423,21 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             break;
         }
+        case kVagrantShow: {
+            VagrantShowMsg m{};
+            if (size < sizeof(Header) + 1 || from != g_host || g_role == Role::Host) return;
+            std::memcpy(&m, data, (std::min)(size, sizeof(m)));
+            vagrants::Spot list[8];
+            size_t n = 0;
+            for (size_t k = 0; k < m.count && k < 8; ++k) {
+                if (sizeof(Header) + 1 + (k + 1) * 6 > size) break;
+                list[n].entity = m.spots[k].entity;
+                list[n].flags = m.spots[k].flags;
+                ++n;
+            }
+            vagrants::set_host_spots(list, n);
+            break;
+        }
         case kInfo: {
             Info m;
             if (!as(&m)) return;
@@ -7376,6 +7488,16 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
+            InfoMore7 more7{};
+            if (as(&more7)) {
+                bool sane = true;
+                for (int k = 0; k < 8; ++k) sane = sane && more7.attrs[k] >= 1 && more7.attrs[k] <= 99;
+                sane = sane && more7.attrs[8] >= 1 && more7.attrs[8] <= 802;
+                if (sane) {
+                    std::memcpy(p->attrs, more7.attrs, sizeof(p->attrs));
+                    p->attrs_known = true;
+                }
+            }
             InfoMore5 more5{};
             if (as(&more5)) {
                 p->floor_map = more5.floor_map;
@@ -9515,6 +9637,8 @@ void tick() {
     lift_driver_tick();
     loop_phase_tick();
     looks_tick();
+    peer_attributes_tick();
+    vagrant_show_tick();
     medal_tick();
     curse_tick();
     curse_knock_tick();

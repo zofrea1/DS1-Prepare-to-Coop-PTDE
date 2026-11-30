@@ -35,6 +35,9 @@ bool arm(bool own_world);
 bool keep_for_load(bool own_world, const char* why);
 // Per frame, game thread: drops the kept lists once we live again, and a list the load did not take.
 void tick();
+// A load of ours is to keep the world (a death's reload in a session, the Death Knell's load): a list was handed to
+// the game for it and not taken yet.
+bool keeps_world();
 
 // The hurt enemies go with it. A reload makes every character it brings back whole: an enemy a teammate had worn
 // down stood at full health in the fallen player's game only, while the other games went on from where it was

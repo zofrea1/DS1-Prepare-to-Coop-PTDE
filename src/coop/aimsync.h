@@ -9,6 +9,11 @@
 // two-PC test), and the copy has no target to home in on (handle -1, only a point; the caster's has the enemy). The
 // caster's game now tells the others how each of its locked-on bullets left (direction, speed, the target as the
 // enemy's net handle or the player's Steam id), and their games give their copy the same launch and the same target.
+// Enemies' aimed bullets too (2.8.0, 2026-11-29 report: the Moonlight Butterfly's spread of wisps flew straight out of
+// it on the guest's screen while the host's game moved it, and at the host on the host's): only the game that moves an
+// enemy has its target, so a copy elsewhere left unaimed. That game now reports its enemy's aimed bullets with the
+// enemy's net handle, and the others give their copies (the enemy moved by the network there) the same launch and
+// target.
 
 #include <cstddef>
 #include <cstdint>
@@ -27,6 +32,9 @@ struct Aim {
     float offset[4] = {};   // the target's offset (its lock-on point on the character)
     float point[4] = {};    // the target point (the game's default when it has a character)
     float age = 0;          // seconds from its birth to this report
+    // Appended in 2.8.0's enemy reports (a shorter message reads as a player's: caster 0).
+    uint8_t caster = 0;      // 0 the sender's own character, 1 an enemy the sender's game moves
+    uint16_t caster_net = 0; // that enemy's net handle (chr+0x78)
 };
 #pragma pack(pop)
 

@@ -47,6 +47,8 @@ struct Birth {
     int32_t param = -1;
     double born = 0;
     uint64_t owner = 0;  // the player whose bullet it is (Steam id; 0 for ours)
+    bool enemy = false;  // an enemy's: `net` is that enemy's net handle
+    uint16_t net = 0;
 };
 struct Pending {
     uint64_t from = 0;
@@ -137,14 +139,32 @@ void on_born(uint32_t bullet) {
         if (g_own.size() < 64) g_own.push_back(b);
         return;
     }
-    if ((owner & 0xFFFFC000) != 0x10044000) return;  // the players' handles: 0x10044000 (ours) and on
-    for (const auto& r : party::remotes()) {
-        if (r.chr && r.steam_id && handle_of(r.chr) == owner) {
-            b.owner = r.steam_id;
-            std::lock_guard<std::mutex> lock(g_lock);
-            if (g_copies.size() < 64) g_copies.push_back(b);
-            return;
+    if ((owner & 0xFFFFC000) == 0x10044000) {  // the players' handles: 0x10044000 (ours) and on
+        for (const auto& r : party::remotes()) {
+            if (r.chr && r.steam_id && handle_of(r.chr) == owner) {
+                b.owner = r.steam_id;
+                std::lock_guard<std::mutex> lock(g_lock);
+                if (g_copies.size() < 64) g_copies.push_back(b);
+                return;
+            }
         }
+        return;
+    }
+    // An enemy's: ours to report when this game moves it (its own AI in control, chr+0x2C == +0x410), a copy to aim
+    // when the network moves it here (+0x414).
+    const uint32_t chr = rules::chr_of_handle(owner);
+    uint32_t net = 0, current = 0, own_ai = 0, net_ai = 0;
+    if (!chr || !read32(chr + 0x78, &net) || static_cast<int>(net) < 0 || net > 0xFFFF ||
+        !read32(chr + 0x2C, &current) || !read32(chr + 0x410, &own_ai) || !read32(chr + 0x414, &net_ai) || !current) {
+        return;
+    }
+    b.enemy = true;
+    b.net = static_cast<uint16_t>(net);
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (current == own_ai) {
+        if (g_own.size() < 64) g_own.push_back(b);
+    } else if (current == net_ai) {
+        if (g_copies.size() < 64) g_copies.push_back(b);
     }
 }
 
@@ -168,6 +188,8 @@ bool report(const Birth& b, double t, Aim* a) {
     a->param = b.param;
     if (!rd(b.bullet + kVel, a->vel, 12) || !rd(b.bullet + kQuat, a->quat, 16)) return false;
     a->age = static_cast<float>(t - b.born);
+    a->caster = b.enemy ? 1 : 0;
+    a->caster_net = b.enemy ? b.net : 0;
     a->kind = 0;
     if (th != 0xFFFFFFFF) {
         const uint32_t chr = rules::chr_of_handle(th);
@@ -228,9 +250,15 @@ void apply(const Birth& c, const Aim& a, double t) {
     ++g_applied;
     if (g_lines < kMaxLines) {
         ++g_lines;
-        LOG_INFO("[coop] Bullet %d of %016llX here: %s%s; our copy left %.1f degrees off the caster's launch "
+        char who[40];
+        if (c.enemy) {
+            std::snprintf(who, sizeof(who), "enemy net %u", static_cast<unsigned>(c.net));
+        } else {
+            std::snprintf(who, sizeof(who), "%016llX", static_cast<unsigned long long>(c.owner));
+        }
+        LOG_INFO("[coop] Bullet %d of %s here: %s%s; our copy left %.1f degrees off the caster's launch "
                  "(speed %.2f, theirs %.2f), the report came %.3f s after its birth (sent %.3f s after theirs)%s",
-                 a.param, static_cast<unsigned long long>(c.owner),
+                 a.param, who,
                  target ? (th != 0xFFFFFFFF ? "homes in on the caster's target" : "turns toward the caster's point")
                         : (a.kind ? "the caster's target is not in our world" : "kept its target"),
                  launch ? ", launched as the caster's" : ", its launch kept", off, sc, sa, t - c.born, a.age,
@@ -270,7 +298,8 @@ void tick(bool active, void (*send)(const Aim& aim)) {
         ++g_sent;
         if (g_lines < kMaxLines) {
             ++g_lines;
-            LOG_INFO("[coop] Bullet %d: ours left aimed at %s, the others told (velocity %.2f %.2f %.2f)", a.param,
+            LOG_INFO("[coop] Bullet %d%s: %s left aimed at %s, the others told (velocity %.2f %.2f %.2f)", a.param,
+                     b.enemy ? " of an enemy we move" : "", b.enemy ? "it" : "ours",
                      a.kind == 1 ? "an enemy" : (a.kind == 2 ? "a player" : "a point"), a.vel[0], a.vel[1], a.vel[2]);
         }
     }
@@ -280,7 +309,10 @@ void tick(bool active, void (*send)(const Aim& aim)) {
         bool done = false;
         for (size_t k = 0; k < g_copies.size(); ++k) {
             const Birth& c = g_copies[k];
-            if (c.owner != p.from || c.param != p.aim.param || std::fabs(c.born - p.at) > kMatchWindow) continue;
+            // A player's bullet by its caster's Steam id; an enemy's by the enemy's net handle (whichever game moves it).
+            const bool same_caster = p.aim.caster == 1 ? (c.enemy && c.net == p.aim.caster_net)
+                                                       : (!c.enemy && c.owner == p.from);
+            if (!same_caster || c.param != p.aim.param || std::fabs(c.born - p.at) > kMatchWindow) continue;
             if (live(c)) apply(c, p.aim, t);
             g_copies.erase(g_copies.begin() + static_cast<long>(k));
             done = true;

@@ -95,6 +95,8 @@ bool gauge_boss_dead(uint32_t handle);
 void gauge_boss_chrs(std::vector<uint32_t>* out);
 // The character of a handle (0x10000000 | block << 14 | index), 0 if it is not in this world.
 uint32_t chr_of_handle(uint32_t handle);
+// RemoteControl `chrstate ENTITY` (tests): the character's state in the log (HP, the disabled bit, flags, AI, mover).
+void log_chr_state(int entity);
 // The character of an enemy's net handle (chr+0x78: block << 11 | place, the same in every game), 0 if none here.
 uint32_t chr_by_net_handle(uint32_t handle);
 // A guest: the host's last report of this character's HP (the game's HP sync, 0xE40FE0), -1 none.
@@ -145,6 +147,20 @@ int awake_boss();
 int own_gauge_boss();
 // A teammate reports this boss on their gauge: if our world holds it, its fight has begun here too.
 void note_teammate_boss(int entity);
+
+// Crystal lizards that escaped (2.8.0). A lizard that burrows away (its action 3000) is disabled where it stands, alive;
+// only a load of its map brings it back (a rest does not). In a session each game loads on its own (a death's reload,
+// the Death Knell's load, a map it walks into), and there the lizard stood again while it stayed gone in the games that
+// saw it go (2026-11-29: the Darkroot Basin lizard 1200400 was gone for the host and back for the guest after the
+// guest's reload; the guest's copy, moved by the host's game, stood in the open). Each game now tells the others of a
+// lizard it sees go, and a game whose copy of one stands is hides it as the escape does. The list is dropped when our
+// load starts the world over (not a load that keeps it) or we are in no session.
+// Per frame, game thread: true when our list grew (an escape seen here).
+bool lizards_tick(bool in_session);
+std::vector<int> escaped_lizards();
+// Another co-op game's list: added to ours.
+void note_escaped_lizards(const int32_t* entities, size_t count, const char* from);
+void clear_escaped_lizards(const char* why);
 // The next load is a living guest's reload at its bonfire in the host's world after a lost boss fight: it is placed
 // and its copy of the host's world starts over as after a death.
 void arm_reset_reload();

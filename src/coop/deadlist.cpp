@@ -480,6 +480,8 @@ bool keep_for_load(bool own_world, const char* why) {
     return true;
 }
 
+bool keeps_world() { return g_armed; }
+
 void tick() {
     const uint32_t me = game::player();
     uint32_t hp = 0;

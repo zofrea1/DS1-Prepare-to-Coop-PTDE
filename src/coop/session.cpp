@@ -185,6 +185,8 @@ enum MsgType : uint8_t {
                          // on a change and every kVagrantShowResend; the others' games wake their copies
     kBulletAim = 60,     // 2.8.0, a player -> all: how one of their locked-on bullets left and its target
                          // (BulletAimMsg; aimsync.cpp), for their copies of it in our game
+    kLizards = 61,       // 2.8.0, a co-op player -> the co-op players: the crystal lizards that escaped in the session
+                         // (LizardsMsg; rules::escaped_lizards), on a change and every kLizardsResend while any
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -383,6 +385,13 @@ struct BulletAimMsg {
     Header h;
     aimsync::Aim aim;
 };
+// kLizards: the escaped crystal lizards' entity ids.
+struct LizardsMsg {
+    Header h;
+    uint8_t count;
+    int32_t entity[32];
+};
+constexpr double kLizardsResend = 10.0;
 // kHomeward: BonfireMsg (all that 1.2.0 reads and sends) and what the trip costs every guest (1.3.0).
 struct HomewardMsg {
     Header h;
@@ -5464,6 +5473,27 @@ void send_bullet_aim(const aimsync::Aim& a) {
     broadcast(m);
 }
 
+// Our list of the session's escaped crystal lizards to the co-op players (kLizards; rules::lizards_tick): when an
+// escape is seen here and every kLizardsResend while there are any (a teammate who joins or reloads later gets it).
+// Not while we are down or loading: a team wipe starts the world over in every game, and a game still on its way
+// there would give the others back the lizards their loads just brought back.
+void lizards_tick() {
+    const auto& st = rules::state();
+    const bool in_session = g_lobby && !g_peers.empty() && (g_step == Step::Hosting || g_step == Step::InWorld) &&
+                            st.active && !st.invader && !st.leaving && !g_invade;
+    const bool grew = rules::lizards_tick(in_session);
+    static double last = 0;
+    if (!in_session || world::local_dead() || game::loading()) return;
+    const std::vector<int> list = rules::escaped_lizards();
+    if (list.empty() || (!grew && now() - last < kLizardsResend)) return;
+    last = now();
+    LizardsMsg m{};
+    fill_header(&m, kLizards);
+    m.count = static_cast<uint8_t>((std::min)(list.size(), static_cast<size_t>(32)));
+    for (size_t k = 0; k < m.count; ++k) m.entity[k] = list[k];
+    broadcast_coop(m);
+}
+
 void bullet_aim_tick() {
     const bool active = g_lobby && !g_peers.empty() && (g_step == Step::Hosting || g_step == Step::InWorld) &&
                         !game::loading();
@@ -7449,6 +7479,16 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             BulletAimMsg m{};
             if (!as(&m)) return;
             aimsync::on_aim(from, m.aim);
+            break;
+        }
+        case kLizards: {
+            constexpr size_t kAt = sizeof(Header) + 1;
+            if (g_invade || peer_is_invader(from) || size < kAt || world::local_dead() || game::loading()) return;
+            LizardsMsg m{};
+            std::memcpy(&m, data, (std::min)(static_cast<size_t>(size), sizeof(m)));
+            const size_t n = (std::min)({static_cast<size_t>(m.count), static_cast<size_t>(32), (size - kAt) / 4});
+            const PeerInfo* p = find_peer(from);
+            rules::note_escaped_lizards(m.entity, n, p ? p->name.c_str() : "another player");
             break;
         }
         case kVagrantShow: {
@@ -9678,6 +9718,7 @@ void tick() {
     peer_attributes_tick();
     vagrant_show_tick();
     bullet_aim_tick();
+    lizards_tick();
     medal_tick();
     curse_tick();
     curse_knock_tick();

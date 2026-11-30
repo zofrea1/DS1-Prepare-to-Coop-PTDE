@@ -120,6 +120,16 @@ void place(uint32_t chr, const float* xyz) {
     }
 }
 
+// Util_RequestRegene (0xD5D820, stdcall(bonfire object)): the rest of a bonfire's menu (test command regene).
+bool call_regene(int obj) {
+    __try {
+        reinterpret_cast<void(__stdcall*)(int)>(0x00D5D820)(obj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
 uint32_t party() {
     const uint32_t gm = rd(kGameManVar);
     return gm ? rd(gm + 0xBEC) : 0;
@@ -608,6 +618,24 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "chrtype %d", n);
         return true;
     }
+    if (std::strcmp(cmd, "regene") == 0) {
+        // regene OBJECT: rest as a bonfire's menu does (Util_RequestRegene, 0xD5D820), for tests of a rest's world reset.
+        int obj = 0;
+        sscanf_s(line, "%*s %d", &obj);
+        InterlockedExchange(&g_cov_a, obj);
+        InterlockedExchange(&g_cov_req, 16);
+        std::snprintf(reply, size, "regene %d: asked", obj);
+        return true;
+    }
+    if (std::strcmp(cmd, "chrstate") == 0) {
+        // chrstate ENTITY: that character's state in the log (tests: HP, the disabled bit, flags, AI, mover).
+        int entity = 0;
+        sscanf_s(line, "%*s %d", &entity);
+        InterlockedExchange(&g_cov_a, entity);
+        InterlockedExchange(&g_cov_req, 15);
+        std::snprintf(reply, size, "chrstate %d: in the log", entity);
+        return true;
+    }
     if (std::strcmp(cmd, "knellprice") == 0) {
         // knellprice SIGN BLADE: the Death Knell's price now, as if we had gone to a summon sign (SIGN 1) or to a
         // co-operator (0), as a blade of the Darkmoon (BLADE 1) or not; no stagger (2.8.0 tests).
@@ -935,6 +963,12 @@ void tick() {
                      items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
         } else if (c == 14) {
             knell::test_price(g_cov_a != 0, g_cov_b != 0);
+        } else if (c == 15) {
+            rules::log_chr_state(static_cast<int>(g_cov_a));
+        } else if (c == 16) {
+            const int obj = static_cast<int>(g_cov_a);
+            LOG_INFO("[diag] regene %d: resting as a bonfire's menu does", obj);
+            if (!call_regene(obj)) LOG_INFO("[diag] regene %d: faulted", obj);
         } else if (c == 9) {
             const bool ok = items::give(g_cov_a, g_cov_b);
             LOG_INFO("[diag] give %d x%d: %s; now %d", static_cast<int>(g_cov_a), static_cast<int>(g_cov_b),

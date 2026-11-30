@@ -255,11 +255,15 @@ uint64_t sender_id(uint32_t from) {
 // minutes on top, and the game lifted its own disasters at kind 2 a minute later. The user asked for the outside
 // players' curses to stay out. An invitation from any other game is given back unread, as the database base class
 // gives back a packet it does not take (0xBEB270).
+std::set<uint32_t> g_gravelord_links;  // the links whose curse (kind 1) was taken: their end (kind 2) is taken too
+
 bool gravelord_kept(uint32_t from, uint32_t packet) {
     uint64_t id = sender_id(from);
     uint8_t kind = 0xFF;
     uint32_t data = 0;
     read8(packet + 4, &kind);
+    // A kind 2 names no one in its data; it ends the curse its link's kind 1 started.
+    if (kind != 1 && g_gravelord_links.count(from)) return true;
     if (!id && kind == 1 && read32(packet + 8, &data) && data) {
         char text[17] = {};
         for (int i = 0; i < 16; i += 4) {
@@ -269,7 +273,13 @@ bool gravelord_kept(uint32_t from, uint32_t packet) {
         }
         id = hex_id(text);
     }
-    if (id && ptc_game(id)) return true;
+    if (id && ptc_game(id)) {
+        if (kind == 1) {
+            if (g_gravelord_links.size() > 64) g_gravelord_links.clear();
+            g_gravelord_links.insert(from);
+        }
+        return true;
+    }
     static int lines = 0;
     static LONG dropped = 0;
     const LONG n = InterlockedIncrement(&dropped);

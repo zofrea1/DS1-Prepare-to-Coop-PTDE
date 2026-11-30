@@ -593,8 +593,10 @@ bool debuff_on(uint32_t me) {
 // player's rest, or a death whose reload starts the world over (a team wipe, or no teammate to keep the world for).
 // The debuff is the price of a death that keeps the world; once the world's enemies are back, it goes. While we
 // live, the health it took comes back with the bar (a reload starts at full health anyway).
+// `tell` (another player's rest): our player is told that the enemies are back, Blossoms or not. Without it the
+// world reset of a teammate's rest came unannounced unless one held a Blossom, and the enemies seemed to come back
+// with nobody resting (a player's report on 2.7.x, 2026-11-30, from the host whose guest rested).
 void wither_blossoms(const char* why, bool tell) {
-    if (!g_wither_fn) return;
     const uint32_t me = game::player();
     if (!me || game::loading()) {
         g_wither_pending = why;
@@ -602,7 +604,15 @@ void wither_blossoms(const char* why, bool tell) {
         return;
     }
     g_wither_pending = nullptr;
+    if (!g_wither_fn) {
+        if (tell) text::show(L"Another player rested at a bonfire: the enemies are back");
+        return;
+    }
     const int held = g_blossom_count_fn ? g_blossom_count_fn() : 0;
+    if (tell) {
+        text::show(held > 0 ? L"Another player rested at a bonfire: the enemies are back, your Crimson Blossoms withered"
+                            : L"Another player rested at a bonfire: the enemies are back");
+    }
     if (held > 0) {
         LOG_INFO("[coop] %d Crimson Blossom(s) wither: %s", held, why);
         if (hp(me) > 0) {
@@ -613,7 +623,6 @@ void wither_blossoms(const char* why, bool tell) {
             g_refill.until = now() + 3.0;
         }
         g_wither_fn();
-        if (tell) text::show(L"Another player rested: your Crimson Blossoms withered");
     }
     clear_death_debuff();
 }

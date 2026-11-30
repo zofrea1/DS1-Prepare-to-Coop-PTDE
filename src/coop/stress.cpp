@@ -29,6 +29,7 @@
 #include "players.h"
 #include "session.h"
 #include "steam.h"
+#include "talk.h"
 #include "world.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -599,6 +600,26 @@ bool remote(const char* line, char* reply, size_t size) {
         world::set_player_lights(all || what[0] == '1');
         world::set_lights_everyone(all);
         std::snprintf(reply, size, "plights %s", all ? "all" : world::player_lights() ? "players" : "off");
+        return true;
+    }
+    if (std::strcmp(cmd, "talkhear") == 0) {
+        // talkhear TALK LINE: the NPC with talk id TALK says LINE here as if another player's game had begun it.
+        int talk = -1, line_id = -1;
+        sscanf_s(line, "%*s %d %d", &talk, &line_id);
+        talk::test_hear(talk, line_id);
+        std::snprintf(reply, size, "talkhear %d %d: in the log", talk, line_id);
+        return true;
+    }
+    if (std::strcmp(cmd, "talkguard") == 0) {
+        // talkguard 0|1: the guard of our own talk against another game's lines off (as before 2.8.0) or on.
+        int on = 1;
+        sscanf_s(line, "%*s %d", &on);
+        talk::set_guard_test(on != 0);
+        std::snprintf(reply, size, "talkguard %d", on != 0 ? 1 : 0);
+        return true;
+    }
+    if (std::strcmp(cmd, "talkstate") == 0) {
+        talk::test_state(reply, static_cast<int>(size));
         return true;
     }
     if (std::strcmp(cmd, "look") == 0) {

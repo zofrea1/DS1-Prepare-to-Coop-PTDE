@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -44,6 +45,27 @@ constexpr uint32_t kRanOut = 0x00D453FF;  // kLineStop's return address when kPa
 constexpr uint32_t kWorldChrMan = 0x0137D644;
 constexpr uint32_t kHandleByTalk = 0x00E3D560;  // thiscall(WorldChrMan, talk id) -> handle, < 0 none; ret 4
 constexpr uint32_t kChrByHandle = 0x00E3E3F0;   // esi = WorldChrMan, edx = handle -> character, or 0
+// Our player's own talk. The talk window is one for all talkers: MenuMan [0x13786D0] +0x40 is what it shows (1-3 a
+// talk list or a box of our own talk: the bonfire's list, an NPC's Talk / Trade / Leave; 4 a line's subtitle).
+// The bonfire's list is opened by talk command 1:10 (0xFCEB24's case 10 -> 0xC2A650, +0x40 = 1); its script then
+// waits for a row (MenuMan +0xB04) or for the list's own cancel. The tick of a talker whose line is on screen (+0x39
+// set, +0x3C the page's text) sets +0x40 = 4 again every frame (0xD45566), and a line that runs out ends the
+// player's conversation (0xD4553E -> 0xD44350: TalkMan +0x790, the talker the player talks to, becomes -1). In the
+// game only one talker speaks at a time, and its scripts wait for the window. Another game's line does not: the
+// host's bonfire list, open or just asked for, was replaced by the subtitle of a line the guest's talk said near it,
+// and the bonfire script waited for a row from a list nobody could see. The host sat at the fire for good: no list
+// to leave by, no system menu (player report on 2.7.x, 2026-11-30). Another game's line now keeps out of our
+// player's own talk: it is not begun while that talk is open, it stops when one opens, it never takes the window
+// from it, and its end leaves our player's conversation alone.
+constexpr uint32_t kMenuMan = 0x013786D0;
+constexpr uint32_t kTalkOwner = 0x790;          // TalkMan: the talk id our player talks to, -1 none
+constexpr uint32_t kLinePlaying = 0x78C;        // TalkMan: a line is said (set by every talker's start and stop)
+constexpr uint32_t kSubtitleShown = 0x268;      // MenuMan: the subtitle is up (cleared by every talker's stop)
+constexpr uint32_t kSubtitleSite = 0x00D4554C;  // mov ecx,[edi+3Ch] ; cmp ecx,-1 ; je 0xD45577 (edi = TP)
+constexpr uint32_t kSubtitleOn = 0x00D45554;    // the page's text goes to the talk window
+constexpr uint32_t kSubtitleOff = 0x00D45577;   // past it
+constexpr uint32_t kOwnerEndSite = 0x00D4553E;  // the tick's call of kOwnerEnd once its line ran out (edi = TP)
+constexpr uint32_t kOwnerEnd = 0x00D44350;
 constexpr float kHearReach = 30.0f;  // another game's line is played for a player this near the NPC
 constexpr int kLogLines = 60;
 constexpr int kLogSkips = 20;  // lines of another game not played here
@@ -52,6 +74,7 @@ void (*g_listener)(int, int, int, int, int, Kind) = nullptr;
 void* g_start_orig = nullptr;
 void* g_stop_orig = nullptr;
 bool g_playing = false;  // our own call of the talk player: not told to the others
+bool g_window_guard = false;  // hk_subtitle and hk_owner_end are in: another game's lines may be played here
 int g_lines = 0;
 int g_skips = 0;
 
@@ -75,6 +98,8 @@ struct Heard {
     int line;      // the TalkParam line
     int furthest;  // the furthest page of it shown here
     bool over;     // ran out here
+    double unrun_since = 0;  // our game has not run its talker since then (0: it runs; see tick)
+    int talk = -1;           // the NPC's talk id: the talker at that address is still this NPC's (heard_valid)
 };
 std::map<uint32_t, Heard> g_heard;
 constexpr double kHeardKept = 120.0;  // a line that ran out here is known this long
@@ -124,7 +149,12 @@ uint32_t chr_by_talk(int talk) {
     return chr;
 }
 
-uint32_t find_tp(int talk) {
+// The talker's player of the NPC with talk id `talk`, or 0. `range`: how near our player must be for our game to run
+// that talker at all (the block's talk update 0xD42C80 runs a talker's script and its line, 0xD46D20 -> 0xD45430, only
+// while its NPC is nearer our player than the talker's own distance +0x88, or the map's +0x30 when that is below 0,
+// and only while its entry +0x1C is set); a negative range: not run now.
+uint32_t find_tp(int talk, float* range = nullptr) {
+    if (range) *range = -1.0f;
     uint32_t man = 0, groups = 0, group_n = 0;
     if (!read32(kTalkMan, &man) || !man || !read32(man + 0x14, &group_n) || !read32(man + 0x18, &groups) || !groups) {
         return 0;
@@ -140,7 +170,16 @@ uint32_t find_tp(int talk) {
             for (uint32_t e = 0; e < entry_n && e < 1024; ++e) {
                 const uint32_t entry = entries + e * 0x2C;
                 uint32_t talker = 0;
-                if (rd(entry + 0x10) == talk && read32(entry + 0x14, &talker) && talker) return talker + 4;
+                if (rd(entry + 0x10) != talk || !read32(entry + 0x14, &talker) || !talker) continue;
+                if (range) {
+                    uint32_t own = 0, map = 0;
+                    uint8_t on = 0;
+                    float own_f = -1.0f, map_f = -1.0f;
+                    if (read32(talker + 0x88, &own)) std::memcpy(&own_f, &own, 4);
+                    if (read32(mgr + 0x30, &map)) std::memcpy(&map_f, &map, 4);
+                    *range = (read8(entry + 0x1C, &on) && on) ? (own_f >= 0.0f ? own_f : map_f) : -1.0f;
+                }
+                return talker + 4;
             }
         }
     }
@@ -183,6 +222,76 @@ void stop(uint32_t tp) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     g_playing = false;
+}
+
+// True while our player has a talk of their own open, other than with the NPC of talk id `talk`: a talk list or box
+// (the bonfire's list, an NPC's menu) on the talk window, or a conversation with another talker.
+bool g_guard_test_off = false;  // RemoteControl `talkguard 0`: the guard is off, as before 2.8.0
+
+bool own_talk_open(int talk) {
+    if (g_guard_test_off) return false;
+    uint32_t mm = 0, mode = 0, man = 0, owner = 0;
+    if (read32(kMenuMan, &mm) && mm && read32(mm + 0x40, &mode) && mode >= 1 && mode <= 3) return true;
+    if (read32(kTalkMan, &man) && man && read32(man + kTalkOwner, &owner)) {
+        const int who = static_cast<int>(owner);
+        if (who >= 0 && who != talk) return true;
+    }
+    return false;
+}
+
+// A line of our own game's is being said (one we told the others of).
+bool own_line_said() {
+    for (const auto& [tp, sent] : g_sent) {
+        uint8_t on = 0;
+        if (read8(tp + 0x39, &on) && on) return true;
+    }
+    return false;
+}
+
+// Another game's line on `tp` stops. The talker's stop clears the shared "a line is said" and "the subtitle is up"
+// for every talker: right when no line of ours is said (that line set them), put back when one is.
+void stop_heard(uint32_t tp) {
+    uint32_t man = 0, mm = 0;
+    uint8_t playing = 0;
+    uint32_t shown = 0;
+    const bool ours = own_line_said();
+    const bool have_man = read32(kTalkMan, &man) && man && read8(man + kLinePlaying, &playing);
+    const bool have_mm = read32(kMenuMan, &mm) && mm && read32(mm + kSubtitleShown, &shown);
+    stop(tp);
+    if (!ours) return;
+    if (have_man) *ptr<uint8_t>(man + kLinePlaying) = playing;
+    if (have_mm) *ptr<uint32_t>(mm + kSubtitleShown) = shown;
+}
+
+// The talker of a line another game told us of is still where it was: a load, or its map's block going away as our
+// player walks on, frees the talkers, and their memory is soon used again.
+bool heard_valid(uint32_t tp, const Heard& h) { return h.talk >= 0 && !game::loading() && find_tp(h.talk) == tp; }
+
+// Another game's line, still said here.
+bool heard_playing(uint32_t tp) {
+    const auto heard = g_heard.find(tp);
+    return heard != g_heard.end() && !heard->second.over && heard->second.talk == rd(tp + 0xC);
+}
+
+int g_kept_out = 0;  // log lines
+
+// The talker's tick, every frame its line is said: false keeps the page's text off the talk window.
+bool __stdcall subtitle_allowed(uint32_t tp) {
+    if (!heard_playing(tp) || !own_talk_open(rd(tp + 0xC))) return true;
+    if (++g_kept_out <= kLogSkips) {
+        LOG_INFO("[coop] NPC (talk %d): another game's line %d keeps off our talk window (our own talk is open)",
+                 rd(tp + 0xC), row_of(tp));
+    }
+    return false;
+}
+
+// The talker's tick, once its line ran out: false leaves our player's conversation as it is. Another game's line was
+// never part of it (our player's conversation is begun by our own talk scripts' lines, command 1:1).
+bool __stdcall owner_end_allowed(uint32_t tp) {
+    const auto heard = g_heard.find(tp);
+    if (g_guard_test_off || heard == g_heard.end() || heard->second.talk != rd(tp + 0xC)) return true;
+    uint32_t man = 0, owner = 0;
+    return read32(kTalkMan, &man) && man && read32(man + kTalkOwner, &owner) && static_cast<int>(owner) == rd(tp + 0xC);
 }
 
 // ---------------------------------------------------------------- our game's lines
@@ -289,6 +398,42 @@ __declspec(naked) void hk_line_stop() {
     }
 }
 
+// At kSubtitleSite (jumped to; edi = TP): the replaced test, after ours.
+__declspec(naked) void hk_subtitle() {
+    __asm {
+        pushad
+        push edi
+        call subtitle_allowed
+        test al, al
+        popad
+        jz off
+        mov ecx, dword ptr [edi + 0x3C]
+        cmp ecx, -1
+        je off
+        mov eax, kSubtitleOn  // eax is loaded again there
+        jmp eax
+    off:
+        mov eax, kSubtitleOff  // eax is not read past it
+        jmp eax
+    }
+}
+
+// The tick's call of kOwnerEnd (edi = TP).
+__declspec(naked) void hk_owner_end() {
+    __asm {
+        pushad
+        push edi
+        call owner_end_allowed
+        test al, al
+        popad
+        jz keep
+        mov eax, kOwnerEnd  // the call's return address is still on the stack
+        jmp eax
+    keep:
+        ret
+    }
+}
+
 }  // namespace
 
 bool install() {
@@ -300,6 +445,19 @@ bool install() {
     if (!g_start_orig || !g_stop_orig || !page) {
         LOG_ERROR("[coop] NPC voice lines: the talk player did not match this build (lines stay with their speaker)");
         return false;
+    }
+    // Without these another game's line is not played here at all (g_window_guard).
+    static const uint8_t subtitle_k[8] = {0x8B, 0x4F, 0x3C, 0x83, 0xF9, 0xFF, 0x74, 0x23};
+    uint8_t jmp[8] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90};
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&hk_subtitle) - (kSubtitleSite + 5));
+    std::memcpy(jmp + 1, &rel, 4);
+    if (bytes_match(kSubtitleSite, subtitle_k, sizeof(subtitle_k)) &&
+        redirect_call(kOwnerEndSite, kOwnerEnd, reinterpret_cast<void*>(&hk_owner_end)) &&
+        patch(kSubtitleSite, subtitle_k, jmp, sizeof(jmp))) {
+        g_window_guard = true;
+    } else {
+        LOG_ERROR("[coop] NPC voice lines: the talk window guard did not match this build (another game's lines are "
+                  "not played here)");
     }
     LOG_INFO("[coop] NPC voice lines are heard by every player near the NPC");
     return true;
@@ -320,6 +478,62 @@ struct Watch {
 std::map<uint32_t, Watch> g_watch;
 
 void tick() {
+    // Our player opened a talk of their own (sat at a bonfire, spoke to an NPC) while another game's line is said
+    // here: it stops, so its subtitle and its end stay out of that talk.
+    if (game::loading()) {
+        g_heard.clear();  // the talkers are freed
+    }
+    for (auto it = g_heard.begin(); it != g_heard.end();) {
+        const uint32_t tp = it->first;
+        if (!it->second.over && !heard_valid(tp, it->second)) {
+            it = g_heard.erase(it);  // its talker is gone: nothing of it is said any more
+            continue;
+        }
+        const int talk = it->second.talk;
+        if (it->second.over || rd(tp + 0x10) == -1 || !own_talk_open(talk)) {
+            ++it;
+            continue;
+        }
+        if (++g_kept_out <= kLogSkips) {
+            LOG_INFO("[coop] NPC (talk %d): another game's line %d stops here, our player has a talk of their own",
+                     talk, row_of(tp));
+        }
+        it = g_heard.erase(it);
+        stop_heard(tp);
+    }
+    // Another game's line whose talker our game does not run: its NPC is farther from our player than the talker's
+    // own talk distance (find_tp), or our player went away from it. The line never turned a page or ran out here, and
+    // it kept the game's "a line is said" on (TalkMan +0x78C), which keeps the action button from every talk: the
+    // bonfire's "Rest" and its list's choices did nothing, an NPC could not be spoken to, until a load. The talker's
+    // run clears +0x3A every frame (0xD45543); it is set again here each frame, and a line whose +0x3A stayed set for
+    // half a second is stopped. (+0x3A also keeps our player's button from turning another game's page; its voice and
+    // its timer still do.)
+    const double t_now = now();
+    for (auto it = g_heard.begin(); it != g_heard.end();) {
+        const uint32_t tp = it->first;
+        Heard& h = it->second;
+        if (h.over || rd(tp + 0x10) == -1) {
+            ++it;
+            continue;
+        }
+        uint8_t fresh = 0;
+        read8(tp + 0x3A, &fresh);
+        if (!fresh) {
+            h.unrun_since = 0;
+        } else if (h.unrun_since == 0) {
+            h.unrun_since = t_now;
+        } else if (t_now - h.unrun_since >= 0.5) {
+            if (++g_kept_out <= kLogSkips) {
+                LOG_INFO("[coop] NPC (talk %d): another game's line %d stops here, our game does not run that NPC's "
+                         "talk from where our player stands", rd(tp + 0xC), row_of(tp));
+            }
+            it = g_heard.erase(it);
+            stop_heard(tp);
+            continue;
+        }
+        *ptr<uint8_t>(tp + 0x3A) = 1;
+        ++it;
+    }
     if (g_sent.empty()) {
         g_watch.clear();
         return;
@@ -365,9 +579,10 @@ void tick() {
 }
 
 void remote(int talk, int line, int row, int a2, int a3, Kind kind) {
-    if (game::loading() || !game::player()) return;
+    if (!g_window_guard || game::loading() || !game::player()) return;
     const uint32_t chr = chr_by_talk(talk);
-    const uint32_t tp = chr ? find_tp(talk) : 0;
+    float range = -1.0f;
+    const uint32_t tp = chr ? find_tp(talk, &range) : 0;
     if (!tp) {
         if (kind != kEnd && ++g_skips <= kLogSkips) {
             LOG_INFO("[coop] NPC (talk %d) says line %d in another game: not here (%s)", talk, row,
@@ -382,8 +597,9 @@ void remote(int talk, int line, int row, int a2, int a3, Kind kind) {
     }
     if (kind == kEnd) {
         if (heard != g_heard.end()) {
-            if (!heard->second.over && rd(tp + 0x10) != -1) stop(tp);
+            const bool said = !heard->second.over && rd(tp + 0x10) != -1;
             g_heard.erase(heard);
+            if (said) stop_heard(tp);
         }
         return;
     }
@@ -398,6 +614,20 @@ void remote(int talk, int line, int row, int a2, int a3, Kind kind) {
         if (++g_skips <= kLogSkips) {
             LOG_INFO("[coop] NPC (talk %d) says line %d in another game: %.0f m from us, not heard", talk, row,
                      std::sqrt(d2));
+        }
+        return;
+    }
+    if (range < 0.0f || d2 >= range * range) {
+        if (++g_skips <= kLogSkips) {
+            LOG_INFO("[coop] NPC (talk %d) says line %d in another game: %.0f m from us, beyond its talk distance here "
+                     "(%.0f m), not heard", talk, row, std::sqrt(d2), range);
+        }
+        return;
+    }
+    if (own_talk_open(talk)) {
+        if (++g_skips <= kLogSkips) {
+            LOG_INFO("[coop] NPC (talk %d) says line %d in another game: not here, our player has a talk of their own",
+                     talk, row);
         }
         return;
     }
@@ -418,7 +648,51 @@ void remote(int talk, int line, int row, int a2, int a3, Kind kind) {
         return;
     }
     g_heard[tp] = Heard{now(), line, row, false};
-    if (++g_lines <= kLogLines) LOG_INFO("[coop] NPC (talk %d) says line %d from another game here", talk, row);
+    g_heard[tp].talk = talk;
+    if (++g_lines <= kLogLines) {
+        LOG_INFO("[coop] NPC (talk %d) says line %d from another game here (%.0f m from us, its talk distance %.0f m)",
+                 talk, row, std::sqrt(d2), range);
+    }
+}
+
+void test_hear(int talk, int line) {
+    const float none = -1.0f;  // TalkToPlayer's usual arguments (no timed advance)
+    int bits = 0;
+    std::memcpy(&bits, &none, 4);
+    LOG_INFO("[diag] talkhear: NPC (talk %d) line %d as if from another game", talk, line);
+    remote(talk, line, line, bits, bits, kStart);
+}
+
+void set_guard_test(bool on) {
+    g_guard_test_off = !on;
+    LOG_INFO("[diag] talkguard: our own talk's guard %s", on ? "on" : "OFF (as before 2.8.0)");
+}
+
+int test_state(char* out, int size) {
+    uint32_t mm = 0, mode = 0, row = 0, man = 0, owner = 0;
+    uint8_t playing = 0;
+    if (read32(kMenuMan, &mm) && mm) {
+        read32(mm + 0x40, &mode);
+        read32(mm + 0xB04, &row);
+    }
+    if (read32(kTalkMan, &man) && man) {
+        read32(man + kTalkOwner, &owner);
+        read8(man + kLinePlaying, &playing);
+    }
+    int heard = 0;
+    for (const auto& h : g_heard) heard += h.second.over ? 0 : 1;
+    int n = std::snprintf(out, size, "talk window %d, row %d, talking to %d, line said %u, another game's lines %d, guard %s",
+                          static_cast<int>(mode), static_cast<int>(row), static_cast<int>(owner), playing, heard,
+                          g_guard_test_off ? "off" : g_window_guard ? "on" : "not installed");
+    for (const auto& [tp, h] : g_heard) {
+        if (n < 0 || n >= size - 80) break;
+        if (h.over) continue;
+        uint8_t said = 0, fresh = 0;
+        read8(tp + 0x39, &said);
+        read8(tp + 0x3A, &fresh);
+        n += std::snprintf(out + n, size - n, "; talk %d row %d said %u unrun %u", h.talk, row_of(tp), said, fresh);
+    }
+    return n;
 }
 
 }  // namespace coop::talk

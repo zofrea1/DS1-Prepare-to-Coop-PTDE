@@ -2222,12 +2222,12 @@ bool hold_beaten_boss(uint32_t chr, int hp, uint32_t ret, int* keep) {
 
 constexpr uint32_t kSetDisabledChr = 0x00E69A40;  // edi = character, stdcall(disabled) (summons.cpp kSetDisabled)
 
-void disable_chr(uint32_t chr) {
+void set_chr_disabled(uint32_t chr, int disabled) {
     __try {
         __asm {
             push edi
             mov edi, chr
-            push 1
+            push disabled
             mov eax, kSetDisabledChr
             call eax
             pop edi
@@ -2235,6 +2235,8 @@ void disable_chr(uint32_t chr) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
+
+void disable_chr(uint32_t chr) { set_chr_disabled(chr, 1); }
 
 void beaten_boss_tick() {
     if (g_beaten_hide.empty()) return;
@@ -3753,11 +3755,33 @@ constexpr uint32_t kRandomFlagSite = 0x00BC1FA6;
 constexpr uint32_t kRandomFlag = 0x00D6C9C0;
 uint32_t g_random_flag = kRandomFlag;
 
+// Lautrec at Firelink Shrine. Each load of Firelink rolls whether he is away this time (m10_02 event 11020588, from
+// its second load on: present 1572/1577 -> one in three 1573 and his character 6301 disabled; away 1573 -> back on
+// the next load, enabled). In the game only the world's own player loads that world. Here every game that loads
+// Firelink in the host's world rolled for itself, and the roll and its return reached the other games only as state
+// flags, never as his character's enable state, which each game had set on its own load: the guest's roll put him away
+// (1573 everywhere) while the host's game still showed him, then a load put him back in one game and not the other.
+// A player's report (2.7.x, 2026-11-30): Lautrec stood at Firelink for the host and not for the guest who freed him.
+// In the 2026-11-05 test logs the two games sent 1573 and 1577 back and forth within seconds of their loads. Now
+// only the host's game rolls (a guest's run leaves the pick to the host, whose flag comes as any other), and in a
+// session his presence in every game follows the state the games share (lautrec_tick).
+constexpr int kLautrecRoll = 11020588;
+
+bool guest_in_hosts_world() { return g_state.active && g_state.guest && !g_state.invader && !game::own_world(); }
+
 bool __stdcall random_pick_here(uint32_t ev, int first, int last) {
     if (!g_world_events || !seamless_rules() || !ev) return true;
     uint32_t by = 10000, id = 0;
-    if (!read32(ev + 0x44, &by) || static_cast<int>(by) < 10001 || by > 10010) return true;
     read32(ev + 0x28, &id);
+    if (static_cast<int>(id) == kLautrecRoll && guest_in_hosts_world()) {
+        static int told = 0;
+        if (++told <= 10) {
+            LOG_INFO("[coop] Event %d: Lautrec's roll at Firelink is the host's game's (flags %d-%d); ours waits for it",
+                     kLautrecRoll, first, last);
+        }
+        return false;
+    }
+    if (!read32(ev + 0x44, &by) || static_cast<int>(by) < 10001 || by > 10010) return true;
     static int lines = 0;
     if (++lines <= 30) {
         LOG_INFO("[coop] Event %d: the random pick among flags %d-%d is left to the game that started this run",
@@ -8671,6 +8695,68 @@ void npc_sign_watch() {
              game::flag(1011) ? 1 : 0, game::chr_type());
 }
 
+// Lautrec's sign before the Gaping Dragon (m10_00 event 11005033) needs a human player (and a host, which every game
+// is here), the Gaping Dragon alive (flag 2), his offer of help at Firelink (11020607, from his talk there), his state
+// 1572 (at Firelink, freed by a player) or 1573 (away from it), not 1574 (hostile), and his summon character (6591)
+// loaded. A player's report (2.7.x, 2026-11-30): the host found the sign and the guest did not. Logged once a load,
+// 5 s into the Depths, in a session.
+void lautrec_sign_watch() {
+    static double in_map_since = 0;
+    static bool told = false;
+    const bool there = g_state.active && !game::loading() && game::player() &&
+                       (static_cast<uint32_t>(game::map_id()) & 0xFFFF0000) == 0x0A000000;
+    if (!there) {
+        in_map_since = 0;
+        if (game::loading()) told = false;
+        return;
+    }
+    const double t = GetTickCount64() / 1000.0;
+    if (in_map_since == 0) in_map_since = t;
+    if (told || t - in_map_since < 5.0) return;
+    told = true;
+    LOG_INFO("[coop] Lautrec's sign at the Gaping Dragon (event 11005033): the dragon %s, his offer at Firelink "
+             "(11020607) %d, his states 1572 %d 1573 %d (one needed) 1574 %d (on: no sign), his summon %s, our character "
+             "type %d (0 human)", game::flag(2) ? "dead (no sign)" : "alive", game::flag(11020607) ? 1 : 0,
+             game::flag(1572) ? 1 : 0, game::flag(1573) ? 1 : 0, game::flag(1574) ? 1 : 0,
+             chr_by_entity(6591) ? "loaded" : "not loaded (no sign)", game::chr_type());
+}
+
+// Lautrec's presence at Firelink follows the state the games share, in every game of a session (kLautrecRoll): there
+// while 1572 (freed by a player) or 1577 (freed himself) is on, away while 1573 is. His other states (his cell, hostile,
+// dead, gone to Anor Londo) are left to the world's events. A difference that lasts 3 s (a load's own events have run
+// by then) is put right here.
+void lautrec_tick() {
+    static double differs_since = 0;
+    static int lines = 0;
+    const bool there = g_state.active && !g_state.invader && !g_state.leaving && !game::loading() && game::player() &&
+                       (static_cast<uint32_t>(game::map_id()) & 0xFFFF0000) == 0x0A020000;
+    const uint32_t chr = there ? chr_by_entity(6301) : 0;
+    int want = -1;  // 1 there, 0 away, -1 not ours to say
+    if (chr) {
+        if (game::flag(1573)) {
+            want = 0;
+        } else if (game::flag(1572) || game::flag(1577)) {
+            want = 1;
+        }
+    }
+    if (want < 0 || chr_disabled(chr) == (want == 0)) {
+        differs_since = 0;
+        return;
+    }
+    const double t = GetTickCount64() / 1000.0;
+    if (differs_since == 0) {
+        differs_since = t;
+        return;
+    }
+    if (t - differs_since < 3.0) return;
+    differs_since = 0;
+    set_chr_disabled(chr, want ? 0 : 1);
+    if (++lines <= 20) {
+        LOG_INFO("[coop] Lautrec at Firelink: %s here, as the world's state says (1572 %d 1573 %d 1577 %d)",
+                 want ? "back" : "away", game::flag(1572) ? 1 : 0, game::flag(1573) ? 1 : 0, game::flag(1577) ? 1 : 0);
+    }
+}
+
 }  // namespace
 
 void tick() {
@@ -8681,6 +8767,8 @@ void tick() {
     if (loading_now && !was_loading) g_load_began_at = GetTickCount64();
     was_loading = loading_now;
     npc_sign_watch();
+    lautrec_sign_watch();
+    lautrec_tick();
     // A co-op guest's loot and items follow the host's (single player) rules for as long as it is a guest, also
     // while it leaves (the area unload on the way home must clean up the same way the items were made).
     g_strict = (g_state.active && g_state.guest && !g_state.invader) ? 0 : 1;

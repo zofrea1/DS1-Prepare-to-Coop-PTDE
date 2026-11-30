@@ -23,7 +23,14 @@ enum Kind : int {
 void set_listener(void (*fn)(int talk, int line, int row, int a2, int a3, Kind kind));
 // Another player's game: the NPC with talk id `talk` says `row` of `line` (or stops).
 void remote(int talk, int line, int row, int a2, int a3, Kind kind);
-// Every frame: the log's watch on our own lines' pages.
+// Every frame: the log's watch on our own lines' pages, and another game's lines stopped when our player's own talk
+// opens.
 void tick();
+
+// Diagnostics (RemoteControl `talkhear` / `talkguard`): the NPC with talk id `talk` begins `line` here as if another
+// game had begun it; the guard of our player's own talk off (as before 2.8.0) or on; the talk window's state.
+void test_hear(int talk, int line);
+void set_guard_test(bool on);
+int test_state(char* out, int size);
 
 }  // namespace coop::talk

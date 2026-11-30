@@ -20,7 +20,11 @@ void set_item_text(const wchar_t* (*fn)(uint32_t id, Fmg kind));
 // Dialog text provider for our ids in any other FMG (the yes/no dialogs of items): id -> text or null.
 void set_dialog_text(const wchar_t* (*fn)(uint32_t id));
 // Shows a line in the action box at the bottom of the screen (no button press needed). Game thread only.
-void show(const std::wstring& line);
+// `times` (1-3): how many times running the box shows it, by importance (the game's box shows its own lines three
+// times): 3 for what the player must not miss (an invasion, a curse on their world, the host lost), 2 for the
+// session's news (a teammate joined or died, a trip, a world rule), 1 for the rest (answers to the player's own
+// actions, rewards, notices that come often).
+void show(const std::wstring& line, int times = 1);
 std::wstring widen(const std::string& utf8);
 
 // While a seamless session is active (and for a minute after it ends) the game's own multiplayer notices

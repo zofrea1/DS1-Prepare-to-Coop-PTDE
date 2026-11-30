@@ -1447,14 +1447,121 @@ std::vector<std::wstring> box_pieces(std::wstring line) {
 
 extern bool g_forest_quiet;  // below: a Forest Hunter's search by itself shows nothing until a world is found
 
-void say(const std::wstring& w) {
+// How many times running a message comes up in the game's message box, by importance (the user, 2026-11-30: "being
+// invaded is important and should show three times ... the more nuisance type ones can show once per time they
+// activate ... something in the middle can show twice"). The box showed every line three times; anything not listed
+// here is shown once: the answers to the player's own actions (a search, a refusal, the world opened or closed),
+// rewards and items, and what comes often (another player's rest, a teammate leaving). The flashed notices (a version
+// refused, the indictment at home) come three times 4 s apart by themselves, each once.
+struct Importance {
+    const wchar_t* line;  // a kMsg template ({} for its parts)
+    int times;
+};
+const Importance kImportance[] = {
+    // Three times: something hostile is coming or has come, the player's own world is cursed, the host is gone.
+    {kMsgInvaded, 3},
+    {kMsgVengeance, 3},
+    {kMsgForestInvaded, 3},
+    {kMsgBladeHunts, 3},
+    {kMsgGroupComing, 3},
+    {kMsgKnellSpied, 3},
+    {kMsgCurseBy, 3},
+    {kMsgCurseFar, 3},
+    {kMsgCurseFarHost, 3},
+    {kMsgCurseIndicted, 3},
+    {kMsgEyeMarked, 3},
+    {kMsgHostLost, 3},
+    // Twice: the session's news, about the others or about to move the player.
+    {kMsgJoined, 2},
+    {kMsgBladeCame, 2},
+    {kMsgLost, 2},
+    {kMsgInvaderLost, 2},
+    {kMsgInvaderLeft, 2},
+    {kMsgDied, 2},
+    {kMsgInvaderDied, 2},
+    {kMsgFellowInvader, 2},
+    {kMsgFellowInvaders, 2},
+    {kMsgHostClosed, 2},
+    {kMsgGuestMission, 2},
+    {kMsgBladeMission, 2},
+    {kMsgForestMission, 2},
+    {kMsgBreakInMission, 2},
+    {kMsgBreakInSuccess, 2},
+    {kMsgBreakInFailed, 2},
+    {kMsgBladeDone, 2},
+    {kMsgBladeFell, 2},
+    {kMsgBladeCalled, 2},
+    {kMsgForestCalled, 2},
+    {kMsgDarksignInvader, 2},
+    {kMsgBoneBy, 2},
+    {kMsgDarksignBy, 2},
+    {kMsgMiracleBy, 2},
+    {kMsgTravelAsked, 2},
+    {kMsgTravelHostMenu, 2},
+    {kMsgHomewardHostMenu, 2},
+    {kMsgTravelFollowMenu, 2},
+    {kMsgTravelFollowSit, 2},
+    {kMsgMateBossFight, 2},
+    {kMsgRulesNone, 2},
+    {kMsgRulesHostile, 2},
+    {kMsgRulesTeams, 2},
+    {kMsgRulesFreeForAll, 2},
+    {kMsgTaunt, 2},
+    {kMsgTauntOff, 2},
+    {kMsgCursed, 2},
+    {kMsgCurseLifted, 2},
+    {kMsgCurseLasts, 2},
+    {kMsgGravelordFound, 2},
+    {kMsgGravelordSlain, 2},
+    {kMsgPenaltyServed, 2},
+    {kMsgFellJoining, 2},
+    {kMsgGroupSearchMate, 2},
+    {kMsgGroupNoneMate, 2},
+    {kMsgGroupGoMember, 2},
+    {kMsgGroupOffInvader, 2},
+    {kMsgGroupOffIncoming, 2},
+};
+
+// `line` is `tmpl` filled in: the template's text around each {} in order, its start and its end.
+bool fills(const std::wstring& line, const wchar_t* tmpl) {
+    const std::wstring t(tmpl);
+    size_t pos = 0, at = 0;
+    for (bool first = true;; first = false) {
+        const size_t hole = t.find(L"{}", pos);
+        const std::wstring part = t.substr(pos, hole == std::wstring::npos ? std::wstring::npos : hole - pos);
+        if (hole == std::wstring::npos) {
+            if (first) return line == part;
+            return line.size() >= at + part.size() && line.compare(line.size() - part.size(), part.size(), part) == 0;
+        }
+        if (first) {
+            if (line.compare(0, part.size(), part) != 0) return false;
+            at = part.size();
+        } else {
+            const size_t found = line.find(part, at);
+            if (found == std::wstring::npos) return false;
+            at = found + part.size();
+        }
+        pos = hole + 2;
+    }
+}
+
+int importance(const std::wstring& line) {
+    for (const Importance& i : kImportance) {
+        if (fills(line, i.line)) return i.times;
+    }
+    return 1;
+}
+
+// `times`: how many times running (1-3); 0 looks it up (importance).
+void say(const std::wstring& w, int times = 0) {
     char narrow[512];
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, narrow, sizeof(narrow), nullptr, nullptr);
     if (g_forest_quiet) {
         LOG_INFO("[coop] (not shown: a Forest Hunter's search) %s", narrow);
         return;
     }
-    for (const std::wstring& piece : box_pieces(w)) text::show(piece);
+    if (times <= 0) times = importance(w);
+    for (const std::wstring& piece : box_pieces(w)) text::show(piece, times);
     LOG_INFO("[coop] %s", narrow);
 }
 
@@ -1492,9 +1599,9 @@ void flash_tick() {
     if (g_flash.next >= 3 || now() < g_flash.at) return;
     const std::wstring& line = g_flash.lines[g_flash.next];
     if (g_flash.next == 0 || line != g_flash.lines[0]) {
-        say(line);  // logged once per distinct line
+        say(line, 1);  // logged once per distinct line; each showing once (the flash is its own three)
     } else {
-        text::show(line);
+        text::show(line, 1);
     }
     ++g_flash.next;
     g_flash.at = now() + 4.0;
@@ -3845,7 +3952,7 @@ void host_travel_tick() {
         } else if (now() - g_travel_told >= kTravelNag) {
             if (g_travel_told == 0) answer_travel(g_travel_from, kTravelWaiting);
             g_travel_told = now();
-            text::show(fmt(kMsgTravelHostMenu, who));
+            text::show(fmt(kMsgTravelHostMenu, who), 2);
         }
         return;
     }
@@ -4051,7 +4158,7 @@ bool homeward_menu_wait() {
     if (now() - g_homeward_told >= kTravelNag) {
         if (g_homeward_told == 0 && admitted(g_homeward_by)) answer_travel(g_homeward_by, kTravelWaiting);
         g_homeward_told = now();
-        text::show(fmt(kMsgHomewardHostMenu, shown_name(*peer(g_homeward_by))));
+        text::show(fmt(kMsgHomewardHostMenu, shown_name(*peer(g_homeward_by))), 2);
     }
     return true;
 }
@@ -5151,7 +5258,7 @@ bool follow_waits() {
     if (now() - g_follow_told >= kTravelNag) {
         if (g_follow_told == 0) LOG_INFO("[coop] Following the host waits for our menu to close");
         g_follow_told = now();
-        text::show(ceremony ? kMsgTravelFollowSit : kMsgTravelFollowMenu);
+        text::show(ceremony ? kMsgTravelFollowSit : kMsgTravelFollowMenu, 2);
     }
     return true;
 }

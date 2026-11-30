@@ -2921,7 +2921,7 @@ static void reset_tick() {
              g_reset_boss);
     g_reset_boss = 0;
     session::set_reset_phase(session::kResetNone);
-    text::show(L"The boss fight was lost: the world starts over");
+    text::show(L"The boss fight was lost: the world starts over", 2);
     *ptr<int>(game::game_man() + game::kGmLastBonfire) = bonfire;
     rules::arm_reset_reload();
     arm_pos_drain();

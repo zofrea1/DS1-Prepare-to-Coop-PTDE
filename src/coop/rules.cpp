@@ -6441,6 +6441,7 @@ int action_of(uint32_t chr);
 constexpr int kCrystalLizards[] = {1010400, 1200400, 1210200, 1210201, 1210202, 1210203, 1210204, 1300500, 1300501,
                                    1310400, 1320201, 1320202, 1320203, 1320204, 1320205, 1320206, 1320207, 1320208,
                                    1320209, 1320210, 1410110, 1700450, 1700451, 1700452, 1700453};
+constexpr int kLizardEscape = 3000;          // the lizard's burrowing away: disabled 1.5 s in, and held
 std::set<int> g_escaped_lizards;            // the session's
 std::map<int, uint32_t> g_lizards_standing;  // entity -> our character, seen alive and enabled since our last load
 
@@ -6494,9 +6495,11 @@ bool lizards_tick(bool in_session) {
             }
             continue;
         }
-        // Gone from standing to disabled while alive, the same character: it escaped here.
+        // Gone from standing to disabled while alive, the same character, in its burrowing (action 3000): it escaped
+        // here. A lizard the world's event disables at its spot after a load (one killed in the host's world, whose
+        // copy a guest's load made whole for a moment) is no escape: the first test counted the Undead Burg's that way.
         if (seen != g_lizards_standing.end()) {
-            if (seen->second == chr && g_escaped_lizards.insert(e).second) {
+            if (seen->second == chr && action_of(chr) == kLizardEscape && g_escaped_lizards.insert(e).second) {
                 game::Vec3 at{};
                 game::chr_position(chr, &at);
                 LOG_INFO("[coop] Crystal lizard %d escaped here at (%.1f, %.1f, %.1f) (action %d, moved by %s): the "

@@ -478,6 +478,7 @@ void menu_rate(const char* v) {
 }
 void menu_foot_ik(const char* v) { footik_set_players(on(v)); }
 void menu_player_lights(const char* v) { coop::world::set_player_lights(on(v)); }
+void menu_phantom_lights(const char* v) { coop::world::set_phantom_lights(on(v)); }
 void menu_share(const char* v) {
     g_menu_cfg.share_items = on(v);
     menu_apply();
@@ -517,8 +518,11 @@ const SettingsMenuRow kMenuRows[] = {
      L"shows besides the name.", kMenuOverhead, _countof(kMenuOverhead), menu_overhead, false, L"Applies at once"},
     {"FootIkPlayers", L"Players' feet on the ground", L"The other players' characters place their feet on stairs and "
      L"slopes, as yours does.", kMenuOnOff, _countof(kMenuOnOff), menu_foot_ik, false, L"Applies at once"},
-    {"PlayerLights", L"Players' light", L"The other players' characters carry the light around them that the game "
-     L"gives only yours.", kMenuOnOff, _countof(kMenuOnOff), menu_player_lights, false, L"Applies at once"},
+    {"PlayerLights", L"Players' light", L"The other players' characters, human or hollow, carry the light around them "
+     L"that the game gives only yours.", kMenuOnOff, _countof(kMenuOnOff), menu_player_lights, false,
+     L"Applies at once"},
+    {"PhantomLights", L"Phantoms' light", L"The same light on another player drawn as a phantom: white, gold, blue, red "
+     L"or black.", kMenuOnOff, _countof(kMenuOnOff), menu_phantom_lights, false, L"Applies at once"},
     {"DeathDebuffs", L"Crimson Blossoms", L"Each death in a session lowers your maximum HP until someone rests at a "
      L"bonfire.", kMenuOnOff, _countof(kMenuOnOff), menu_blossoms, false, kMenuHost},
     {"BloodyMary", L"Bloody Mary", L"Each co-op death makes the world's enemies hardier until someone rests at a "
@@ -594,6 +598,7 @@ void coop_install(const CoopConfig& config) {
     }
     footik_set_players(g_cfg.foot_ik_players);
     coop::world::set_player_lights(g_cfg.player_lights);
+    coop::world::set_phantom_lights(g_cfg.phantom_lights);
     if (!coop::motion::install()) LOG_ERROR("[coop] Other players' gait and bonfire animations are not synced");
     coop::motion::set_bonfire_animations(g_cfg.bonfire_animations);
     coop::spectate::set_streaming(g_cfg.spectate_streaming);

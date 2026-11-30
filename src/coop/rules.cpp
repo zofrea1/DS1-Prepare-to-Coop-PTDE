@@ -8518,6 +8518,7 @@ void set_remote_players(const std::vector<RemotePlayer>& players) { g_remote = p
 uint32_t driven_lift_map() { return kDrivenLiftMap; }
 
 void set_looks(const std::vector<ChrLook>& looks) { set_looks_impl(looks); }
+uint8_t chr_look(uint32_t chr) { return look_of(chr); }
 
 // ---------------------------------------------------------------- map objects on a loop, in step in every game
 // Anor Londo's two lifts by the first bonfire (objects 1511401 and 1511402, m15_01) loop their animation 0 for good:

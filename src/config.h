@@ -73,6 +73,8 @@ struct CoopConfig {
     // point light around your character, world.cpp), not only while they use Cast Light or a lantern. Each game's own
     // choice, for what it draws; live from the Co-op page.
     bool player_lights = true;
+    // The same light on another player drawn as a phantom (white, the Sunlight's gold, blue, red, black, dark).
+    bool phantom_lights = true;
     // Text over other players: 0 name only, 1 ping, 2 soul level, 3 deaths, 4 soul level and ping, 5 soul level,
     // ping and the smoothing their character is drawn with.
     int overhead_display = 5;

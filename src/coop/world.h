@@ -158,9 +158,13 @@ struct RemoteLight {
 int local_lights();
 void share_lights(const std::vector<RemoteLight>& peers);
 // PlayerLights ([PrepareToCoop], on by default, the Co-op page): every other player's character (co-operators and
-// invaders, not NPC summons) keeps the plain player light the game gives only ours, live.
+// invaders, not NPC summons) drawn as a human or hollow keeps the plain player light the game gives only ours, live.
 void set_player_lights(bool on);
 bool player_lights();
+// PhantomLights (2.8.0, on by default, the Co-op page): the same for another player drawn as a phantom (white, gold,
+// blue, red, black or dark), live.
+void set_phantom_lights(bool on);
+bool phantom_lights();
 // Diagnostics: the plain light on every character but ours (stress test of the light's cost).
 void set_lights_everyone(bool on);
 // Diagnostics: lights refreshed on other characters since the last call.

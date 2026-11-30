@@ -265,6 +265,8 @@ struct ChrLook {
     uint8_t look;
 };
 void set_looks(const std::vector<ChrLook>& looks);
+// The look set for a character by set_looks (kLookGame when none: the game's own drawing).
+uint8_t chr_look(uint32_t chr);
 struct LoopPhase {
     int entity;
     float time;

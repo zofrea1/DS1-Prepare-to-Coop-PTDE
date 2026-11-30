@@ -2545,6 +2545,13 @@ double g_light_heard = 0;              // last share_lights; older than 2 s, the
 // PlayerLights: every other player's character keeps the plain light all the time, as ours does (the slot with both
 // variants off), not only while they carry Cast Light or a lantern, the Death Knell watches them or we follow them.
 volatile bool g_player_lights = true;
+// PhantomLights: the same plain light on another player drawn as a phantom: the game's phantom chr types (white, the
+// Sunlight's gold, the invaders' red and black: types 1-4 and 10-12, which 0xF65F10 draws as phantoms) or a look of
+// the mod's (a blade's blue, a Forest Hunter's white, a Dragon Spirit's or Gravelord Servant's dark; rules::chr_look).
+// Apart from PlayerLights, which now covers the human and hollow players only (the user, 2026-11-30: a phantom's own
+// glow may look wrong with it). A light a player reports (Cast Light, the Sunlight Maggot, the Skull Lantern) shows
+// whatever they look like: it is theirs.
+volatile bool g_phantom_lights = true;
 volatile bool g_lights_everyone = false;  // diagnostics (`plights all`): every character but ours, for measuring
 volatile long g_lights_given = 0;         // lights refreshed on other characters (diagnostics: `plights count`)
 
@@ -2568,17 +2575,28 @@ int slot_light_bits(uint32_t chr) {
     return 0;
 }
 
+// Another player's character is drawn as a phantom (PhantomLights).
+bool drawn_as_phantom(uint32_t chr) {
+    if (rules::chr_look(chr) != rules::kLookGame) return true;
+    uint32_t type = 0;
+    if (!read32(chr + 0x70, &type)) return false;
+    return (type >= 1 && type <= 4) || (type >= 10 && type <= 12);
+}
+
 // In place of the character update's call to 0xE79770: the call itself, then another player's light slot: the bits
-// that player reports (Cast Light, Sunlight Maggot, Skull Lantern), else with PlayerLights the plain light.
+// that player reports (Cast Light, Sunlight Maggot, Skull Lantern), else the plain light: PlayerLights for a human or
+// hollow player, PhantomLights for one drawn as a phantom.
 void __stdcall hk_chr_light(uint32_t chr) {
     reinterpret_cast<void(__stdcall*)(uint32_t)>(kChrLight)(chr);
-    if (g_light_want.empty() && !g_player_lights && !g_lights_everyone) return;
+    if (g_light_want.empty() && !g_player_lights && !g_phantom_lights && !g_lights_everyone) return;
     if (!g_light_want.empty() && now() - g_light_heard > 2.0) g_light_want.clear();
     int bits = -1;
     const auto it = g_light_want.find(chr);
     if (it != g_light_want.end()) {
         bits = it->second;
-    } else if ((g_player_lights && game::is_remote_player(chr)) || (g_lights_everyone && chr != game::player())) {
+    } else if ((g_lights_everyone && chr != game::player()) ||
+               ((g_player_lights || g_phantom_lights) && game::is_remote_player(chr) &&
+                (drawn_as_phantom(chr) ? g_phantom_lights : g_player_lights))) {
         bits = 0;
     }
     uint32_t vt = 0;
@@ -2611,6 +2629,13 @@ void set_player_lights(bool on) {
 }
 
 bool player_lights() { return g_player_lights; }
+
+void set_phantom_lights(bool on) {
+    LOG_INFO("[coop] Other players' own light when drawn as phantoms: %s (PhantomLights)", on ? "on" : "off");
+    g_phantom_lights = on;
+}
+
+bool phantom_lights() { return g_phantom_lights; }
 
 long take_lights_given() { return InterlockedExchange(&g_lights_given, 0); }
 

@@ -113,24 +113,13 @@ volatile LONG g_trace_left = 0;
 std::mutex g_trace_lock;
 std::set<std::string> g_traced;
 
-// The sender of a packet: the handler's `from` read as a node's player (+0x30 the name, +0xC -> +0x30 the Steam id as
-// UTF-16 hex), and as the player's +0xC; whichever reads.
+uint64_t sender_id(uint32_t from);  // below
+
+// The sender of a packet, as its Steam id (sender_id).
 std::string sender_text(uint32_t from) {
-    std::string out;
-    for (int hop = 0; hop < 2 && from; ++hop) {
-        uint32_t p = from, online = 0;
-        if (hop == 1 && !read32(from + 0xC, &p)) break;
-        wchar_t id[24] = {}, name[33] = {};
-        read_wide(p + 0x30, name, 33);
-        if (read32(p + 0xC, &online) && online) read_wide(online + 0x30, id, 24);
-        char nm[100] = "", idn[40] = "";
-        WideCharToMultiByte(CP_UTF8, 0, name, -1, nm, sizeof(nm), nullptr, nullptr);
-        WideCharToMultiByte(CP_UTF8, 0, id, -1, idn, sizeof(idn), nullptr, nullptr);
-        char b[200];
-        std::snprintf(b, sizeof(b), "%s[%s %s]", hop ? " " : "", nm, idn);
-        out += b;
-    }
-    return out;
+    char b[40];
+    std::snprintf(b, sizeof(b), "[%016llx]", static_cast<unsigned long long>(sender_id(from)));
+    return b;
 }
 
 void trace_packet(int n, uint32_t from, uint8_t kind, uint32_t data) {
@@ -234,58 +223,51 @@ uint64_t hex_id(const C* s) {
     return v;
 }
 
-// The Steam id of a packet's sender (the node sender_text reads), 0 if none reads.
+// The Steam id of a packet's sender, 0 if none reads. The handler's `from` is the link the packet came on (one per
+// linked game and database), and [from+0x10] is that game's Steam id as 16 hex digits of ASCII: the id of the
+// peer-to-peer link itself, the same id as the link's node in the game's link table (0x1362DCC, whose ids come from
+// Steam's connections), not anything the packet says. 2026-11-30: on Connect, Node, Sos, BloodMessage and
+// SpiritualStatue packets from three linked games it named each one's node. The node path read before
+// ([from+0xC]+0xC -> +0x30) gave 0 or the wrong text.
 uint64_t sender_id(uint32_t from) {
-    for (int hop = 0; hop < 2 && from; ++hop) {
-        uint32_t p = from, online = 0;
-        if (hop == 1 && !read32(from + 0xC, &p)) break;
-        wchar_t id[24] = {};
-        if (read32(p + 0xC, &online) && online && read_wide(online + 0x30, id, 24)) {
-            if (const uint64_t v = hex_id(id)) return v;
-        }
+    uint32_t text = 0, w[4] = {};
+    if (!from || !read32(from + 0x10, &text) || !text) return 0;
+    for (int i = 0; i < 4; ++i) {
+        if (!read32(text + 4 * i, &w[i])) return 0;
     }
-    return 0;
+    char id[17] = {};
+    std::memcpy(id, w, 16);
+    return hex_id(id);
 }
 
 // A Gravelord Servant's invitation (FrpgNetNitoInvitationDb: kind 1 its curse, with the Servant's Steam id as text in
 // the data; kind 2 its end, "Disasters are gone after the defeat of the Gravelord Servant", 141210) counts only from a
-// Prepare to Co-op player's game. Every game the network links us with sends them, and an unmodded game on Spacewar,
+// Prepare to Co-op player's game, judged by the connection it came on (sender_id), never by the id its data names: a
+// game can write any id there. Every game the network links us with sends them, and an unmodded game on Spacewar,
 // "[BOT]Queen", sent one about every minute (2026-11-29: the Deck, this PC and the 5600x3d all took them): the game
 // showed "Gravelord Servant is spreading disasters of the Eyes of Death" (141200), 2.8.0 cursed the world for 10
 // minutes on top, and the game lifted its own disasters at kind 2 a minute later. The user asked for the outside
 // players' curses to stay out. An invitation from any other game is given back unread, as the database base class
 // gives back a packet it does not take (0xBEB270).
-std::set<uint32_t> g_gravelord_links;  // the links whose curse (kind 1) was taken: their end (kind 2) is taken too
-
 bool gravelord_kept(uint32_t from, uint32_t packet) {
-    uint64_t id = sender_id(from);
+    const uint64_t id = sender_id(from);
     uint8_t kind = 0xFF;
-    uint32_t data = 0;
     read8(packet + 4, &kind);
-    // A kind 2 names no one in its data; it ends the curse its link's kind 1 started.
-    if (kind != 1 && g_gravelord_links.count(from)) return true;
-    if (!id && kind == 1 && read32(packet + 8, &data) && data) {
-        char text[17] = {};
-        for (int i = 0; i < 16; i += 4) {
-            uint32_t w = 0;
-            read32(data + i, &w);
-            std::memcpy(text + i, &w, 4);
-        }
-        id = hex_id(text);
-    }
-    if (id && ptc_game(id)) {
-        if (kind == 1) {
-            if (g_gravelord_links.size() > 64) g_gravelord_links.clear();
-            g_gravelord_links.insert(from);
-        }
-        return true;
-    }
+    if (id && ptc_game(id)) return true;
     static int lines = 0;
     static LONG dropped = 0;
     const LONG n = InterlockedIncrement(&dropped);
     if (++lines <= 10 || n % 50 == 0) {
-        LOG_INFO("[net] A Gravelord Servant's invitation (kind %u) from %016llx, not a Prepare to Co-op game: left "
-                 "out, no curse (%ld so far)", kind, static_cast<unsigned long long>(id), static_cast<long>(n));
+        // The Servant its data names (kind 1), for the log only.
+        uint32_t data = 0, w[4] = {};
+        char named[17] = {};
+        if (kind == 1 && read32(packet + 8, &data) && data) {
+            for (int i = 0; i < 4; ++i) read32(data + 4 * i, &w[i]);
+            std::memcpy(named, w, 16);
+        }
+        LOG_INFO("[net] A Gravelord Servant's invitation (kind %u) from %016llx (naming %016llx), not a Prepare to "
+                 "Co-op game: left out, no curse (%ld so far)", kind, static_cast<unsigned long long>(id),
+                 static_cast<unsigned long long>(hex_id(named)), static_cast<long>(n));
     }
     return false;
 }

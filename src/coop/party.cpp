@@ -117,6 +117,65 @@ bool push_waiting(uint32_t member) {
     return true;
 }
 
+// Our player number in the game session, PlayerGameData+8. The host's is 1, set when its session starts (0xD299D7); a
+// guest's comes from the host (packet 5, read at 0xD3010A); the session's end (0xD2B060) sets 0. A joining player's
+// game asks each member it waits for (packet 8: 0xD31190, after each of its loads), and the member answers with its
+// character data (0xD31D60): packets 9 and 11 always, but 6 and 10 (0xD31200, 0xD30E80) only while its own number is
+// above 0. Without those two the joiner's record of that member stops at state 0x19 instead of 0x1F, the member stays
+// on its waiting list, and its character is never made in the joiner's game. On 2026-11-30 the host's number was 0
+// while its session went on (the first invader of the session had left; what zeroed it was not caught): the next
+// invader never saw the host, his Death Knell found nobody to watch, neither could hurt the other, and the host's
+// backstab snapped the invader back. Setting it back to 1 on the host made the invader's game make the host at once.
+constexpr uint32_t kPgdNumber = 0x8;
+constexpr uint32_t kAskData = 0x00D31190;  // stdcall(member by value, 0x24 bytes): packet 8, "send me your data"
+int g_number = 0;           // our number in this session, once seen above 0
+double g_number_seen = 0;   // when it was last seen above 0
+int g_number_lines = 0;
+
+void keep_number() {
+    const int state = game::session_state();
+    const bool host = state == 3;
+    const bool joined = state == 6 && game::join_step() == 4;
+    if (!host && !joined) {
+        if (state != 6) g_number = 0;  // a new session gives a new number (a Death Knell load stays in state 6)
+        return;
+    }
+    const uint32_t pgd = game::player_game_data();
+    uint32_t n = 0;
+    if (!pgd || !read32(pgd + kPgdNumber, &n)) return;
+    if (static_cast<int>(n) > 0) {
+        g_number = static_cast<int>(n);
+        g_number_seen = now();
+        return;
+    }
+    const int want = host ? 1 : g_number;
+    if (want <= 0) return;
+    *ptr<int>(pgd + kPgdNumber) = want;
+    if (++g_number_lines <= 20) {
+        LOG_INFO("[coop] Our player number in the game session was %d while %s (it was %d %.1f s before): set back to "
+                 "%d, or joining players' games get only part of our character data and never make our character",
+                 static_cast<int>(n), host ? "hosting" : "in the host's world", g_number,
+                 g_number_seen > 0 ? now() - g_number_seen : -1.0, want);
+    }
+}
+
+bool ask_data(uint32_t member) {
+    __try {
+        __asm {
+            sub esp, 0x24
+            mov ecx, esp
+            push member
+            mov eax, kMemberCopy
+            call eax
+            mov eax, kAskData
+            call eax
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
 // Only the character goes; the player's PartyMemberInfo entry stays. Taking the entry out (0xEA2A10, as the
 // member-left handler does) is the game's "a player left" path: for the host on a guest's side it shows
 // "Disconnected from master of world" and five seconds later warps the guest home (the 2026-10-07 fall loop).
@@ -240,6 +299,74 @@ constexpr double kRequestGap = 1.25;  // a slot's next request, when the last on
 constexpr double kRemoveLinger = 5.0;
 uint32_t g_removed[kSlots] = {};
 double g_removed_at[kSlots] = {};
+// A member whose character data stays incomplete while it waits for its character (its record's state has the
+// joined bit, not all of 0x1F): asked again (packet 8), as our game asks only after each of our own loads. Its answer
+// completes the record once its number is right (keep_number on its side). The record's bits by packet: 0x2 packet
+// 6, 0x4 packet 10, 0x8 packet 11, 0x10 packet 9 (0xD30661, 0xD2FB8D, 0xD31C90, 0xD2FE16); 0x1 the member joined.
+struct Stuck {
+    double since = 0, asked = 0;
+    int asks = 0;
+    bool told = false;
+};
+Stuck g_stuck[kSlots];
+constexpr double kStuckFor = 3.0;
+constexpr double kAskEvery = 4.0;
+constexpr int kMaxAsks = 15;
+
+std::string missing_parts(uint8_t st) {
+    std::string s;
+    const struct {
+        uint8_t bit;
+        const char* packet;
+    } kParts[] = {{0x2, "6"}, {0x4, "10"}, {0x8, "11"}, {0x10, "9"}};
+    for (const auto& p : kParts) {
+        if (st & p.bit) continue;
+        if (!s.empty()) s += ", ";
+        s += p.packet;
+    }
+    return s;
+}
+
+void ask_stuck(const std::vector<Node>& nodes) {
+    const uint32_t gdm = game::game_data_man();
+    uint32_t state = 0;
+    if (!gdm || !read32(gdm + kRemoteState, &state) || !state) return;
+    bool seen[kSlots] = {};
+    for (const Node& n : nodes) {
+        if (n.slot < 0 || n.slot >= remote_slots()) continue;
+        uint8_t st = 0;
+        if (!read8(state + n.slot, &st)) continue;
+        Stuck& s = g_stuck[n.slot];
+        seen[n.slot] = true;
+        if (!(st & 1) || st == 0x1F || !waiting(n.member)) {
+            if (s.told && st == 0x1F) {
+                LOG_INFO("[coop] Player slot %d (Steam id %016llX): their character data is complete after %d request(s) "
+                         "of ours", n.slot, static_cast<unsigned long long>(member_steam_id(n.member)), s.asks);
+            }
+            s = Stuck{};
+            continue;
+        }
+        const double t = now();
+        if (s.since == 0) s.since = t;
+        if (t - s.since < kStuckFor || t - s.asked < kAskEvery || s.asks >= kMaxAsks || !ask_data(n.member)) continue;
+        s.asked = t;
+        ++s.asks;
+        if (!s.told) {
+            s.told = true;
+            LOG_INFO("[coop] Player slot %d (Steam id %016llX): their character data is incomplete %.1f s after it began "
+                     "(state %02X: packet(s) %s missing), so their character cannot be made here: asked their game again",
+                     n.slot, static_cast<unsigned long long>(member_steam_id(n.member)), t - s.since, st,
+                     missing_parts(st).c_str());
+        } else if (s.asks == kMaxAsks) {
+            LOG_INFO("[coop] Player slot %d: their character data is still incomplete after %d requests (state %02X): "
+                     "their game does not send the rest (its own player number is 0: a build without keep_number)",
+                     n.slot, s.asks, st);
+        }
+    }
+    for (int i = 0; i < kSlots; ++i) {
+        if (!seen[i]) g_stuck[i] = Stuck{};
+    }
+}
 // What each player slot's character was made with: a death since then leaves it stale. The host died in the
 // Undead Asylum and came back in Firelink Shrine, where the guest already was; the guest's character of the host
 // had its health back from the network at once and was never rebuilt, so only its health bar showed (2026-10-13
@@ -348,18 +475,21 @@ void tick(bool active, PeerState (*peer)(uint32_t chr, const std::wstring& name,
         for (uint32_t& c : g_removed) c = 0;
         for (Made& m : g_made) m = Made{};
         for (int& d : g_deferred) d = 0;
+        for (Stuck& s : g_stuck) s = Stuck{};
         return;
     }
     if (g_was_loading) {
         g_was_loading = false;
         g_loaded_at = now();
     }
+    if (active) keep_number();  // every frame: a joiner's request can come at any moment
     if (!active || now() - g_loaded_at < kAfterLoad || now() - g_last_check < kCheckEvery) return;
     g_last_check = now();
     const int state = game::session_state();
     if (!(state == 3 || (state == 6 && game::join_step() == 4))) return;
 
     const std::vector<Node> nodes = slot_nodes();
+    ask_stuck(nodes);
     const std::vector<Remote> list = remotes();
     for (const Remote& r : list) {
         if (!r.data_ready || r.slot < 0 || r.slot >= remote_slots()) continue;

@@ -84,6 +84,13 @@ bool g_visitor = false;
 std::map<uint32_t, int32_t> g_entity_of;   // our NPC party entries (handle) -> the entity they are
 std::vector<Phantom> g_host;               // the host's NPC phantoms (we visit)
 std::map<int32_t, uint32_t> g_made;        // entity -> the character we turned into its phantom
+// The host's NPC phantoms whose copy here we summoned in and that then stopped being one (its party entry or its phantom
+// type gone) while the host still lists them, since when. The NPC died or left in the host's world, and its flags
+// reached us a moment before the host's next list: summoning the same copy in again showed the game's "Dark Spirit
+// Kirk invaded" a second time, 19 s after the first (2026-11-30, an invader in big lu's Demon Ruins). Held for
+// kUnmadeHold s, long enough for the host's list to drop it.
+std::map<int32_t, double> g_unmade;
+constexpr double kUnmadeHold = 5.0;
 std::map<uint32_t, double> g_gone_since;   // our NPC party entries (handle) the host no longer lists, since when
 std::set<uint32_t> g_told_waiting;         // characters we said could not become a phantom yet
 std::map<uint32_t, double> g_listed_since; // characters of the host's phantoms in our party, since when (show_late)
@@ -1003,6 +1010,7 @@ void tick(bool visitor) {
     if (!visitor) {
         g_host.clear();
         g_made.clear();
+        g_unmade.clear();
         g_gone_since.clear();
         g_told_waiting.clear();
         g_listed_since.clear();
@@ -1024,6 +1032,7 @@ void tick(bool visitor) {
     const uint32_t p = party();
     if (!p || game::loading() || !game::player()) {
         g_made.clear();  // a load makes every character anew
+        g_unmade.clear();
         g_told_waiting.clear();
         g_listed_since.clear();
         g_shown.clear();
@@ -1046,8 +1055,22 @@ void tick(bool visitor) {
         const int entry = entry_of(p, h);
         if (phantom && entry >= 0) {
             show_late(p, entry, ph.entity, chr);
+            g_unmade.erase(ph.entity);
             continue;
         }
+        {
+            const auto made = g_made.find(ph.entity);
+            if (made != g_made.end() && made->second == chr) {
+                const auto [u, fresh] = g_unmade.try_emplace(ph.entity, now());
+                if (fresh && ++g_lines <= 40) {
+                    LOG_INFO("[coop] The host's NPC phantom %d (character %08X) is no longer %s here while the host still "
+                             "lists it (it died or left there): not summoned in again for %.0f s", ph.entity, h,
+                             phantom ? "in our party" : "a phantom", kUnmadeHold);
+                }
+                if (now() - u->second < kUnmadeHold) continue;
+            }
+        }
+        g_unmade.erase(ph.entity);
         const bool was_hidden = chr_disabled(chr);
         if (!phantom && !make_phantom(h, ph.kind)) {
             if (g_told_waiting.insert(chr).second && ++g_lines <= 40) {
@@ -1070,6 +1093,11 @@ void tick(bool visitor) {
                      added ? "" : "; our party has no room");
         }
         g_made[ph.entity] = chr;
+    }
+    // Entities the host no longer lists start over: summoned in afresh should the host list them again.
+    for (auto it = g_made.begin(); it != g_made.end();) it = listed.count(it->first) ? std::next(it) : g_made.erase(it);
+    for (auto it = g_unmade.begin(); it != g_unmade.end();) {
+        it = listed.count(it->first) ? std::next(it) : g_unmade.erase(it);
     }
     // Our NPC entries the host no longer lists (the NPC went home, died, or the host closed its world and the
     // NPC is gone there): after a moment they go here too, as the game's own departure does.

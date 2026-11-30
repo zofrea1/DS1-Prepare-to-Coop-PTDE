@@ -122,10 +122,14 @@ bool push_waiting(uint32_t member) {
 // game asks each member it waits for (packet 8: 0xD31190, after each of its loads), and the member answers with its
 // character data (0xD31D60): packets 9 and 11 always, but 6 and 10 (0xD31200, 0xD30E80) only while its own number is
 // above 0. Without those two the joiner's record of that member stops at state 0x19 instead of 0x1F, the member stays
-// on its waiting list, and its character is never made in the joiner's game. On 2026-11-30 the host's number was 0
-// while its session went on (the first invader of the session had left; what zeroed it was not caught): the next
-// invader never saw the host, his Death Knell found nobody to watch, neither could hurt the other, and the host's
-// backstab snapped the invader back. Setting it back to 1 on the host made the invader's game make the host at once.
+// on its waiting list, and its character is never made in the joiner's game. The number is part of the character's
+// save (the 4 bytes before its HP in DRAKS0005.co2), and a host keeps its session through the title screen
+// (host_hide_while_away): a character loaded into that session brings the number of its last save, 0 when it was saved
+// outside a session, a guest's 2 or more when it was saved as one. On 2026-11-30 the host went to the title as Warpage
+// after an invasion, loaded Chubster (saved solo: 0), and the next invader never saw the host: his Death Knell found
+// nobody to watch, neither could hurt the other, and the host's backstab snapped the invader back. Setting it to 1 on
+// the host made the invader's game make the host at once. A host is always 1 (the session start's rule); a guest's
+// number, the host's word, is only put back when it reads 0.
 constexpr uint32_t kPgdNumber = 0x8;
 constexpr uint32_t kAskData = 0x00D31190;  // stdcall(member by value, 0x24 bytes): packet 8, "send me your data"
 int g_number = 0;           // our number in this session, once seen above 0
@@ -143,7 +147,7 @@ void keep_number() {
     const uint32_t pgd = game::player_game_data();
     uint32_t n = 0;
     if (!pgd || !read32(pgd + kPgdNumber, &n)) return;
-    if (static_cast<int>(n) > 0) {
+    if (host ? n == 1 : static_cast<int>(n) > 0) {
         g_number = static_cast<int>(n);
         g_number_seen = now();
         return;
@@ -152,8 +156,8 @@ void keep_number() {
     if (want <= 0) return;
     *ptr<int>(pgd + kPgdNumber) = want;
     if (++g_number_lines <= 20) {
-        LOG_INFO("[coop] Our player number in the game session was %d while %s (it was %d %.1f s before): set back to "
-                 "%d, or joining players' games get only part of our character data and never make our character",
+        LOG_INFO("[coop] Our player number in the game session was %d while %s (it was %d %.1f s before; a character "
+                 "loaded into the session brings its save's): set to %d, as the session's start sets it",
                  static_cast<int>(n), host ? "hosting" : "in the host's world", g_number,
                  g_number_seen > 0 ? now() - g_number_seen : -1.0, want);
     }

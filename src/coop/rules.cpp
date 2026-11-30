@@ -5896,24 +5896,36 @@ uint32_t change_hold(uint32_t chr, const game::Vec3& at, const game::Vec3& me) {
 }
 
 // A boss that keeps a state of its own between moves stays with the game that moves it through its fight (2.8.0).
-// The Moonlight Butterfly flies between points, lands, rests and takes off again, and that state is its AI's, in
-// the game that runs it: in the 2026-11-29 session it changed hands with both players near it every few seconds
-// (18:08:42 to 18:09:02, then 18:10:17 and 18:10:31), and after the last change the guest's game, whose AI had
-// stood idle since the fight's start, kept it hovering at one spot by a fog gate for a minute (its landing moves
-// 3007, 3014, 3008, 3015 over and over) and then in its flight 3020, which never ended, drifting down and away out of
-// the arena (13 m to -40 m high, 90 m off). In the game's own co-op the host's game moves these bosses the whole
-// fight. Here the game that moves one keeps it while its player stands within the bid's reach and its copy's AI is
-// on: it changes hands only when that player falls, goes far, or the AI sleeps there, and goes to the nearest player
-// then as before.
+// The Moonlight Butterfly flies between waypoints along the bridge: event 11205120 (one slot per point) gives it the
+// next one (2004[41], points 1202180 and on) when it is inside that point's air region (1202220 and on) with SpEffect
+// 10, and its flight 3020 ends there. A flight that starts outside every region gets no waypoint and never ends: it
+// flies straight on along its heading, down and out of the arena (measured 2026-11-29, the same path at 30 and 200
+// FPS). In the 2026-11-29 session it changed hands three times in 15 s around a landing (18:10:17 to 18:10:31), the
+// last game's AI took off from where the others had left it and hovered to (197.0, 13.1, 66.6), 12 m past the last
+// region, and its next flight was that endless one (13 m to -40 m high, 90 m off). In the game's own co-op the host's
+// game moves these bosses the whole fight. Here the game that moves one keeps it while its player stands within the
+// bid's reach and its copy's AI is on, and also while that player has fallen and their death waits for the fight
+// (spectate::holding: their game still runs the world, the camera on a teammate, and the boss fights the teammates'
+// characters there as the host's game fights a phantom's in the game's own co-op); the user asked for the fall to be
+// covered too (2026-11-29), as it is the likeliest moment for a change of hands. It changes hands only when that game
+// stops running the world (its reload once the fight is decided, a team wipe, leaving), its standing player goes far,
+// or the AI sleeps there, and goes to the nearest player then as before.
 bool chr_dead(uint32_t chr);
 constexpr int kHeldBosses[] = {1200801};
 std::set<uint32_t> g_held_boss_chrs;  // their characters here (boss_handover_tick)
 
 bool boss_fight_hold(uint32_t chr, const game::Vec3& at, const game::Vec3& me) {
-    if (!g_held_boss_chrs.count(chr) || !moved_here(chr) || chr_dead(chr)) return false;
-    if (world::local_dead() || ai_off_here(chr) || dist3(me, at) > kBidReach) return false;
-    static std::set<uint32_t> logged;
-    if (logged.size() < 20 && logged.insert(chr).second) {
+    if (!g_held_boss_chrs.count(chr) || !moved_here(chr) || chr_dead(chr) || ai_off_here(chr)) return false;
+    // Fallen: kept while our death waits (our body may lie anywhere, below the bridge too).
+    const bool fallen = world::local_dead();
+    if (fallen ? !spectate::holding() : dist3(me, at) > kBidReach) return false;
+    static std::set<uint32_t> logged, logged_fallen;
+    if (fallen) {
+        if (logged_fallen.size() < 20 && logged_fallen.insert(chr).second) {
+            LOG_INFO("[coop] Boss %08X: our player fell; this game keeps moving it while our death waits for the fight",
+                     chr);
+        }
+    } else if (logged.size() < 20 && logged.insert(chr).second) {
         LOG_INFO("[coop] Boss %08X: this game moves it in its fight and keeps it while our player stands within %.0f m "
                  "(%.0f m now)", chr, kBidReach, dist3(me, at));
     }
@@ -5923,6 +5935,18 @@ bool boss_fight_hold(uint32_t chr, const game::Vec3& at, const game::Vec3& me) {
 uint32_t net_priority(uint32_t chr) {
     using Fn = uint32_t(__stdcall*)(uint32_t);
     const uint32_t bid = reinterpret_cast<Fn>(kNetPriority)(chr);
+    // A held boss stays with its game first of all: a game whose player is dead makes no bid of its own, and with that
+    // player's body far below the boss counted as one shown here only for the teammate; when the holder fell, the
+    // boss went to no game at all (2026-11-29 test: both games had the Moonlight Butterfly as the other's from 3 s
+    // after the fall, frozen in mid-air for a minute), and in the next try it went to the teammate's game 78 s on.
+    // The fallen holder's game runs the world around that teammate while its death waits (SpectateStreaming).
+    if (!g_state.invader && seamless_rules() && !g_peer_spots.empty() && g_held_boss_chrs.count(chr)) {
+        game::Vec3 at{}, me{};
+        if (game::chr_position(chr, &at)) {
+            game::position(&me, nullptr);
+            if (boss_fight_hold(chr, at, me)) return kBidCap - 1;
+        }
+    }
     // An enemy shown here only for another player near it (EnemiesNearOtherPlayers), or updated here only for the Death
     // Knell's view of a teammate (spectate::view_pinned): never ours to run. The view's fixed rate bids 6 x 256 against
     // a normal step's 4 x 256, and kept it when we stood within reach or the teammate was in another area, so the
@@ -5950,7 +5974,6 @@ uint32_t net_priority(uint32_t chr) {
     // one); a player in another area (the Undead Asylum) stands in other coordinates and is near nothing here.
     const int area = (game::map_id() >> 24) & 0xFF;
     auto elsewhere = [area](const PeerSpot& p) { return p.map == -1 || ((p.map >> 24) & 0xFF) != area; };
-    if (boss_fight_hold(chr, at, me)) return kBidCap - 1;
     if (const uint32_t hold = change_hold(chr, at, me)) return hold;
     if (world::local_dead()) {
         for (const PeerSpot& p : g_peer_spots) {
@@ -6436,17 +6459,81 @@ void party_team_tick() {
 }
 
 int action_of(uint32_t chr);
+int entity_of_chr(uint32_t chr) {
+    uint32_t e = 0;
+    return chr && read32(chr + 0x208, &e) ? static_cast<int>(e) : 0;
+}
 
-// Every crystal lizard (model c3300) in the game's maps.
-constexpr int kCrystalLizards[] = {1010400, 1200400, 1210200, 1210201, 1210202, 1210203, 1210204, 1300500, 1300501,
-                                   1310400, 1320201, 1320202, 1320203, 1320204, 1320205, 1320206, 1320207, 1320208,
-                                   1320209, 1320210, 1410110, 1700450, 1700451, 1700452, 1700453};
-constexpr int kLizardEscape = 3000;          // the lizard's burrowing away: disabled 1.5 s in, and held
+// How a lizard went from standing to disabled. Its own burrowing sets the disable bit without the game's disable call
+// (0xE69A40: edi = character, stdcall(disabled)); the world's events that keep a lizard gone use that call (tested
+// 2026-11-29: the Undead Burg lizard, killed in the host's world, by 11015130 and 11010710 at a load), and so does our
+// hide_lizard. The burrowing action read at ctrl+0x350 told them apart until a character is made again (a rest's, or
+// ours below): its new controller keeps the animation elsewhere, and that field stood at a stale value ("animation
+// 500" through a burrowing), so the escapes of every lizard a rest had made again went unseen. An escape now is a
+// disable that came without that call.
+constexpr uint32_t kSetDisabledFn = 0x00E69A40;
+void* g_set_disabled_orig = nullptr;
+std::map<uint32_t, double> g_lizard_called_off;  // lizard character -> when the game's disable call last hid it
+
+void __stdcall note_disable(uint32_t chr, uint32_t disabled, uint32_t ret);
+
+__declspec(naked) void hk_set_disabled() {
+    __asm {
+        pushad
+        push dword ptr [esp + 32]  // the return address
+        push dword ptr [esp + 40]  // disabled: [esp+4] before pushad, +32, +4 for the push above
+        push edi                   // the character
+        call note_disable
+        popad
+        jmp dword ptr [g_set_disabled_orig]
+    }
+}
+
+// Every crystal lizard (model c3300) in the game's maps, where the map places it (MSB).
+struct Lizard {
+    int entity;
+    float x, y, z;
+};
+constexpr Lizard kCrystalLizards[] = {
+    {1010400, 59.19f, 17.21f, -123.3f},    {1200400, 162.0f, -35.44f, -58.5f},     {1210200, 847.6f, -354.05f, 726.2f},
+    {1210201, 891.61f, -311.96f, 790.96f}, {1210202, 950.26f, -370.19f, 956.52f},  {1210203, 890.93f, -454.13f, 911.8f},
+    {1210204, 954.42f, -305.21f, 802.61f}, {1300500, 31.14f, -122.0f, 286.34f},    {1300501, 30.55f, -121.67f, 288.79f},
+    {1310400, 34.0f, -234.4f, -23.0f},     {1320201, -334.36f, -262.44f, 137.57f}, {1320202, -329.86f, -262.36f, 138.06f},
+    {1320203, -327.92f, -262.13f, 140.62f}, {1320204, -340.89f, -261.5f, 143.02f}, {1320205, -321.71f, -251.64f, 131.3f},
+    {1320206, -317.32f, -261.49f, 109.75f}, {1320207, -331.01f, -292.18f, 125.13f}, {1320208, -328.31f, -292.34f, 124.13f},
+    {1320209, -350.39f, -249.65f, 110.11f}, {1320210, -336.12f, -244.76f, 126.7f}, {1410110, 285.15f, -360.18f, 196.15f},
+    {1700450, 300.58f, 372.82f, 509.6f},   {1700451, 231.88f, 160.49f, 725.59f},  {1700452, 230.77f, 160.12f, 727.89f},
+    {1700453, 231.2f, 160.27f, 726.67f}};
+// NpcThinkParam 330000 and 330001 (every lizard's): eye_dist 30 all around (eye_angY 180), ear_dist 10.
+constexpr float kLizardSight = 30.0f;
+constexpr double kLizardReturnQuiet = 15.0;  // after a return, older lists that still name it are not taken
 std::set<int> g_escaped_lizards;            // the session's
 std::map<int, uint32_t> g_lizards_standing;  // entity -> our character, seen alive and enabled since our last load
+std::map<int, double> g_lizard_returned;     // entity -> when the host's word brought it back
+std::vector<int> g_lizards_to_make;          // to be made again on the next frame
 
-bool crystal_lizard(int entity) {
-    return std::find(std::begin(kCrystalLizards), std::end(kCrystalLizards), entity) != std::end(kCrystalLizards);
+const Lizard* crystal_lizard(int entity) {
+    for (const Lizard& l : kCrystalLizards) {
+        if (l.entity == entity) return &l;
+    }
+    return nullptr;
+}
+
+void __stdcall note_disable(uint32_t chr, uint32_t disabled, uint32_t ret) {
+    if (!(disabled & 0xFF) || !chr) return;
+    const int e = entity_of_chr(chr);
+    if (!crystal_lizard(e)) return;
+    int hp = 0;
+    if (!read32(chr + 0x2D4, reinterpret_cast<uint32_t*>(&hp)) || hp <= 0) return;
+    if (g_lizard_called_off.size() > 64) g_lizard_called_off.clear();
+    g_lizard_called_off[chr] = seconds();
+    uint32_t ev = 0;
+    if (g_cur_event) read32(g_cur_event + 0x28, &ev);
+    static int lines = 0;
+    if (++lines <= 20) {
+        LOG_INFO("[coop] Crystal lizard %d disabled by the game's call (%s %d, caller %08X): no escape", e,
+                 g_cur_event ? "event" : "no map event", static_cast<int>(ev), ret);
+    }
 }
 
 // The game's disable ([[chr+0xC]+0x14] bit 0: the escape's, the event command's and 0xE69A40's).
@@ -6455,12 +6542,147 @@ bool chr_disabled(uint32_t chr) {
     return read32(chr + 0xC, &sub) && sub && read32(sub + 0x14, &flags) && (flags & 1);
 }
 
+// Set Character AI State (0xD6C3F0: eax = entity, stdcall(on)), past our hook (no "switched" lines for it).
+void set_ai_state(int entity, int on) {
+    const uint32_t fn = g_set_ai_orig ? reinterpret_cast<uint32_t>(g_set_ai_orig) : kSetAiState;
+    __try {
+        __asm {
+            pushad
+            push on
+            mov eax, entity
+            call fn
+            popad
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// A standing copy of an escaped lizard, gone as the escape leaves it: disabled, and its AI off. The escape's own
+// lizard keeps its AI but stands held in its burrowing; a copy we hide stands in the open, and its AI walked it
+// with no collision: one fell to its death in a test (2026-11-29, Darkroot Basin), and the world's event gave its
+// drop as for a kill.
+void hide_lizard(uint32_t chr, int entity) {
+    disable_chr(chr);
+    set_ai_state(entity, 0);
+}
+
+// A rest makes the world's enemies again (WorldChrMan's world reset, +0x2CC: 0xE43F70 for each map block, which calls
+// 0xE64070), each from the map like a load, but not one whose slot is busy ([chr+0xC]+8 non-zero): an escaped lizard's
+// is 2 from its burrowing on, so a rest leaves it gone (tested). The same steps for one character, the reset's order:
+// 0xDC7990 on its attachment (the [0x137D6BC]+0x34 list entry whose +0x1C is chr+4), 0xE63980 (edi = the block's list:
+// out of its slot, the slot cleared, its disable too), 0xE662B0 (ecx = the slot, edx = block +0x10, edi = block +0x18:
+// the character made again from the map's part), 0xE65E60 (eax = the slot, ecx = block +0x18: set up), then its vt+0x3C
+// and vt+0x33C as 0xE43F70 does after. Block records: WorldChrMan +0x20, +0x1C of them, 0x98 bytes each: +4 the block,
+// +0x3C {count, slots of 0x20: the character first}, +0x6C. The new character, 0 when it could not be made.
+constexpr uint32_t kChrAttachList = 0x0137D6BC;
+constexpr uint32_t kChrAttachRelease = 0x00DC7990;
+constexpr uint32_t kChrOutOfSlot = 0x00E63980;
+constexpr uint32_t kChrMake = 0x00E662B0;
+constexpr uint32_t kChrSetUp = 0x00E65E60;
+constexpr uint32_t kChrMakeArgs = 0x013783C0;
+
+uint32_t make_again(uint32_t chr, uint32_t rec, uint32_t list, uint32_t slot, uint32_t index, uint32_t block) {
+    uint32_t spawn = 0, b10 = 0, b2c = 0, r6c = 0, key = 0, node = 0, mgr = 0, made = 0, a1 = 0, p = 0;
+    if (!read32(block + 0x18, &spawn) || !spawn || !read32(block + 0x10, &b10)) return 0;
+    read32(block + 0x2C, &b2c);
+    read32(rec + 0x6C, &r6c);
+    __try {
+        if (read32(kChrAttachList, &mgr) && mgr && read32(chr + 4, &key) && read32(mgr + 0x34, &node)) {
+            for (int guard = 0; node && guard < 4096; ++guard) {
+                uint32_t k = 0, att = 0;
+                if (read32(node + 0x1C, &k) && k == key && read32(node + 0x10, &att)) {
+                    reinterpret_cast<void(__stdcall*)(uint32_t, uint32_t)>(kChrAttachRelease)(att, 0);
+                    break;
+                }
+                if (!read32(node, &node)) break;
+            }
+        }
+        __asm {
+            pushad
+            mov edi, list
+            push chr
+            mov eax, kChrOutOfSlot
+            call eax
+            popad
+            pushad
+            mov ecx, index
+            mov edx, b10
+            mov edi, spawn
+            push slot
+            push chr
+            mov eax, kChrMake
+            call eax
+            mov made, eax
+            popad
+        }
+        if (!made) return 0;
+        __asm {
+            pushad
+            mov eax, index
+            mov ecx, spawn
+            push b10
+            push made
+            mov edx, kChrSetUp
+            call edx
+            popad
+        }
+        if (read32(kChrMakeArgs, &p) && p && read32(p + 8, &p) && p && read32(p, &p) && p) read32(p + 0x28, &a1);
+        uint32_t vt = 0, f3c = 0, f33c = 0;
+        if (read32(made, &vt) && vt && read32(vt + 0x3C, &f3c) && read32(vt + 0x33C, &f33c)) {
+            reinterpret_cast<void(__thiscall*)(uint32_t, uint32_t, uint32_t)>(f3c)(made, a1, b2c);
+            reinterpret_cast<void(__thiscall*)(uint32_t, uint32_t)>(f33c)(made, r6c);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return made;
+}
+
+uint32_t make_chr_again(uint32_t chr) {
+    uint32_t wcm = 0, n = 0, recs = 0;
+    if (!chr || !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + 0x1C, &n) || !read32(wcm + 0x20, &recs) ||
+        !recs || n > 64) {
+        return 0;
+    }
+    for (uint32_t b = 0; b < n; ++b) {
+        const uint32_t rec = recs + b * 0x98;
+        uint32_t count = 0, slots = 0, block = 0;
+        uint8_t active = 0;
+        if (!read32(rec + 0x3C, &count) || !read32(rec + 0x40, &slots) || !slots || !read32(rec + 4, &block) || !block ||
+            count > 4096) {
+            continue;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t c = 0;
+            if (!read32(slots + i * 0x20, &c) || c != chr) continue;
+            if (!read8(block + 0x34, &active) || !active) return 0;
+            return make_again(chr, rec, rec + 0x3C, slots + i * 0x20, i, block);
+        }
+    }
+    return 0;
+}
+
 void clear_escaped_lizards(const char* why) {
     g_lizards_standing.clear();
+    g_lizards_to_make.clear();
     if (g_escaped_lizards.empty()) return;
     LOG_INFO("[coop] Crystal lizards: %u escaped one(s) forgotten (%s)", static_cast<unsigned>(g_escaped_lizards.size()),
              why);
     g_escaped_lizards.clear();
+}
+
+void make_returned_lizards() {
+    for (int e : g_lizards_to_make) {
+        const uint32_t chr = chr_by_entity(e);
+        if (!chr || chr_dead(chr) || !chr_disabled(chr)) continue;  // not loaded here, or it stands already
+        const uint32_t made = make_chr_again(chr);
+        game::Vec3 at{};
+        if (made) game::chr_position(made, &at);
+        LOG_INFO("[coop] Crystal lizard %d is back here: %s (at (%.1f, %.1f, %.1f), %s)", e,
+                 made ? "made again from the map, as a rest makes the world's enemies" : "COULD NOT be made again",
+                 at.x, at.y, at.z, made && !chr_disabled(made) ? "standing" : "still gone");
+    }
+    g_lizards_to_make.clear();
 }
 
 bool lizards_tick(bool in_session) {
@@ -6472,12 +6694,14 @@ bool lizards_tick(bool in_session) {
         g_lizards_standing.clear();
         return false;
     }
+    if (!g_lizards_to_make.empty()) make_returned_lizards();
     static double last = 0;
     const double t = seconds();
     if (t - last < 0.25) return false;
     last = t;
     bool grew = false;
-    for (int e : kCrystalLizards) {
+    for (const Lizard& l : kCrystalLizards) {
+        const int e = l.entity;
         const uint32_t chr = chr_by_entity(e);
         if (!chr || chr_dead(chr)) {
             g_lizards_standing.erase(e);
@@ -6486,20 +6710,22 @@ bool lizards_tick(bool in_session) {
         const auto seen = g_lizards_standing.find(e);
         if (!chr_disabled(chr)) {
             if (g_escaped_lizards.count(e)) {
-                disable_chr(chr);
-                LOG_INFO("[coop] Crystal lizard %d stood here after it escaped in the session: hidden as its escape does",
-                         e);
+                hide_lizard(chr, e);
+                LOG_INFO("[coop] Crystal lizard %d stood here after it escaped in the session: hidden as its escape does "
+                         "(its AI off)", e);
                 g_lizards_standing.erase(e);
             } else {
                 g_lizards_standing[e] = chr;
             }
             continue;
         }
-        // Gone from standing to disabled while alive, the same character, in its burrowing (action 3000): it escaped
-        // here. A lizard the world's event disables at its spot after a load (one killed in the host's world, whose
-        // copy a guest's load made whole for a moment) is no escape: the first test counted the Undead Burg's that way.
+        // Gone from standing to disabled while alive, the same character, and not by the game's disable call: it
+        // burrowed here. A lizard the world's event disables at its spot after a load (one killed in the host's world,
+        // whose copy a guest's load made whole for a moment) is no escape: the first test counted the Undead Burg's.
         if (seen != g_lizards_standing.end()) {
-            if (seen->second == chr && action_of(chr) == kLizardEscape && g_escaped_lizards.insert(e).second) {
+            const auto call = g_lizard_called_off.find(chr);
+            const bool called = call != g_lizard_called_off.end() && seconds() - call->second < 2.0;
+            if (seen->second == chr && !called && g_escaped_lizards.insert(e).second) {
                 game::Vec3 at{};
                 game::chr_position(chr, &at);
                 LOG_INFO("[coop] Crystal lizard %d escaped here at (%.1f, %.1f, %.1f) (action %d, moved by %s): the "
@@ -6515,10 +6741,76 @@ bool lizards_tick(bool in_session) {
 std::vector<int> escaped_lizards() { return std::vector<int>(g_escaped_lizards.begin(), g_escaped_lizards.end()); }
 
 void note_escaped_lizards(const int32_t* entities, size_t count, const char* from) {
+    const double t = seconds();
     for (size_t k = 0; k < count; ++k) {
         const int e = entities[k];
-        if (!crystal_lizard(e) || !g_escaped_lizards.insert(e).second) continue;
+        if (!crystal_lizard(e) || g_escaped_lizards.count(e)) continue;
+        const auto r = g_lizard_returned.find(e);
+        if (r != g_lizard_returned.end() && t - r->second < kLizardReturnQuiet) continue;  // a list from before it
+        g_escaped_lizards.insert(e);
         LOG_INFO("[coop] Crystal lizard %d escaped in %s's game: gone here too", e, from);
+    }
+}
+
+std::vector<int> lizards_free_to_return(int* kept) {
+    std::vector<int> out;
+    if (kept) *kept = 0;
+    // The standing players: ours, and the others as their games report them (invaders too: a lizard sees anyone).
+    struct Seer {
+        game::Vec3 at;
+        int area;
+    };
+    std::vector<Seer> seers;
+    game::Vec3 me{};
+    if (!world::local_dead() && !game::loading() && game::position(&me, nullptr)) {
+        seers.push_back({me, static_cast<int>((game::map_id() >> 24) & 0xFF)});
+    }
+    for (const PeerSpot& p : g_peer_spots) {
+        if (p.dead || p.map == -1) continue;
+        seers.push_back({game::Vec3{p.pos[0], p.pos[1], p.pos[2]}, (p.map >> 24) & 0xFF});
+    }
+    for (int e : g_escaped_lizards) {
+        const Lizard* l = crystal_lizard(e);
+        if (!l) continue;
+        const int area = (e / 100000) % 100;
+        const game::Vec3 spot{l->x, l->y, l->z};
+        float nearest = -1;
+        for (const Seer& s : seers) {
+            if (s.area != area) continue;
+            const float d = dist3(s.at, spot);
+            if (nearest < 0 || d < nearest) nearest = d;
+        }
+        if (nearest >= 0 && nearest <= kLizardSight) {
+            if (kept) ++*kept;
+            LOG_INFO("[coop] Crystal lizard %d stays gone: a player is %.0f m from its spot (it sees %.0f m)", e, nearest,
+                     kLizardSight);
+            continue;
+        }
+        out.push_back(e);
+    }
+    return out;
+}
+
+void test_remake(int entity) {
+    const uint32_t chr = chr_by_entity(entity);
+    const uint32_t made = make_chr_again(chr);
+    game::Vec3 at{};
+    if (made) game::chr_position(made, &at);
+    LOG_INFO("[diag] remake %d: chr %08X -> %08X at (%.1f, %.1f, %.1f), %s", entity, chr, made, at.x, at.y, at.z,
+             made ? (chr_disabled(made) ? "disabled" : "standing") : "not made");
+}
+
+void lizards_return(const int32_t* entities, size_t count, const char* why) {
+    const double t = seconds();
+    for (size_t k = 0; k < count; ++k) {
+        const int e = entities[k];
+        if (!crystal_lizard(e)) continue;
+        g_lizard_returned[e] = t;
+        g_lizards_standing.erase(e);
+        if (g_escaped_lizards.erase(e)) LOG_INFO("[coop] Crystal lizard %d comes back (%s)", e, why);
+        if (std::find(g_lizards_to_make.begin(), g_lizards_to_make.end(), e) == g_lizards_to_make.end()) {
+            g_lizards_to_make.push_back(e);
+        }
     }
 }
 
@@ -6603,6 +6895,27 @@ int action_of(uint32_t chr) {
     uint32_t ctrl = 0, id = 0;
     if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x350, &id)) return -1;
     return static_cast<int>(id);
+}
+
+// The animation a layer of the character plays, as the game's animation controller says (ChrCtrl+0x2C, 0xE2C030: edi =
+// layer, stdcall(controller)); the FPS Unlock's `anim` reads the player's so. -1 none or unreadable.
+int anim_layer(uint32_t chr, int layer) {
+    uint32_t ctrl = 0, ac = 0, r = 0xFFFFFFFF;
+    if (!chr || !read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x2C, &ac) || !ac) return -1;
+    __try {
+        __asm {
+            push edi
+            mov edi, layer
+            push ac
+            mov eax, 0x00E2C030
+            call eax
+            pop edi
+            mov r, eax
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    return static_cast<int>(r);
 }
 
 // Attacks and grabs: 3000-4999 in every boss's animation list (the Asylum Demon's TAE: 3000-3023 and 3500).
@@ -7068,9 +7381,9 @@ void log_chr_state(int entity) {
     game::Vec3 at{};
     game::chr_position(chr, &at);
     LOG_INFO("[diag] chrstate %d: chr %08X at (%.1f, %.1f, %.1f), HP %d/%d, disabled %s ([+0xC]+0x14 %08X), flags 1FC "
-             "%08X, AI bit %u, moved by %s, net %u; %s", entity, chr, at.x, at.y, at.z, static_cast<int>(hp),
-             static_cast<int>(max_hp), has_sub ? ((sub14 & 1) ? "yes" : "no") : "?", sub14, f1fc, ai & 1, mover(chr),
-             net, anim_probe(chr).c_str());
+             "%08X, AI bit %u, moved by %s, net %u; %s, layers %d / %d, ctrl %08X", entity, chr, at.x, at.y, at.z,
+             static_cast<int>(hp), static_cast<int>(max_hp), has_sub ? ((sub14 & 1) ? "yes" : "no") : "?", sub14, f1fc,
+             ai & 1, mover(chr), net, anim_probe(chr).c_str(), anim_layer(chr, 0), anim_layer(chr, 1), ctrl);
 }
 
 void boss_handover_tick() {
@@ -7715,6 +8028,12 @@ int install() {
         static const uint8_t k[6] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0};
         g_set_ai_orig = detour(kSetAiState, k, sizeof(k), reinterpret_cast<void*>(&hk_set_ai));
         if (!g_set_ai_orig) LOG_ERROR("[coop] Boss AI diagnostic: Set Character AI State does not match this build");
+    }
+    {
+        // mov eax,[edi+0Ch] ; mov cl,[eax+14h]
+        static const uint8_t k[6] = {0x8B, 0x47, 0x0C, 0x8A, 0x48, 0x14};
+        g_set_disabled_orig = detour(kSetDisabledFn, k, sizeof(k), reinterpret_cast<void*>(&hk_set_disabled));
+        if (!g_set_disabled_orig) LOG_ERROR("[coop] Crystal lizards: the game's disable does not match this build");
     }
     {
         static const uint8_t k[7] = {0x83, 0xBE, 0x90, 0x00, 0x00, 0x00, 0x00};  // cmp dword [esi+90h],0

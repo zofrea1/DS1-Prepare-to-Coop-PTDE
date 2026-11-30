@@ -187,6 +187,8 @@ enum MsgType : uint8_t {
                          // (BulletAimMsg; aimsync.cpp), for their copies of it in our game
     kLizards = 61,       // 2.8.0, a co-op player -> the co-op players: the crystal lizards that escaped in the session
                          // (LizardsMsg; rules::escaped_lizards), on a change and every kLizardsResend while any
+    kLizardsBack = 62,   // 2.8.0, host -> the co-op players: these escaped lizards come back now (LizardsMsg), at a
+                         // rest or a respawn with no standing player within their sight (rules::lizards_free_to_return)
 };
 // Older games ignore message types they do not know: a 1.1.0 host never answers a travel request (the guest is
 // told after kTravelWait), and a 1.1.0 guest neither gets the host's keys nor asks to travel.
@@ -2718,6 +2720,8 @@ const PeerInfo* resetting_mate(uint8_t phase) {
     return nullptr;
 }
 
+void host_lizards_back(const char* why);  // below
+
 // A player's report for their current death: it only moves forward (None -> Waiting -> Went) until they live again.
 void note_peer_respawn(PeerInfo* p, uint32_t value) {
     const uint32_t phase = value & kRespawnPhase;
@@ -2726,6 +2730,7 @@ void note_peer_respawn(PeerInfo* p, uint32_t value) {
     if (phase != kRespawnWent) return;
     p->went_kept = (value & kRespawnKept) != 0;
     if (!p->went_kept) p->went_over_at = now();
+    if (p->went_kept) host_lizards_back("a guest's respawn");
 }
 
 // Host: the fallen co-op guests that will say where their respawn is, and the ones of them not at their warp yet.
@@ -2746,6 +2751,7 @@ void respawn_signal(uint32_t phase) {
     m.value = phase | (phase == kRespawnWent && g_respawn_kept ? kRespawnKept : 0);
     if (g_role == Role::Host) {
         broadcast(m);
+        if (phase == kRespawnWent && g_respawn_kept) host_lizards_back("our respawn");
     } else if (g_host) {
         send_to(g_host, m);
         g_respawn_told = now();
@@ -5494,6 +5500,24 @@ void lizards_tick() {
     broadcast_coop(m);
 }
 
+// Host: at a co-op player's rest or death's respawn (one that keeps the world), the escaped lizards that no standing
+// player is within sight of come back in every game (the user's rule, 2026-11-29: no camping one at its spot). Every
+// game's lizards follow the host's word, so they come back or stay gone together.
+void host_lizards_back(const char* why) {
+    if (g_role != Role::Host || g_peers.empty() || g_invade) return;
+    int kept = 0;
+    const std::vector<int> back = rules::lizards_free_to_return(&kept);
+    if (back.empty()) return;
+    LizardsMsg m{};
+    fill_header(&m, kLizardsBack);
+    m.count = static_cast<uint8_t>((std::min)(back.size(), static_cast<size_t>(32)));
+    for (size_t k = 0; k < m.count; ++k) m.entity[k] = back[k];
+    broadcast_coop(m);
+    LOG_INFO("[coop] Crystal lizards: %u come back at %s, in every game (%d stay gone: a player within sight)",
+             static_cast<unsigned>(m.count), why, kept);
+    rules::lizards_return(m.entity, m.count, why);
+}
+
 void bullet_aim_tick() {
     const bool active = g_lobby && !g_peers.empty() && (g_step == Step::Hosting || g_step == Step::InWorld) &&
                         !game::loading();
@@ -7481,6 +7505,15 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             aimsync::on_aim(from, m.aim);
             break;
         }
+        case kLizardsBack: {
+            constexpr size_t kAt = sizeof(Header) + 1;
+            if (g_invade || g_role != Role::Guest || from != g_host || size < kAt) return;
+            LizardsMsg m{};
+            std::memcpy(&m, data, (std::min)(static_cast<size_t>(size), sizeof(m)));
+            const size_t n = (std::min)({static_cast<size_t>(m.count), static_cast<size_t>(32), (size - kAt) / 4});
+            rules::lizards_return(m.entity, n, "the host's word: a rest or a respawn with no one within sight");
+            break;
+        }
         case kLizards: {
             constexpr size_t kAt = sizeof(Header) + 1;
             if (g_invade || peer_is_invader(from) || size < kAt || world::local_dead() || game::loading()) return;
@@ -7693,6 +7726,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (g_role == Role::Host) {
                 // a guest rested: reset here and tell the other guests (with the rest's id)
                 bloody_reset("a guest rested");
+                host_lizards_back("a guest's rest");
                 Simple r{};
                 fill_header(&r, kRest);
                 r.value = m.value;
@@ -8445,7 +8479,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
 }
 
 void send_rest() {
-    if (g_role == Role::Host) bloody_reset("we rested");
+    if (g_role == Role::Host) {
+        bloody_reset("we rested");
+        host_lizards_back("our rest");
+    }
     if (g_role == Role::None || !g_lobby) return;
     static uint32_t n = 0;
     g_rest_id = static_cast<uint32_t>(GetTickCount64()) * 2654435761u ^ static_cast<uint32_t>(steam::self()) ^ ++n;

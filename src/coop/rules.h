@@ -153,14 +153,25 @@ void note_teammate_boss(int entity);
 // the Death Knell's load, a map it walks into), and there the lizard stood again while it stayed gone in the games that
 // saw it go (2026-11-29: the Darkroot Basin lizard 1200400 was gone for the host and back for the guest after the
 // guest's reload; the guest's copy, moved by the host's game, stood in the open). Each game now tells the others of a
-// lizard it sees go, and a game whose copy of one stands is hides it as the escape does. The list is dropped when our
-// load starts the world over (not a load that keeps it) or we are in no session.
+// lizard it sees go, and a game whose copy of one stands hides it as the escape does (and stops its AI, which would
+// walk it off with no collision). The list is dropped when our load starts the world over (not a load that keeps it)
+// or we are in no session.
+// The session's own respawn rule (the user's, 2026-11-29): at any co-op player's rest or death's respawn, the session
+// host's game brings back every escaped lizard that no standing player is within sight of (its NpcThinkParam eye_dist,
+// 30 m for every lizard), in every game at once: no camping it at its spot.
 // Per frame, game thread: true when our list grew (an escape seen here).
 bool lizards_tick(bool in_session);
 std::vector<int> escaped_lizards();
 // Another co-op game's list: added to ours.
 void note_escaped_lizards(const int32_t* entities, size_t count, const char* from);
 void clear_escaped_lizards(const char* why);
+// Host: the escaped lizards no standing player is within sight of now (they come back), and how many stay gone.
+std::vector<int> lizards_free_to_return(int* kept);
+// The host's word: these lizards come back. Off our list now; each of our copies that is gone is made again from the
+// map, as a rest makes the world's enemies, on the next frame (lizards_tick).
+void lizards_return(const int32_t* entities, size_t count, const char* why);
+// RemoteControl `remake ENTITY` (tests): that character made again from the map now, as a rest makes an enemy.
+void test_remake(int entity);
 // The next load is a living guest's reload at its bonfire in the host's world after a lost boss fight: it is placed
 // and its copy of the host's world starts over as after a death.
 void arm_reset_reload();

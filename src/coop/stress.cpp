@@ -618,6 +618,15 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "chrtype %d", n);
         return true;
     }
+    if (std::strcmp(cmd, "remake") == 0) {
+        // remake ENTITY: that character made again from the map now (tests of the lizards' return).
+        int entity = 0;
+        sscanf_s(line, "%*s %d", &entity);
+        InterlockedExchange(&g_cov_a, entity);
+        InterlockedExchange(&g_cov_req, 17);
+        std::snprintf(reply, size, "remake %d: asked", entity);
+        return true;
+    }
     if (std::strcmp(cmd, "regene") == 0) {
         // regene OBJECT: rest as a bonfire's menu does (Util_RequestRegene, 0xD5D820), for tests of a rest's world reset.
         int obj = 0;
@@ -965,6 +974,8 @@ void tick() {
             knell::test_price(g_cov_a != 0, g_cov_b != 0);
         } else if (c == 15) {
             rules::log_chr_state(static_cast<int>(g_cov_a));
+        } else if (c == 17) {
+            rules::test_remake(static_cast<int>(g_cov_a));
         } else if (c == 16) {
             const int obj = static_cast<int>(g_cov_a);
             LOG_INFO("[diag] regene %d: resting as a bonfire's menu does", obj);

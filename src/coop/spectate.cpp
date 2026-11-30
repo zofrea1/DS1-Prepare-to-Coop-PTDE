@@ -1648,7 +1648,7 @@ void log_enemies(float reach) {
             float atime = -1.0f;
             uint8_t air = 0, held = 0, ground = 0;
             if (read32(c + 0x28, &ctrl) && ctrl) {
-                read32(ctrl + 0x350, &anim);
+                anim = static_cast<uint32_t>(game::chr_action(c));
                 if (read32(ctrl + 0x14, &aset) && aset && read32(aset + 0x18, &tbits)) std::memcpy(&atime, &tbits, 4);
                 if (read32(ctrl + 0x1C, &body) && body) {
                     read8(body + 0x1CC, &air);

@@ -81,6 +81,12 @@ int map_id();                  // PlayerIns+0x444
 bool position(Vec3* pos, float* angle);
 // Another character's position (PlayerIns/ChrIns: +0x28 controller, +0x1C physics, +0x10 position).
 bool chr_position(uint32_t chr, Vec3* pos);
+// The action (animation id) a character plays now, -1 none or unreadable: ActionCtrl+0x60, ActionCtrl = ChrCtrl+0x2C.
+// Not ChrCtrl+0x350: that is the same field only while the ActionCtrl sits right after the ChrCtrl in the character's
+// own block, as a load makes it; a character a rest makes again (WorldChrMan's world reset, or rules' make_again) gets
+// both from the heap, and ChrCtrl+0x350 then reads someone else's memory for the rest of its life (2026-11-29: every
+// enemy back from a rest read "animation 9xxxxxxxx", so the attack hold never held them).
+int chr_action(uint32_t chr);
 // The local player's play region (PlayerIns+0x284, the collision's PlayRegionID: area/block * 1000 + region, e.g.
 // 101010 in the Undead Burg), -1 none.
 int play_region();

@@ -6884,18 +6884,15 @@ uint32_t chr_of_target(uint32_t id) {
     return chr_by_entity(static_cast<int>(id));
 }
 
-// The animation a character plays now, by id: ChrCtrl+0x350 (the same as ActionCtrl+0x60, ActionCtrl = ChrCtrl+0x2C).
-// Found in the 2026-10-29 test 4 by a scan of the Asylum Demon for values in its attack range: both took 3000,
+// The animation a character plays now, by id: ActionCtrl+0x60 (ActionCtrl = ChrCtrl+0x2C; game::chr_action). It was read
+// as ChrCtrl+0x350, the same field only in a character as a load makes it: one a rest makes again has its ActionCtrl
+// elsewhere, and +0x350 read stale memory for the rest of its life (2026-11-29). Found in the 2026-10-29 test 4 by a scan of the Asylum Demon for values in its attack range: both took 3000,
 // 3007, 3010, 3004, 3002, 3008, 3005, 3006 in turn through the fight and left that range between attacks, in the
 // game that moved the demon and in the other game's copy alike. ActionCtrl+0x4F8 and +0x518 took each attack first
-// (the AI's request; +0x518 kept the last attack), so +0x350 is the one playing. [ChrCtrl+0x214], which the enemy
+// (the AI's request; +0x518 kept the last attack), so +0x60 is the one playing. [ChrCtrl+0x214], which the enemy
 // network sample (0xE45340) sends when set, held -1 all fight; the layer-0 clip index (game::anim_state) stayed 0
 // and showed only scripted animations.
-int action_of(uint32_t chr) {
-    uint32_t ctrl = 0, id = 0;
-    if (!read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x350, &id)) return -1;
-    return static_cast<int>(id);
-}
+int action_of(uint32_t chr) { return game::chr_action(chr); }
 
 // The animation a layer of the character plays, as the game's animation controller says (ChrCtrl+0x2C, 0xE2C030: edi =
 // layer, stdcall(controller)); the FPS Unlock's `anim` reads the player's so. -1 none or unreadable.

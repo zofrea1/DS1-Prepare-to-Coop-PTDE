@@ -217,11 +217,83 @@ void note(int n, uint32_t from, uint32_t packet) {
 
 using ReceiveFn = void*(__fastcall*)(void* db, void* edx, void* from, void* packet);
 
+bool ptc_game(uint64_t id);  // below: a Prepare to Co-op lobby owner found in the last 15 minutes
+
+// 16 hex digits, as the game writes a Steam id (UTF-16 in a node, ASCII in a Gravelord invitation's data); 0 if not.
+template <typename C>
+uint64_t hex_id(const C* s) {
+    uint64_t v = 0;
+    for (int i = 0; i < 16; ++i) {
+        const unsigned c = static_cast<unsigned>(s[i]);
+        const int d = c >= '0' && c <= '9' ? static_cast<int>(c - '0')
+                      : c >= 'a' && c <= 'f' ? static_cast<int>(c - 'a' + 10)
+                      : c >= 'A' && c <= 'F' ? static_cast<int>(c - 'A' + 10) : -1;
+        if (d < 0) return 0;
+        v = v << 4 | static_cast<uint64_t>(d);
+    }
+    return v;
+}
+
+// The Steam id of a packet's sender (the node sender_text reads), 0 if none reads.
+uint64_t sender_id(uint32_t from) {
+    for (int hop = 0; hop < 2 && from; ++hop) {
+        uint32_t p = from, online = 0;
+        if (hop == 1 && !read32(from + 0xC, &p)) break;
+        wchar_t id[24] = {};
+        if (read32(p + 0xC, &online) && online && read_wide(online + 0x30, id, 24)) {
+            if (const uint64_t v = hex_id(id)) return v;
+        }
+    }
+    return 0;
+}
+
+// A Gravelord Servant's invitation (FrpgNetNitoInvitationDb: kind 1 its curse, with the Servant's Steam id as text in
+// the data; kind 2 its end, "Disasters are gone after the defeat of the Gravelord Servant", 141210) counts only from a
+// Prepare to Co-op player's game. Every game the network links us with sends them, and an unmodded game on Spacewar,
+// "[BOT]Queen", sent one about every minute (2026-11-29: the Deck, this PC and the 5600x3d all took them): the game
+// showed "Gravelord Servant is spreading disasters of the Eyes of Death" (141200), 2.8.0 cursed the world for 10
+// minutes on top, and the game lifted its own disasters at kind 2 a minute later. The user asked for the outside
+// players' curses to stay out. An invitation from any other game is given back unread, as the database base class
+// gives back a packet it does not take (0xBEB270).
+bool gravelord_kept(uint32_t from, uint32_t packet) {
+    uint64_t id = sender_id(from);
+    uint8_t kind = 0xFF;
+    uint32_t data = 0;
+    read8(packet + 4, &kind);
+    if (!id && kind == 1 && read32(packet + 8, &data) && data) {
+        char text[17] = {};
+        for (int i = 0; i < 16; i += 4) {
+            uint32_t w = 0;
+            read32(data + i, &w);
+            std::memcpy(text + i, &w, 4);
+        }
+        id = hex_id(text);
+    }
+    if (id && ptc_game(id)) return true;
+    static int lines = 0;
+    static LONG dropped = 0;
+    const LONG n = InterlockedIncrement(&dropped);
+    if (++lines <= 10 || n % 50 == 0) {
+        LOG_INFO("[net] A Gravelord Servant's invitation (kind %u) from %016llx, not a Prepare to Co-op game: left "
+                 "out, no curse (%ld so far)", kind, static_cast<unsigned long long>(id), static_cast<long>(n));
+    }
+    return false;
+}
+
 template <int N>
 void* __fastcall hk_receive(void* db, void* edx, void* from, void* packet) {
+    const uint32_t f = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(from));
+    const uint32_t pk = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(packet));
+    if (std::strcmp(kTypes[N].name, "NitoInvitation") == 0 && packet) {
+        bool kept = true;
+        __try {
+            kept = gravelord_kept(f, pk);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        if (!kept) return packet;
+    }
     __try {
-        note(N, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(from)),
-             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(packet)));
+        note(N, f, pk);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return reinterpret_cast<ReceiveFn>(g_receive[N])(db, edx, from, packet);
@@ -340,6 +412,12 @@ std::vector<Node> read_nodes() {
 std::mutex g_ptc_lock;
 std::map<uint64_t, ULONGLONG> g_ptc;  // Steam id -> when last found
 ULONGLONG g_ptc_searched = 0;
+
+bool ptc_game(uint64_t id) {
+    std::lock_guard<std::mutex> lock(g_ptc_lock);
+    const auto it = g_ptc.find(id);
+    return it != g_ptc.end() && GetTickCount64() - it->second < 15 * 60000;
+}
 ULONGLONG g_next_ptc_search = 0;
 ULONGLONG g_next_census = 0;
 

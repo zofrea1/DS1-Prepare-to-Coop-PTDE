@@ -735,12 +735,8 @@ bool play_sound(int entity, int kind, int id) {
     return true;
 }
 
-// The animation a character plays now (ChrCtrl+0x350, see rules.cpp action_of), -1 none.
-int playing_anim(uint32_t chr) {
-    uint32_t ctrl = 0, id = 0;
-    if (!chr || !read32(chr + 0x28, &ctrl) || !ctrl || !read32(ctrl + 0x350, &id)) return -1;
-    return static_cast<int>(id);
-}
+// The animation a character plays now (game::chr_action), -1 none.
+int playing_anim(uint32_t chr) { return game::chr_action(chr); }
 
 // The white arrival's glow for any character type (kChrTypeFxSite): asked only when the type gave no effect.
 bool __stdcall white_arrival(uint32_t chr) {

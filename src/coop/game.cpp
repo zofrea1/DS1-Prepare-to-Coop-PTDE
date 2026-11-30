@@ -118,6 +118,12 @@ bool position(Vec3* pos, float* angle) {
     return true;
 }
 
+int chr_action(uint32_t chr) {
+    const uint32_t ctrl = chr ? field<uint32_t>(chr, 0x28, 0) : 0;
+    const uint32_t action = ctrl ? field<uint32_t>(ctrl, 0x2C, 0) : 0;
+    return action ? field<int>(action, 0x60, -1) : -1;
+}
+
 bool chr_position(uint32_t chr, Vec3* pos) {
     const uint32_t ctrl = field<uint32_t>(chr, 0x28, 0);
     const uint32_t phys = field<uint32_t>(ctrl, 0x1C, 0);

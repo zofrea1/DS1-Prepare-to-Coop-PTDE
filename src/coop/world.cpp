@@ -1500,7 +1500,7 @@ void watch_spot(uint32_t chr) {
     read32(chr + 0x2C, &current);
     read32(chr + 0x410, &own_ai);
     read32(chr + 0x414, &net_ai);
-    if (read32(chr + 0x28, &ctrl) && ctrl) read32(ctrl + 0x350, &anim);
+    if (read32(chr + 0x28, &ctrl) && ctrl) anim = static_cast<uint32_t>(game::chr_action(chr));
     const int mover = current && current == own_ai ? 1 : current && current == net_ai ? 2 : 0;
     const int ai = rules::enemy_ai_off(chr) ? 0 : 1;
     const int a = static_cast<int>(anim);
@@ -1560,7 +1560,7 @@ void watch_low_hp(uint32_t chr, int h, int m, bool was_up) {
     }
     const double t = now();
     uint32_t ctrl = 0, action = 0xFFFFFFFF;
-    if (read32(chr + 0x28, &ctrl) && ctrl) read32(ctrl + 0x350, &action);
+    if (read32(chr + 0x28, &ctrl) && ctrl) action = static_cast<uint32_t>(game::chr_action(chr));
     LowHp& w = g_low_hp[chr];
     if (w.since == 0) w = LowHp{t, static_cast<int>(action), t, !was_up};
     if (static_cast<int>(action) != w.action) {
@@ -1656,7 +1656,7 @@ void zombie_check(uint32_t chr, int h, int m, bool was_up) {
     // Only one that acts alive: standing, walking (animations under 1000) or attacking (3000-4999). A fall, a
     // knock-down or a pile of bones (2000s), a death and an event animation are left as they are.
     uint32_t ctrl = 0, anim = 0xFFFFFFFF;
-    if (read32(chr + 0x28, &ctrl) && ctrl) read32(ctrl + 0x350, &anim);
+    if (read32(chr + 0x28, &ctrl) && ctrl) anim = static_cast<uint32_t>(game::chr_action(chr));
     const int a = static_cast<int>(anim);
     if (!(a < 1000 || (a >= 3000 && a < 5000))) {
         g_zero_since.erase(chr);
@@ -1748,7 +1748,7 @@ void air_watch(uint32_t chr, const game::Vec3& at, int mover, double t) {
     read8(body + 0x32, &ground);
     uint32_t entity = 0, anim = 0xFFFFFFFF;
     read32(chr + 0x208, &entity);
-    read32(ctrl + 0x350, &anim);
+    anim = static_cast<uint32_t>(game::chr_action(chr));
     LOG_INFO("[coop] Enemy %08X (entity %d) has been in the air here %.1f s without falling (the fall pose): at (%.1f, "
              "%.1f, %.1f), moved by %s, held %u, ground found %u, animation %d",
              chr, static_cast<int>(entity), t - w.since, at.x, at.y, at.z,
@@ -1775,7 +1775,7 @@ void handoff_tick() {
         read32(chr + 0x2C, &current);
         read32(chr + 0x410, &own_ai);
         read32(chr + 0x414, &net_ai);
-        if (read32(chr + 0x28, &ctrl) && ctrl) read32(ctrl + 0x350, &anim);
+        if (read32(chr + 0x28, &ctrl) && ctrl) anim = static_cast<uint32_t>(game::chr_action(chr));
         const int mover = current && current == own_ai ? 1 : current && current == net_ai ? 2 : 0;
         air_watch(chr, at, mover, t);
         auto it = g_near_mover.find(chr);

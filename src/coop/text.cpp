@@ -10,7 +10,9 @@
 
 #include <cstdio>
 #include <cwchar>
+#include <deque>
 #include <intrin.h>
+#include <string>
 
 namespace coop::text {
 
@@ -26,6 +28,18 @@ constexpr uint32_t kMenuManVar = 0x013786D0;
 constexpr uint32_t kActionBox = 0xEC0;
 constexpr uint32_t kActionBoxShow = 0xF4;
 constexpr uint32_t kActionBoxAdd = 0x00515B80;
+
+// The box shows a channel's current line, then (its window's state 2, 0xFA83C0) moves on with 0xFA847A's call of
+// 0x510AD0 (stdcall(box, repeats); the repeats are the window's +0xFC): a line goes only once it has been shown that
+// many times (channel +6 counts them), so every line came up three times in a row. The game's own notices (a phantom
+// summoned, an invader) are meant that way; ours each appeared three times running (the user, 2026-11-30: "Another
+// player rested" three times). A pass whose current lines are all ours (known by their text: the last few we showed)
+// now goes with 1, so each of our lines is shown once.
+constexpr uint32_t kBoxRotateSite = 0x00FA847A;
+constexpr uint32_t kBoxRotate = 0x00510AD0;
+std::deque<std::wstring> g_our_lines;
+SRWLOCK g_our_lines_lock = SRWLOCK_INIT;  // the box may be run apart from show()'s thread
+constexpr size_t kOurLinesKept = 12;
 
 // RecallMenuEvent's body (0xD74950, stdcall(channel, event text id) -> bool): an event text in the action box.
 // The Lua native and the game's own summon notices (0xEA2510) both end here.
@@ -243,6 +257,52 @@ int pick_channel(uint32_t box) {
     return 0;
 }
 
+// The text of a line of the box, an MSVC std::wstring: the text at +4, or a pointer to it there from 8 characters
+// of room (+0x18) on; +0x14 its length. False when unreadable; an empty line reads as "".
+bool line_text(uint32_t str, std::wstring* out) {
+    uint32_t len = 0, cap = 0, at = str + 4;
+    if (!read32(str + 0x14, &len) || !read32(str + 0x18, &cap) || len > 512) return false;
+    if (cap >= 8 && !read32(str + 4, &at)) return false;
+    out->assign(len, L' ');
+    for (uint32_t i = 0; i < len; i += 2) {
+        uint32_t two = 0;
+        if (!read32(at + i * 2, &two)) return false;
+        (*out)[i] = static_cast<wchar_t>(two & 0xFFFF);
+        if (i + 1 < len) (*out)[i + 1] = static_cast<wchar_t>(two >> 16);
+    }
+    return true;
+}
+
+void note_our_line(const wchar_t* text) {
+    AcquireSRWLockExclusive(&g_our_lines_lock);
+    g_our_lines.push_back(text);
+    while (g_our_lines.size() > kOurLinesKept) g_our_lines.pop_front();
+    ReleaseSRWLockExclusive(&g_our_lines_lock);
+}
+
+void __stdcall box_rotate(uint32_t box, int repeats) {
+    bool any = false, all_ours = true;
+    for (int ch = 0; ch < 2 && all_ours; ++ch) {
+        const uint32_t c = box + 4 + ch * 12;
+        uint32_t lines = 0, index = 0;
+        std::wstring text;
+        if (!read32(c, &lines) || !lines || !read32(c + 4, &index) ||
+            !line_text(lines + static_cast<int16_t>(index & 0xFFFF) * 0x20, &text)) {
+            all_ours = false;
+            break;
+        }
+        if (text.empty()) continue;
+        any = true;
+        bool ours = false;
+        AcquireSRWLockShared(&g_our_lines_lock);
+        for (const std::wstring& o : g_our_lines) ours = ours || o == text;
+        ReleaseSRWLockShared(&g_our_lines_lock);
+        all_ours = ours;
+    }
+    using Fn = void(__stdcall*)(uint32_t, int);
+    reinterpret_cast<Fn>(kBoxRotate)(box, any && all_ours ? 1 : repeats);
+}
+
 }  // namespace
 
 bool install() {
@@ -263,6 +323,9 @@ bool install() {
         if (!g_box_ok) {
             LOG_ERROR("[coop] Action box code at %08X does not match this build; messages go to the log only", kActionBoxAdd);
             ++failed;
+        } else if (!redirect_call(kBoxRotateSite, kBoxRotate, reinterpret_cast<void*>(&box_rotate))) {
+            LOG_ERROR("[coop] Action box rotation at %08X does not match this build: our messages show three times",
+                      kBoxRotateSite);
         }
     }
     {
@@ -307,6 +370,7 @@ void show(const std::wstring& line) {
     if (!read32(kMenuManVar, &mm) || !mm) return;
     static wchar_t buf[256];
     wcsncpy_s(buf, line.c_str(), _TRUNCATE);
+    note_our_line(buf);
     const uint32_t box = mm + kActionBox;
     const int channel = pick_channel(box);
     const wchar_t* text = buf;

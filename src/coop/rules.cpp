@@ -5938,11 +5938,24 @@ bool chr_dead(uint32_t chr);
 constexpr int kHeldBosses[] = {1200801};
 std::set<uint32_t> g_held_boss_chrs;  // their characters here (boss_handover_tick)
 
+// Our HP reaches 0 (world::local_dead) about 3 s before the death event starts the death wait (spectate::holding): in
+// that gap the hold had let go, the hand-out (every second) gave the butterfly to the teammate mid-flight, and the
+// wait that followed could not take it back (Grok review 43c336cd). The fall keeps it from its first moment, for
+// kFallGrace s if no death wait follows (a team wipe's reload hands it over anyway).
+constexpr double kFallGrace = 8.0;
+
 bool boss_fight_hold(uint32_t chr, const game::Vec3& at, const game::Vec3& me) {
-    if (!g_held_boss_chrs.count(chr) || !moved_here(chr) || chr_dead(chr) || ai_off_here(chr)) return false;
-    // Fallen: kept while our death waits (our body may lie anywhere, below the bridge too).
+    static double fell_at = -1;
     const bool fallen = world::local_dead();
-    if (fallen ? !spectate::holding() : dist3(me, at) > kBidReach) return false;
+    if (!fallen) {
+        fell_at = -1;
+    } else if (fell_at < 0) {
+        fell_at = seconds();
+    }
+    if (!g_held_boss_chrs.count(chr) || !moved_here(chr) || chr_dead(chr) || ai_off_here(chr)) return false;
+    // Fallen: kept while our death waits (our body may lie anywhere, below the bridge too), and from the fall until
+    // that wait begins.
+    if (fallen ? !spectate::holding() && seconds() - fell_at > kFallGrace : dist3(me, at) > kBidReach) return false;
     static std::set<uint32_t> logged, logged_fallen;
     if (fallen) {
         if (logged_fallen.size() < 20 && logged_fallen.insert(chr).second) {

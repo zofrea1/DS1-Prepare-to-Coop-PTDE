@@ -159,7 +159,9 @@ void note(int n, uint32_t from, uint32_t packet) {
     if (n == 0 && kind == 0) bells::received(static_cast<int>(w[0]));  // the Blighttown bell (bells.cpp)
     // A Gravelord Servant's invitation (2.8.0): the game's own curse on the worlds it is linked with; ours is
     // cursed for CurseMinutes (session.cpp, NG+ or not).
-    if (std::strcmp(kTypes[n].name, "NitoInvitation") == 0) session::gravelord_invitation();
+    // Kind 1 only: kind 2 is the curse's end ("Disasters are gone"), and starting a curse on it cursed a world that never
+    // got the curse (Grok review 43c336cd).
+    if (std::strcmp(kTypes[n].name, "NitoInvitation") == 0 && kind == 1) session::gravelord_invitation();
     if (g_trace_left > 0 && (std::strcmp(kTypes[n].name, "BloodMessage") == 0 ||
                              std::strcmp(kTypes[n].name, "BloodStain") == 0)) {
         trace_packet(n, from, kind, data);
@@ -249,11 +251,30 @@ uint64_t sender_id(uint32_t from) {
 // minutes on top, and the game lifted its own disasters at kind 2 a minute later. The user asked for the outside
 // players' curses to stay out. An invitation from any other game is given back unread, as the database base class
 // gives back a packet it does not take (0xBEB270).
+// The games whose kind 1 we took: a kind 2 (the end) counts only from one of them. One whose kind 1 was left out (sent
+// before its game was found as a Prepare to Co-op lobby owner, a search every 60 s) or never came would otherwise reach
+// the game, which lifts the disasters it has and says so to a world that had none of that player's.
+std::mutex g_nito_lock;
+std::set<uint64_t> g_nito_cursers;
+
 bool gravelord_kept(uint32_t from, uint32_t packet) {
     const uint64_t id = sender_id(from);
     uint8_t kind = 0xFF;
     read8(packet + 4, &kind);
-    if (id && ptc_game(id)) return true;
+    if (id && ptc_game(id)) {
+        std::lock_guard<std::mutex> lock(g_nito_lock);
+        if (kind == 1) {
+            g_nito_cursers.insert(id);
+            return true;
+        }
+        if (kind != 2 || g_nito_cursers.erase(id)) return true;
+        static int ends = 0;
+        if (++ends <= 10) {
+            LOG_INFO("[net] A Gravelord Servant's end of disasters from %016llx, whose curse we did not take: left out",
+                     static_cast<unsigned long long>(id));
+        }
+        return false;
+    }
     static int lines = 0;
     static LONG dropped = 0;
     const LONG n = InterlockedIncrement(&dropped);

@@ -167,9 +167,6 @@ void set_phantom_lights(bool on);
 bool phantom_lights();
 // Diagnostics: the plain light on every character but ours (stress test of the light's cost).
 void set_lights_everyone(bool on);
-// Diagnostics (`plights rows 0|1`): other players' light made again when the floor's light under them changes.
-void set_light_rows(bool on);
-bool light_rows();
 // Diagnostics: lights refreshed on other characters since the last call.
 long take_lights_given();
 

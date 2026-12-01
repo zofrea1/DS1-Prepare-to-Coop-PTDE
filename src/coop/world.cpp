@@ -2576,117 +2576,6 @@ int slot_light_bits(uint32_t chr) {
     return 0;
 }
 
-// The light's row is the lantern id of the floor the character stands on, with the map's area: (area << 8) | id, from
-// the floor's collision part (0xDF9A01 -> 0xDD69F0 -> 0x42E430). The slot reads it once, when it makes its light
-// (0xD0D830 at 0xDF9B64), and the light keeps that row until the character is no longer drawn (0xDF9D29 deletes it
-// then). A copy whose light was made out in the open kept the open sky's wide light in a tunnel: the invader by the
-// bonfire at the bottom of Blighttown lit far more of it than the host's own light there (2026-11-30). For the other
-// players' lights (the ones we give), the light is made again from the floor under them when that row changes: deleted
-// as 0xDF9D2D does, and the slot makes it anew in the same update.
-constexpr uint32_t kLightMan = 0x0137D938;
-constexpr uint32_t kLightDelete = 0x00D0D6F0;  // eax = light manager, ecx = light index
-constexpr uint32_t kSfxRelease = 0x00547820;   // esi = an effect holder of the slot (+0x18, +0x30, +0x48)
-struct LightRow {
-    int made = -1;      // the row the light was made with (as first seen made)
-    int pending = -1;   // a different row under them now, since `since`
-    double since = 0;
-};
-std::map<uint32_t, LightRow> g_light_rows;     // other players' characters -> their light's rows
-volatile bool g_light_rows_on = true;          // diagnostics (`plights rows 0|1`): the A/B of follow_lantern_row
-constexpr double kRowHold = 0.5;               // a new row stands this long first (a seam between two floors)
-int g_light_remade = 0;
-
-int lantern_row(uint32_t chr) {
-    uint32_t floor = 0, base = 0, count = 0, list = 0, part = 0, info = 0, idx = 0;
-    uint8_t area = 0, lantern = 0;
-    if (!read32(chr + 0x29C, &floor) || !floor || !read32(floor + 8, &base) || !base || !read32(floor + 12, &idx) ||
-        !read8(floor + 14, &area)) {
-        return -1;
-    }
-    const int i = static_cast<int16_t>(idx & 0xFFFF);
-    if (i < 0 || !read32(base + 0x180, &count) || i >= static_cast<int>(count) || !read32(base + 0x188, &list) ||
-        !read32(list + i * 4, &part) || !part || !read32(part + 0x58, &info) || !info || !read8(info + 0xC, &lantern)) {
-        return -1;
-    }
-    if (static_cast<int8_t>(area) < 0 || static_cast<int8_t>(lantern) < 0) return -1;
-    return ((area & 0x7F) << 8) | lantern;
-}
-
-uint32_t lantern_slot(uint32_t chr) {
-    uint32_t node = 0;
-    if (!chr || !read32(chr + 0x2B8, &node)) return 0;
-    for (int guard = 0; node && guard < 64; ++guard) {
-        uint32_t key = 0;
-        if (!read32(node + 4, &key)) return 0;
-        if ((key & 0xFFFF) == 0 && ((key >> 16) & 0x3FFF) == 12 && ((key >> 16) & 0x4000)) return node;
-        if (!read32(node + 8, &node)) return 0;
-    }
-    return 0;
-}
-
-bool delete_slot_light(uint32_t slot, uint32_t index) {
-    uint32_t lm = 0;
-    if (!read32(kLightMan, &lm) || !lm) return false;
-    const uint32_t s1 = slot + 0x18, s2 = slot + 0x30, s3 = slot + 0x48;
-    __try {
-        *ptr<uint16_t>(slot + 0x10) = static_cast<uint16_t>(*ptr<uint16_t>(slot + 0x10) & 0xFFFD);
-        __asm {
-            mov ecx, index
-            mov eax, lm
-            mov edx, kLightDelete
-            call edx
-            mov esi, s1
-            mov edx, kSfxRelease
-            call edx
-            mov esi, s2
-            mov edx, kSfxRelease
-            call edx
-            mov esi, s3
-            mov edx, kSfxRelease
-            call edx
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-// Called for another player's character right after its slot was refreshed (before the slot's update makes or keeps
-// the light this frame).
-void follow_lantern_row(uint32_t chr) {
-    if (!g_light_rows_on) {
-        g_light_rows.clear();
-        return;
-    }
-    if (g_light_rows.size() > 64) g_light_rows.clear();  // characters long gone
-    const uint32_t slot = lantern_slot(chr);
-    uint32_t flags = 0, index = 0;
-    if (!slot || !read32(slot + 0x10, &flags) || !(flags & 2) || !read32(slot + 0x14, &index) || index > 0x1FF) {
-        g_light_rows.erase(chr);  // no light made (yet): the next one is made from the floor of its time
-        return;
-    }
-    const int row = lantern_row(chr);
-    if (row < 0) return;
-    LightRow& r = g_light_rows[chr];
-    if (r.made < 0) r.made = row;
-    if (r.made == row) {
-        r.pending = -1;
-        return;
-    }
-    if (r.pending != row) {
-        r.pending = row;
-        r.since = now();
-        return;
-    }
-    if (now() - r.since < kRowHold) return;
-    const int was = r.made;
-    g_light_rows.erase(chr);
-    if (delete_slot_light(slot, index) && ++g_light_remade <= 20) {
-        LOG_INFO("[coop] Another player's light made again for the floor under them (character %08X: lantern row %04X "
-                 "-> %04X)", chr, was, row);
-    }
-}
-
 // Another player's character is drawn as a phantom (PhantomLights).
 bool drawn_as_phantom(uint32_t chr) {
     if (rules::chr_look(chr) != rules::kLookGame) return true;
@@ -2714,7 +2603,7 @@ void __stdcall hk_chr_light(uint32_t chr) {
     // A player under Chameleon (SpEffect 1500, sorcery 3550) is an object in the world: no light of ours gives them away,
     // the plain one or one they report. Left unrefreshed, the slot and its light go in the attachment update that
     // follows (as when a reported light ends). The user, 2026-11-30.
-    if (bits >= 0 && chr != game::player() && find_effect(chr, kChameleonLight, nullptr) != 0) bits = -1;
+    if (bits >= 0 && chr != game::player() && settled() && find_effect(chr, kChameleonLight, nullptr) != 0) bits = -1;
     uint32_t vt = 0;
     if (bits < 0 || !read32(chr + 0x2B4, &vt) || vt != kChrAttachSysVtable) return;
     const uint32_t sys = chr + 0x2B4;
@@ -2730,9 +2619,32 @@ void __stdcall hk_chr_light(uint32_t chr) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (it != g_light_want.end()) g_light_want.erase(chr);
-        return;
     }
-    follow_lantern_row(chr);
+}
+
+// Our own light under Chameleon: the game sets our own slot in 0xE79770 (the call at 0xE79AEE, eax = chr+0x2B4,
+// stdcall(light, lantern)); while Chameleon is on us that call is skipped, so the slot goes with its light as the
+// others' do, and we see that nobody sees a light on us (the user, 2026-11-30).
+constexpr uint32_t kOwnLightCall = 0x00E79AEE;
+uint32_t g_set_light = kSetPlayerLight;
+
+bool __stdcall own_light_hidden(uint32_t sys) {
+    const uint32_t chr = sys - 0x2B4;
+    return settled() && chr == game::player() && find_effect(chr, kChameleonLight, nullptr) != 0;
+}
+
+__declspec(naked) void hk_own_light() {
+    __asm {
+        pushad
+        push eax
+        call own_light_hidden
+        test al, al
+        popad
+        jnz skip
+        jmp dword ptr [g_set_light]
+    skip:
+        ret 8
+    }
 }
 
 }  // namespace
@@ -2756,13 +2668,6 @@ void set_phantom_lights(bool on) {
 bool phantom_lights() { return g_phantom_lights; }
 
 long take_lights_given() { return InterlockedExchange(&g_lights_given, 0); }
-
-void set_light_rows(bool on) {
-    g_light_rows_on = on;
-    LOG_INFO("[coop] Other players' light made again when the floor's light changes (diagnostics): %s", on ? "on" : "off");
-}
-
-bool light_rows() { return g_light_rows_on; }
 
 void set_lights_everyone(bool on) {
     g_lights_everyone = on;
@@ -3128,6 +3033,9 @@ bool install() {
     }
     if (!redirect_call(kLightCall, kChrLight, reinterpret_cast<void*>(&hk_chr_light))) {
         LOG_ERROR("[coop] Shared light: the character update's light call did not match this build (not shared)");
+    }
+    if (!redirect_call(kOwnLightCall, kSetPlayerLight, reinterpret_cast<void*>(&hk_own_light))) {
+        LOG_ERROR("[coop] Chameleon: our own light call did not match this build (our light stays under Chameleon)");
     }
     g_homeward_hooked = redirect_call(kHomewardStateCall, kHomewardWarp, reinterpret_cast<void*>(&hk_homeward_state));
     if (!g_homeward_hooked) {

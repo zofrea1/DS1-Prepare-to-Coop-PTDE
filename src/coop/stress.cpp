@@ -596,14 +596,6 @@ bool remote(const char* line, char* reply, size_t size) {
             last = now;
             return true;
         }
-        if (std::strcmp(what, "rows") == 0) {
-            // plights rows 0|1: other players' light made again when the floor's light under them changes (off / on)
-            int on = 1;
-            sscanf_s(line, "%*s %*s %d", &on);
-            world::set_light_rows(on != 0);
-            std::snprintf(reply, size, "plights rows %s", world::light_rows() ? "on" : "off");
-            return true;
-        }
         const bool all = std::strcmp(what, "all") == 0;
         world::set_player_lights(all || what[0] == '1');
         world::set_lights_everyone(all);

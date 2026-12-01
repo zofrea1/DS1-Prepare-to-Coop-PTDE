@@ -313,7 +313,10 @@ struct Stuck {
     bool told = false;
 };
 Stuck g_stuck[kSlots];
-constexpr double kStuckFor = 3.0;
+// The game itself completes a joiner's record about 4 s into the join (when the joiner stands in the world: a member
+// answers a request only at its join step 4, 0xD31EA0). 3 s raced that on every join (2026-11-30 rc28 test); the stuck
+// record of the invisible host never completed at all.
+constexpr double kStuckFor = 15.0;
 constexpr double kAskEvery = 4.0;
 constexpr int kMaxAsks = 15;
 

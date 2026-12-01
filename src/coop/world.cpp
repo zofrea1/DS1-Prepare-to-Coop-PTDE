@@ -2540,6 +2540,7 @@ constexpr uint32_t kChrLight = 0x00E79770;
 constexpr uint32_t kSetPlayerLight = 0x00E05760;
 constexpr uint32_t kChrAttachSysVtable = 0x0118FD28;
 constexpr int kLightOn = 0x08, kLanternOn = 0x10;
+constexpr int kChameleonLight = 1500;  // SpEffect of Chameleon on its caster (session.cpp kChameleonEffect)
 std::map<uint32_t, int> g_light_want;  // other players' characters -> slot bits to keep refreshed
 double g_light_heard = 0;              // last share_lights; older than 2 s, the list is dropped
 // PlayerLights: every other player's character keeps the plain light all the time, as ours does (the slot with both
@@ -2591,6 +2592,7 @@ struct LightRow {
     double since = 0;
 };
 std::map<uint32_t, LightRow> g_light_rows;     // other players' characters -> their light's rows
+volatile bool g_light_rows_on = true;          // diagnostics (`plights rows 0|1`): the A/B of follow_lantern_row
 constexpr double kRowHold = 0.5;               // a new row stands this long first (a seam between two floors)
 int g_light_remade = 0;
 
@@ -2652,6 +2654,10 @@ bool delete_slot_light(uint32_t slot, uint32_t index) {
 // Called for another player's character right after its slot was refreshed (before the slot's update makes or keeps
 // the light this frame).
 void follow_lantern_row(uint32_t chr) {
+    if (!g_light_rows_on) {
+        g_light_rows.clear();
+        return;
+    }
     if (g_light_rows.size() > 64) g_light_rows.clear();  // characters long gone
     const uint32_t slot = lantern_slot(chr);
     uint32_t flags = 0, index = 0;
@@ -2705,6 +2711,10 @@ void __stdcall hk_chr_light(uint32_t chr) {
                 (drawn_as_phantom(chr) ? g_phantom_lights : g_player_lights))) {
         bits = 0;
     }
+    // A player under Chameleon (SpEffect 1500, sorcery 3550) is an object in the world: no light of ours gives them away,
+    // the plain one or one they report. Left unrefreshed, the slot and its light go in the attachment update that
+    // follows (as when a reported light ends). The user, 2026-11-30.
+    if (bits >= 0 && chr != game::player() && find_effect(chr, kChameleonLight, nullptr) != 0) bits = -1;
     uint32_t vt = 0;
     if (bits < 0 || !read32(chr + 0x2B4, &vt) || vt != kChrAttachSysVtable) return;
     const uint32_t sys = chr + 0x2B4;
@@ -2746,6 +2756,13 @@ void set_phantom_lights(bool on) {
 bool phantom_lights() { return g_phantom_lights; }
 
 long take_lights_given() { return InterlockedExchange(&g_lights_given, 0); }
+
+void set_light_rows(bool on) {
+    g_light_rows_on = on;
+    LOG_INFO("[coop] Other players' light made again when the floor's light changes (diagnostics): %s", on ? "on" : "off");
+}
+
+bool light_rows() { return g_light_rows_on; }
 
 void set_lights_everyone(bool on) {
     g_lights_everyone = on;

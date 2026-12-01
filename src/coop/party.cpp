@@ -498,6 +498,19 @@ void tick(bool active, PeerState (*peer)(uint32_t chr, const std::wstring& name,
     const std::vector<Node> nodes = slot_nodes();
     ask_stuck(nodes);
     const std::vector<Remote> list = remotes();
+    // A slot with no player record (its player left) starts over: the same player back with another character can get
+    // the same address, and the old record's death counts then made it a dead copy to rebuild. On 2026-11-30 damn_vix
+    // left as "mr" and came back 24 s later as "Zofrea" at 0CADE700 again: "still in use by the party: not rebuilt"
+    // ten times in 2.5 s (held off only because the party was reading the character).
+    {
+        bool present[kSlots] = {};
+        for (const Remote& r : list) {
+            if (r.slot >= 0 && r.slot < kSlots) present[r.slot] = true;
+        }
+        for (int s = 0; s < kSlots; ++s) {
+            if (!present[s]) g_made[s] = Made{};
+        }
+    }
     for (const Remote& r : list) {
         if (!r.data_ready || r.slot < 0 || r.slot >= remote_slots()) continue;
         if (now() - g_queued_at[r.slot] < kRequestGap) continue;

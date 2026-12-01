@@ -2627,10 +2627,11 @@ void __stdcall hk_chr_light(uint32_t chr) {
 // others' do, and we see that nobody sees a light on us (the user, 2026-11-30).
 constexpr uint32_t kOwnLightCall = 0x00E79AEE;
 uint32_t g_set_light = kSetPlayerLight;
+volatile bool g_own_chameleon = true;  // diagnostics (`plights own 0|1`): the A/B against the game's own rule
 
 bool __stdcall own_light_hidden(uint32_t sys) {
     const uint32_t chr = sys - 0x2B4;
-    return settled() && chr == game::player() && find_effect(chr, kChameleonLight, nullptr) != 0;
+    return g_own_chameleon && settled() && chr == game::player() && find_effect(chr, kChameleonLight, nullptr) != 0;
 }
 
 __declspec(naked) void hk_own_light() {
@@ -2668,6 +2669,13 @@ void set_phantom_lights(bool on) {
 bool phantom_lights() { return g_phantom_lights; }
 
 long take_lights_given() { return InterlockedExchange(&g_lights_given, 0); }
+
+void set_own_chameleon_light(bool on) {
+    g_own_chameleon = on;
+    LOG_INFO("[coop] Our own light out under Chameleon (diagnostics): %s", on ? "on" : "off (the game's own)");
+}
+
+bool own_chameleon_light() { return g_own_chameleon; }
 
 void set_lights_everyone(bool on) {
     g_lights_everyone = on;

@@ -167,6 +167,9 @@ void set_phantom_lights(bool on);
 bool phantom_lights();
 // Diagnostics: the plain light on every character but ours (stress test of the light's cost).
 void set_lights_everyone(bool on);
+// Diagnostics (`plights own 0|1`): our own light put out under Chameleon (on) or left to the game (off).
+void set_own_chameleon_light(bool on);
+bool own_chameleon_light();
 // Diagnostics: lights refreshed on other characters since the last call.
 long take_lights_given();
 

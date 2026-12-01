@@ -596,6 +596,14 @@ bool remote(const char* line, char* reply, size_t size) {
             last = now;
             return true;
         }
+        if (std::strcmp(what, "own") == 0) {
+            // plights own 0|1: our own light put out under Chameleon by us (1) or left to the game (0)
+            int on = 1;
+            sscanf_s(line, "%*s %*s %d", &on);
+            world::set_own_chameleon_light(on != 0);
+            std::snprintf(reply, size, "plights own %s", world::own_chameleon_light() ? "on" : "off");
+            return true;
+        }
         const bool all = std::strcmp(what, "all") == 0;
         world::set_player_lights(all || what[0] == '1');
         world::set_lights_everyone(all);

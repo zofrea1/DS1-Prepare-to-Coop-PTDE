@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -91,6 +92,7 @@ const uint8_t kTableHead[] = {0x0F, 0xB6, 0x91};
 const uint8_t kTableJump[] = {0xFF, 0x24, 0x95};
 
 constexpr DWORD kHoldMs = 15000;        // a frame for a member not in the session yet waits this long
+constexpr DWORD kJoinHoldMs = 60000;    // the same for the frames of the Remastered host our game joins
 constexpr DWORD kSwallowAfterMs = 30000;  // native traffic to a peer that left still ends at Steam this long
 constexpr size_t kInMax = 4096;
 
@@ -108,6 +110,7 @@ struct In {
     uint64_t from;
     DWORD at;
     std::vector<uint8_t> frame;  // [type][size][payload], plaintext
+    bool keep = false;           // sent reliable, or one of the join's types: the last dropped when the queue is full
 };
 
 SRWLOCK g_lock = SRWLOCK_INIT;
@@ -336,7 +339,13 @@ uint32_t member_of(uint32_t sess, uint64_t id) {
     return 0;
 }
 
-// At the entry of the receive poll (game thread): every held frame whose member is in the session.
+bool synthetic_host(uint64_t id);
+
+// At the entry of the receive poll (game thread): every held frame whose member is in the session. A member comes
+// into the session's list (sess+0xFC, 0xD29AB7: the records in state 2) only once our game hosts or has joined
+// (state 3 / 6), so the frames of the Remastered host our game joins wait for the whole join (PTC gives it 12 s),
+// not the usual 15 s from their arrival: the host sends them as soon as it has our member, before our game's join
+// has its session properties.
 void __cdecl inject_frames(uint32_t sess) {
     if (!g_any_remastered || !sess) return;
     std::deque<In> todo;
@@ -349,7 +358,8 @@ void __cdecl inject_frames(uint32_t sess) {
     for (In& f : todo) {
         const uint32_t member = member_of(sess, f.from);
         if (!member) {
-            if (now - f.at < kHoldMs && present_remastered(f.from)) {
+            const DWORD limit = synthetic_host(f.from) ? kJoinHoldMs : kHoldMs;
+            if (now - f.at < limit && present_remastered(f.from)) {
                 keep.push_back(std::move(f));
             } else {
                 bump(kHeldDropped);
@@ -634,6 +644,9 @@ void** g_mm_copy = nullptr;
 void** g_mm_prev = nullptr;     // the vtable the game's matchmaking interface had before ours (steam.cpp's)
 
 void* mm_prev(int slot) { return g_mm_prev[slot]; }
+
+// `id` is the Remastered host whose session our game joins or is in (through the synthetic lobby).
+bool synthetic_host(uint64_t id) { return g_dummy && id && id == g_dummy_host; }
 
 uint64_t __fastcall mm_join(void* self, void* edx, uint64_t lobby) {
     if (g_dummy && lobby == g_dummy) {
@@ -1138,8 +1151,6 @@ void peer_gone(uint64_t peer) {
 
 void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8_t flags, const uint8_t* data,
                    uint32_t size) {
-    (void)sub;
-    (void)flags;
     uint32_t type = 0, body = 0;
     if (data && size >= 8) {
         std::memcpy(&type, data, 4);
@@ -1151,14 +1162,18 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
         bump(kBadIn);
         return;
     }
-    In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size)};
+    const bool join_type = type == 5 || type == 14 || type == 23 || type == 51;
+    In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size),
+         join_type || sub == 1 || (flags & protocol::kFrameReliable) != 0};
     AcquireSRWLockExclusive(&g_lock);
     // The join's own types (5 player number, 14 INFE block, 23 warp target, 51), once per peer: run xplay6 could not
     // tell whether the Remastered host's ever came.
-    const bool first =
-        (type == 5 || type == 14 || type == 23 || type == 51) && g_join_seen.insert({from, type}).second;
+    const bool first = join_type && g_join_seen.insert({from, type}).second;
     if (g_in.size() >= kInMax) {
-        g_in.pop_front();
+        // Full (a long wait for a member): the oldest frame sent unreliable goes first (a newer one of its kind
+        // follows), the join's own types and reliable frames last.
+        auto drop = std::find_if(g_in.begin(), g_in.end(), [](const In& h) { return !h.keep; });
+        g_in.erase(drop != g_in.end() ? drop : g_in.begin());
         bump(kHeldDropped);
     }
     g_in.push_back(std::move(f));

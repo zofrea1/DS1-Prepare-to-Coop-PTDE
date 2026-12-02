@@ -7566,7 +7566,14 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (g_role == Role::Host) {
                 if (!remastered_peer(from)) return;
             } else if (g_role == Role::Guest) {
-                if (!g_cross_peers.count(from)) {
+                if (!g_cross_peers.count(from) && from == g_host && g_lobby && g_cfg.cross_play) {
+                    // The host's frame before its Info or Welcome said it runs Remastered (an unreliable frame can
+                    // pass a reliable message): the frame says so. It is held until the host's member is in our
+                    // game's session (crossplay.cpp), not dropped.
+                    g_peer_game[from] = kGameRemastered;
+                    sync_cross_play_peers();
+                    if (!g_cross_peers.count(from)) return;
+                } else if (!g_cross_peers.count(from)) {
                     // Another guest's first frame: its game joined ours (the host's game is its Welcome's).
                     if (from == g_host || !g_lobby) return;
                     const std::vector<uint64_t> members = steam::lobby_members(g_lobby);

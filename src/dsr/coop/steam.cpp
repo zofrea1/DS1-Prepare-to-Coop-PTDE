@@ -27,6 +27,7 @@
 #include "startlog.h"
 #include "steamguard.h"  // SteamPauseGuard (Remastered: the co-op's own, D52)
 #include "steam_abi.h"
+#include "../../shared/protocol.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -890,6 +891,9 @@ void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>&
                          std::function<void(std::vector<uint64_t>)> done) {
     Bypass bypass;
     if (!g_mm) return done({});
+    // Remastered (D3): only Remastered worlds until joins across the games exist (PTDE's lobbies share app 480).
+    g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
+                                          k_ELobbyComparisonEqual);
     for (const auto& kv : equal) {
         g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
     }

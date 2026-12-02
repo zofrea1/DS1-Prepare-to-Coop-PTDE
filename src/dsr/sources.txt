@@ -1,0 +1,54 @@
+# Prepare to Co-op's Remastered sources, relative to the repository root. build_dsr.bat compiles these together with
+# the Remastered FPS Unlock's (fps-unlock\src\dsr\sources.txt) into one dinput8.dll; their objects go to a folder of
+# their own, so a name may repeat one of the FPS Unlock's (coop\overlay.cpp does).
+#
+# A file listed here that does not exist yet is replaced by its stub: src\dsr\coop\stubs\<name>.cpp for a
+# src\dsr\coop\ file, src\dsr\stubs\<name>.cpp for a src\dsr\ one. Porting a PTDE file = adding the real file and
+# deleting its stub (nothing to change here). A new file with no PTDE twin is added to this list.
+# src\dsr\coop\hook.cpp and third_party\safetyhook\safetyhook.cpp (C++23) and third_party\zydis\Zydis.c (C) are
+# compiled apart by build_dsr.bat and are not listed.
+src\dsr\extension.cpp
+src\dsr\config.cpp
+src\dsr\title.cpp
+src\dsr\coop\arxan.cpp
+src\dsr\coop\cutoff.cpp
+src\dsr\coop\startlog.cpp
+src\dsr\coop\coop.cpp
+src\dsr\coop\game.cpp
+src\dsr\coop\steam.cpp
+src\dsr\coop\session.cpp
+src\dsr\coop\rules.cpp
+src\dsr\coop\text.cpp
+src\dsr\coop\items.cpp
+src\dsr\coop\world.cpp
+src\dsr\coop\spectate.cpp
+src\dsr\coop\overlay.cpp
+src\dsr\coop\party.cpp
+src\dsr\coop\motion.cpp
+src\dsr\coop\deadlist.cpp
+src\dsr\coop\drops.cpp
+src\dsr\coop\talk.cpp
+src\dsr\coop\deathtext.cpp
+src\dsr\coop\summons.cpp
+src\dsr\coop\netrate.cpp
+src\dsr\coop\players.cpp
+src\dsr\coop\partylist.cpp
+src\dsr\coop\updates.cpp
+src\dsr\coop\itemshare.cpp
+src\dsr\coop\crterror.cpp
+src\dsr\coop\knell.cpp
+src\dsr\coop\logupload.cpp
+src\dsr\coop\vanillamp.cpp
+src\dsr\coop\netlog.cpp
+src\dsr\coop\bells.cpp
+src\dsr\coop\vagrants.cpp
+src\dsr\coop\achievements.cpp
+src\dsr\coop\jolly.cpp
+src\dsr\coop\indict.cpp
+src\dsr\coop\covenant.cpp
+src\dsr\coop\netsafe.cpp
+src\dsr\coop\visible.cpp
+src\dsr\coop\farenemies.cpp
+src\dsr\coop\stress.cpp
+src\dsr\coop\handout.cpp
+src\dsr\coop\aimsync.cpp

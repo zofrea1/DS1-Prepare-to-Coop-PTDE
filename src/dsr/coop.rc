@@ -1,0 +1,36 @@
+// Resources of Prepare to Co-op's Remastered dinput8.dll. build_dsr.bat compiles this from the repository root.
+// The PTDE build's src\coop.rc also holds the title movie (src\title.cpp); the Remastered title is not ported yet.
+#include <winver.h>
+#include "version.h"
+#include "ptc_build.h"  // build\dsr\obj: PTC_VERSION_NUMS from version.h, PTC_COMMIT
+#include "fpsu_version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PTC_VERSION_NUMS
+PRODUCTVERSION PTC_VERSION_NUMS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "zofrea1"
+            VALUE "FileDescription", "Prepare to Co-op Edition with the DS1 FPS Unlock " FPSU_DSR_VERSION_STR " for Dark Souls: Remastered (loads as dinput8.dll)"
+            VALUE "FileVersion", PREPARE_TO_COOP_VERSION
+            VALUE "InternalName", "Prepare-to-Coop-Remastered"
+            VALUE "LegalCopyright", "Copyright (C) 2026 zofrea1. GPL-3.0-or-later."
+            VALUE "OriginalFilename", "dinput8.dll"
+            VALUE "ProductName", "Prepare to Co-op Edition (Remastered)"
+            VALUE "ProductVersion", PREPARE_TO_COOP_VERSION
+            VALUE "Comments", "Open source: https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

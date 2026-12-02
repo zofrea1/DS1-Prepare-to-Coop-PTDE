@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-// Sessions of more than the game's four players (MaxPlayers, players.cpp).
+// Sessions of more than the game's six players (MaxPlayers, players.cpp; PTDE's four).
 
 namespace coop::players {
 
@@ -13,16 +13,16 @@ constexpr int kMaxPlayers = 64;
 // eight NPC phantoms).
 constexpr int kMaxBars = 71;
 
-// From DllMain, before the game makes its managers: room for `max_players` (4 .. kMaxPlayers) in a session. False
-// when this build of the game differs (sessions keep four).
+// From dearxan's callback, before the game makes its managers: room for `max_players` (6 .. kMaxPlayers) in a
+// session. False when this build of the game differs (sessions keep six).
 bool install_early(int max_players);
-// The players a session can hold (4 unless install_early widened the game).
+// The players a session can hold (6 unless install_early widened the game).
 int max_players();
 // The floating health bars are fed by bar_list (more players); bar_chr: the character of bar `slot`
 // (0 .. kMaxBars - 1), 0 none.
 bool bars_fed();
 uintptr_t bar_chr(int slot);
-// The bars' records (0x20 bytes each: the game's seven at MenuMan+0x8F4, or ours once moved for more bars): the
+// The bars' records (0x28 bytes each: the game's seven at MenuMan+0x908, or ours once moved for more bars): the
 // record of bar `slot`, and the bar of a record's address (-1 none).
 uintptr_t bar_record(int slot);
 int bar_slot(uintptr_t rec);

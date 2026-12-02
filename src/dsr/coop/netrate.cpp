@@ -28,18 +28,25 @@ static const uint8_t kReloadOperand[5] = {0x86, 0x38, 0x02, 0x00, 0x00};  // [rs
 constexpr int32_t kUnit = 65536;
 constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames (PTDE 30)
 
-// PTDE's receiving side (all from src/coop/netrate.cpp) has its Remastered twins (2026-12-02, map-sess.md 1f), not
-// ported yet:
-//  * NetworkManipulator (vtable 0x132ECB0) update 0x3953F0 (slot 8, PTDE 0xE1F950): it pops every update that came
-//    (0x504510, PTDE 0xD30140 at 0xE1F989) and decodes each (0x395950, PTDE 0xE1EDC0) against the gap +0x2DC (PTDE
-//    +0x2BC), zeroed after each. The decode is in floats now: the jump test (distance / gap > 20.0f at 0x12C1F8C, gap
-//    0..2 s; PTDE 0xE1F370), the cover (gap x 1.2f at 0x1326BC8; PTDE 0xE1F3A1), the turn (a tenth a 60 FPS frame,
-//    1 / {10,10,10,10} at 0x132EE80; PTDE a fifth at 0xE1F83C / 0xE1F8CB);
-//  * NetAIManipulator (vtable 0x132E9F0) update 0x394440 (PTDE 0xE21DD0), its decode 0x3948E0 (PTDE 0xE21270: the
-//    jump test, the cover x 1.1f at 0x132EBB8; PTDE 0xE2162B / 0xE21663), its move 0x3917B0 (slot 38, PTDE 0xE20C50:
-//    the walk/run factor, PTDE 0xE20E92);
-//  * the send test's floor (PTDE 0xE1DDE4; the FPS Unlock's dec at 0x3976FE is a call to its own stub), the enemies'
-//    round and hand-out periods (PTDE WorldChrMan+0x2B4 table): not mapped.
+// PTDE's receiving side (all from src/coop/netrate.cpp) has its Remastered twins, pinned (2026-12-02, map-sess.md 1f),
+// not ported yet:
+//  * NetworkManipulator (vtable 0x132ECB0) update 0x3953F0 (slot 8, PTDE 0xE1F950): `while (0x504510(queue))` at
+//    0x395457 pops every update that came (PTDE pop call 0xE1F989 -> 0xD30140) and decodes each (0x395950, PTDE
+//    0xE1EDC0; rdi = manipulator) against the gap +0x2DC (PTDE +0x2BC), zeroed after each. In floats now:
+//    - the jump test 0x395C8F `divss xmm1, xmm0 ; comiss xmm1, [20.0f]` (xmm1 the distance, xmm0 the gap; gap 0..2 s
+//      at 0x395C9C / 0x395CA1; PTDE 0xE1F370),
+//    - the cover 0x395CB1 `mulss xmm0, [1.2f]` (xmm0 the gap; PTDE 0xE1F3A1),
+//    - the turn 0x395D56 `movaps xmm0, [1.0] ; divps xmm0, [10.0]` into `mulps xmm4, xmm0` -> +0x2B0 (a tenth a
+//      60 FPS frame; PTDE a fifth at 0xE1F83C / 0xE1F8CB);
+//  * NetAIManipulator (vtable 0x132E9F0) update 0x394440 (slot 8, PTDE 0xE21DD0), its decode 0x3948E0 (PTDE 0xE21270;
+//    rbx = manipulator, gap +0x288 as on PTDE): the jump test 0x394A72 `divss xmm1, xmm0 ; comiss xmm1, [rbx+80h]`
+//    (networkWarpDist +0x80 as on PTDE; PTDE 0xE2162B), the cover 0x394A94 `mulss xmm0, [1.1f]` (PTDE 0xE21663);
+//    its move 0x394800 (slot 40, PTDE 0xE20C50 slot 38): the walk/run factor 0x394845 `mulss xmm1, [60.0f]` (step
+//    x 60 < 2.5 -> stick 0.5; PTDE 0xE20E92 `mulsd [30.0]`);
+//  * the enemy table ([WorldChrMan] + 0x528, PTDE +0x2B4; per frame 0x351800, PTDE 0xE57850): hand-out gap +0x328 /
+//    countdown +0x32C (PTDE +0x19C / +0x1A0, reloaded at 0x351A0D), report +0x330 / +0x334 (PTDE +0x1A4 / +0x1A8);
+//    the round (PTDE +0x1BC / +0x1C4 / +0x1CC, type-3 send 0x352900 = PTDE 0xE56BC0) not pinned;
+//  * the send test's floor (PTDE 0xE1DDE4): the FPS Unlock's dec at 0x3976FE is a call to its own stub.
 // Above the game's own rate those make the copies smooth; without them a faster rate makes them jump from update to
 // update (the 2026-10-25 reports on PTDE). So until they are ported the rate stays the game's own (vanilla: nothing is
 // missing at it): tick() writes a rate above it only once receive_ready().

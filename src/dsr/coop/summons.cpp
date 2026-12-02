@@ -257,7 +257,7 @@ bool entry_waits(uint32_t state, uint32_t handle) {
 
 // At kUpdateState (a mid-hook; PTDE a call in place of `mov eax,[ebp] ; dec eax ; cmp eax,5`): rdi = the entry,
 // edx = its handle. Waiting goes on with the next entry; otherwise the state switch runs as it was.
-const uint8_t kUpdateStateBytes[6] = {0x8B, 0x4F, 0x08, 0x83, 0xE9, 0x01};  // mov ecx,[rdi+8] ; sub ecx,1
+static const uint8_t kUpdateStateBytes[6] = {0x8B, 0x4F, 0x08, 0x83, 0xE9, 0x01};  // mov ecx,[rdi+8] ; sub ecx,1
 void hk_update_state(Regs& r) {
     uint32_t state = 0;
     if (!read32(r.rdi + 8, &state)) return;
@@ -439,7 +439,7 @@ uint32_t our_handle(uint32_t host_handle) {
 // At kRecvMake (a mid-hook on the call; PTDE redirected it): edx = the host's handle, r8d = type, r9d = kind,
 // rcx = WorldChrMan. The call is made here with our handle; with no character the packet is dropped and the loop
 // goes on (the game reads the character unchecked after the call).
-const uint8_t kRecvMakeBytes[5] = {0xE8, 0xA8, 0x4B, 0x0E, 0x00};  // call 0x371990
+static const uint8_t kRecvMakeBytes[5] = {0xE8, 0xA8, 0x4B, 0x0E, 0x00};  // call 0x371990
 void hk_recv_make(Regs& r) {
     const uint32_t h = our_handle(static_cast<uint32_t>(r.rdx));
     uintptr_t chr = 0;

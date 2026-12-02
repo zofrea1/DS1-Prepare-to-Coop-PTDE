@@ -29,9 +29,25 @@ struct Settings {
 void install(const Settings& s);
 // Every frame on the game thread: the hand-offs before a return to the title or a close, the test requests.
 void tick();
-// How many vagrants this game holds (-1 when its list is not there), and how many linked games it can pass them to.
+// How many vagrants this game holds (-1 when its list is not there), and how many linked games it can pass them to
+// (Remastered: -1, not known here; PTC's links are sess's, D31).
 int held();
 int targets();
+
+// The online extras (D4): Remastered hands a vagrant off by asking FromSoftware's server to relay it (kind 3); sess's
+// capture (0x0FF550) and NetExtra carry it instead, in PTDE's layout (D2). Remastered's data is the relay's payload
+// after its two bytes [3][2]: PTDE's 32 bytes (where it was lost, a vec4; the map word; the items; the counts, the
+// wander count in bits 20..29) and a word of the sender's at +0x20.
+constexpr size_t kDataSize = 0x24;
+constexpr size_t kPtdeDataSize = 0x20;
+void to_ptde(const uint8_t* data, uint8_t* ptde);
+// +0x20 is filled with our own word, as the game's own vagrants carry it ([[0x1C8B038]+0x158]).
+void from_ptde(const uint8_t* ptde, uint8_t* data);
+// Our game handed one off (Remastered's data): counted (VagrantPassOnAtQuit) and logged (NetworkEventLog).
+void handed_off(const uint8_t* data);
+// One a linked game handed to us (PTDE's layout): tested and added as the game's push handler does (0x7AF730: 0x7AF7A0,
+// then 0x7AC9B0 from another game). False when the game turned it down.
+bool received(const uint8_t* ptde);
 // Test (RemoteControl "vagrant"): on the next frame, a vagrant at our feet as if another game had passed it on, for
 // map index `map_index` (the number the map load's check is given; -1: the last one checked), with wander count
 // `wanders`; `humanity`: the game's humanity vagrant (goods 350) instead of an item (Prism Stone, or `item` when not 0:

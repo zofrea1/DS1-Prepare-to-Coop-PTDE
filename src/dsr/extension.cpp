@@ -17,6 +17,8 @@
 #include "extension.h"
 
 #include "config.h"
+#include "fpsu_buildcfg.h"
+#include "remote.h"
 #include "coop/arxan.h"
 #include "coop/coop.h"
 #include "coop/cutoff.h"
@@ -28,7 +30,10 @@
 #include "version.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -46,6 +51,37 @@ void load(HMODULE dll) {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(dll, path, MAX_PATH);
     g_config = coop_config_load(path);
+}
+
+// Diagnostics (RemoteControl): "coopbox notice|panel|prompt [TEXT]" shows TEXT ('|' starts a new line) in the co-op's
+// box, for checking the overlay's slots 4-6 without the feature that fills the box; no TEXT hides it.
+bool remote_command(const char* line, char* reply, size_t size) {
+    if (std::strncmp(line, "coopbox ", 8) != 0) return false;
+    std::string rest = line + 8;
+    const size_t space = rest.find(' ');
+    const std::string which = rest.substr(0, space);
+    const std::string text = space == std::string::npos ? std::string() : rest.substr(space + 1);
+    std::vector<std::wstring> lines;
+    size_t at = 0;
+    while (!text.empty() && at <= text.size()) {
+        const size_t bar = text.find('|', at);
+        const std::string part = text.substr(at, bar == std::string::npos ? std::string::npos : bar - at);
+        lines.emplace_back(part.begin(), part.end());
+        if (bar == std::string::npos) break;
+        at = bar + 1;
+    }
+    if (which == "notice") {
+        coop::overlay::set_notice(lines);
+    } else if (which == "panel") {
+        coop::overlay::set_lines(lines);
+    } else if (which == "prompt") {
+        coop::overlay::set_prompt(lines);
+    } else {
+        std::snprintf(reply, size, "coopbox: notice, panel or prompt");
+        return true;
+    }
+    std::snprintf(reply, size, "coopbox %s: %zu line(s)", which.c_str(), lines.size());
+    return true;
 }
 
 void refuse(const std::string& why) {
@@ -121,6 +157,7 @@ void start(HMODULE dll) {
     CoopConfig run = g_config;
     run.enabled = g_coop_on;
     coop_install(run);
+    if (FPSU_DIAGNOSTICS && g_coop_on) remote_set_extension(&remote_command);
     title_install(g_coop_on);
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(dll, path, MAX_PATH);

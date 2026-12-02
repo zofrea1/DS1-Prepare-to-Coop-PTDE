@@ -15,15 +15,15 @@
 // A texture is recognized by its size, level count, BC3 format and a hash of its first level (FNV-1a 64 over 8-byte
 // words), and its initial data gets a patch laid over it: per level a rectangle of 4 x 4 blocks with KEEP / COPY /
 // FILL runs (tools/bc3patch.py, which also writes the .inc files from the game's own textures):
-//   Title (menu/ENGLISH/menu_local; menu/menu_0's NETWORK TEST VER. variant): "PREPARE TO CO-OP EDITION" in place of
-//     "REMASTERED" (D20; tools/build_title_dsr.py, title_logo.inc);
+//   Title (menu/<language>/menu_local, the same picture in every language; menu/menu_0's NETWORK TEST VER. variant):
+//     "PREPARE TO CO-OP EDITION" in place of "REMASTERED" (D20, D73; tools/build_title_dsr.py, title_logo.inc);
 //   Icon21 (menu/menu_3): the cells of EquIcon_2159 and 2160, the Death Knell and the Vigil Soapstone, replaced whole
 //     (D22; tools/build_icons_dsr.py, coop/icon_art.inc);
 //   Menu14 (menu/ENGLISH/menu_local): the death text's band, "YOUR TEAM DIED" (D22; tools/build_team_died_dsr.py,
 //     coop/team_died_art.inc). This one switches at run time (deathtext.cpp asks, title_death_band): the atlas is
 //     made D3D11_USAGE_DEFAULT if the game asks for anything else, the band's own blocks are kept from the initial
 //     data, and either set goes in with UpdateSubresource on the render thread.
-// Every other language's menu_local keeps its own logo and death text, as on PTDE.
+// Every other language's Menu14 is its own picture and keeps its death text, as on PTDE.
 //
 // The title movie (D21): movww/frpg_title.bik through binkw64!BinkOpen (slot RVA 0x20185BC). Its opens are counted
 // (title_entries: session.cpp ends a session at the title); the movie itself still ends on "REMASTERED", and the
@@ -62,7 +62,8 @@ struct TexturePatch {
 };
 constexpr uint32_t kKeep = 0, kCopy = 1, kFill = 2;
 
-// The logo's patches wait for the user's approval of the art (D20): without title_logo.inc the game keeps its logo.
+// The logo's patches (D20; the three word spaces alike, D73). A tree without title_logo.inc builds and keeps the game's
+// logo.
 #if __has_include("title_logo.inc")
 #include "title_logo.inc"           // kTitleLocal, kTitleMenu0
 #define PTC_TITLE_ART 1

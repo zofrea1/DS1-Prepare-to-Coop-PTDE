@@ -45,6 +45,7 @@
 #include "vagrants.h"
 #include "aimsync.h"
 #include "bells.h"
+#include "../title.h"  // title_install_early (the menu textures and the title movie)
 
 // The PTDE FPS Unlock's footik.h (FootIkPlayers) has no Remastered twin: see footik_set_players below.
 #include "settingsmenu.h"
@@ -572,6 +573,7 @@ void coop_install_early(const CoopConfig& config) {
     // The game's own network code is guarded whether co-op is on or off, before any traffic.
     coop::netsafe::install();
     if (!g_enabled) return;
+    title_install_early();  // the game's menu textures and title movie (title.cpp), before it makes its device
     patch_save_extension(g_cfg.save_extension);
     coop::crterror::install();
     // Before the game makes its session and character managers.

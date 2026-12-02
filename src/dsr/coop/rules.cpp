@@ -18,6 +18,7 @@
 #include "partylist.h"
 #include "session.h"
 #include "spectate.h"
+#include "summons.h"
 #include "text.h"
 #include "world.h"
 
@@ -3491,27 +3492,843 @@ bool host_disaster_flag(int id) {
            std::find(std::begin(kDisasterEndFlags), std::end(kDisasterEndFlags), id) != std::end(kDisasterEndFlags);
 }
 
-// ================================================================ not ported yet
-// PTDE rules.cpp lines 3202-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
-// initial values. Each moves up as its section is ported.
+// ---------------------------------------------------------------- world events run in every player's game
+// Map events (EMEVD) test the session with EcTestMultiplayState::Test (0x7E6CE0, vtable 0x13FFB80 slot 1: rcx cond,
+// xmm1 dt, r8 event; cond+0x28 kind: 0 host, 1 client, 2 multiplayer, 3 single player (4 and 5 Remastered's own,
+// kept); result in bit 0 of cond+0x10; PTDE 0xBB3130, thiscall(cond, dt, event), +0x18 and +8). The SKIP/END IF
+// variants call it directly (0x7E6BFC; PTDE 0xBB3200). The game's co-op stops most events on clients ("END IF
+// client"): only the host's game runs them and the network passes on what it can, so a guest walking alone onto the
+// Undead Burg bridge meets no Hellkite and a guest-only boss fight never starts. Remastered Seamless Co-op answers the
+// test for every event: "host" passes and "client" fails, so each player's game runs the world's events; its two
+// event lists below change the rest. The event id is FrpgEventIns+0x30 (+0x34 slot; PTDE +0x28, +0x2C).
+namespace {
+constexpr uintptr_t kMultiplayTest = 0x7E6CE0;  // PTDE 0x00BB3130
+constexpr uintptr_t kCondKind = 0x28;           // PTDE +0x18
+// FrpgEventIns, Remastered [PTDE]: +0x40 the wait it is at (the index of the instruction) [+0x34], +0x44 the wait a
+// run passed [+0x38], +0x58 "the player" of its run (10000 ours, 10001 + a remote character's slot) [+0x44].
+constexpr uintptr_t kEventWait = 0x40, kEventPassedWait = 0x44, kEventPlayer = 0x58;
+// A player character's slot (PTDE chr+0x410): "the player" of a run from that player's game is 10001 + it
+// (0x7CA59A).
+constexpr uintptr_t kChrSlot = 0x570;
+// Every multiplayer test of these events fails (they act as neither host nor client, single nor multi):
+// e.g. the crow that carries the player out of the Undead Asylum (11810150). Ids PTDE does not have are kept.
+constexpr int kEventsNoMultiplay[] = {11005844, 11015846, 11105846, 11205846, 11215846, 11305846,
+                                      11315846, 11405846, 11415846, 11505846, 11510460, 11515846,
+                                      11605846, 11600250, 11705846, 11810150};
+// These act as in single player (lifts and warps the game keeps from multiplayer, e.g. 11020301, 11600200).
+constexpr int kEventsSinglePlayer[] = {11020301, 11200005, 11200006, 11305000, 11510230, 11600200};
+}  // namespace
+// The lifts an invader may call (2.8.0). An invader's game keeps the vanilla answers (seamless_rules), and these two
+// lifts start only for "single player": an invader could ride them but never call them, and waited at Firelink's for
+// the party to send it down (the Deck, 2026-11-27). Of the lifts in the maps' scripts (an object moved between three
+// or more positions, or two with a player's area), only these two test the session: the Demon Ruins', Sen's
+// Fortress's and New Londo's other lifts test nothing, and the blades of the Darkmoon, co-op players by these rules,
+// pass these as every co-op player does. Firelink's up to the Undead Parish (m10_02, areas 1022000-1022003, flag
+// 11020302) and New Londo's up to Firelink (m16_00, flag 11600201); each has its other end in another map.
+// An invader's run of a map event never reaches the co-op games (an invader's game is a client to them; cov20's test:
+// the lift went in the invader's game alone). So a co-op game calls it for the invader: one co-op game standing in
+// either of the lift's maps (session.cpp picks it: the host there, else the guest of the lowest id) passes the lift's
+// "player in the call area" tests (EcTestRegionSide) for an invader standing in that area too, and its run reaches
+// every game, the invader's included, as the co-op players' runs of a lift always did. An invader's own game calls the
+// lift itself only while no co-op player is in either map (nobody whose lift could disagree with its own).
+// Anor Londo's lift by the first bonfire (event 11510220, object 1511050, area 1512350; m15_01) tests no session:
+// "the player" stepping onto it plays its ride down once, and the event's flag keeps it down. An invader's own run of
+// it already reaches a co-op game in the same map (hk_event_sync takes any remote player's run there: the two-PC test
+// of 2026-11-27 22:08, an invader first on it in a fresh world, the host took "a run from player 10003" and its lift
+// went down too). Listed here as well, so that a co-op game also calls it for an invader standing on it whose run it
+// did not take; the copy that has run already lets the other pass (a one-time event).
+const InvaderLift kInvaderLifts[3] = {{11020301, 0x0A020000, 0x0A010000},
+                                      {11600200, 0x10000000, 0x0A020000},
+                                      {11510220, 0x0F010000, 0x0F010000}};
+// The levers that call New Londo's lift (11600200's "IF ObjAct Executed": Firelink's 11020202, New Londo's 11600203).
+// That test (EcTestObjActExecuted, vtable 0x13FFD58, slot 1 = 0x7E7460, rcx cond; +0x28 the ObjAct id; PTDE vtable
+// 0x11DE238, slot 1 = 0xBB2D80, +0x18) passes the frame our own player executes it: the Lua event system's +0x390
+// holds the id and +0x38C is 0 (0x491830; PTDE [0x137D790]+0x230 / +0x22C). Another player's pull never goes
+// through there: an invader pulled Firelink's lever in a host's world (the user's Deck, 2026-11-27), the lever was
+// used up in the host's game, and its lift event never saw it ("The contraption does not move" for the invader, the
+// lever dead for the host). So an invader's game tells the session when its player pulls one (session.cpp
+// kLiftLever), and the co-op game that calls the lift for the invaders passes the lever's test once, as if its own
+// player had pulled it.
+const InvaderLever kInvaderLevers[2] = {{11020202, 11600200}, {11600203, 11600200}};
+namespace {
+constexpr uintptr_t kObjActRecord = 0x38C;      // in the Lua event system: +0 0 = executed by our player this frame,
+                                                // +4 the id (PTDE +0x22C / +0x230)
+constexpr uintptr_t kObjActTestVtable = 0x13FFD58;  // PTDE 0x011DE238
+constexpr uintptr_t kObjActTest = 0x7E7460;         // PTDE 0x00BB2D80
+using CondTestFn = void (*)(uint8_t* cond, float dt, uint8_t* event);
+}  // namespace
+std::map<int, double> g_lever_pending;  // ObjAct id -> when an invader pulled it (the co-op game that calls the lift)
+std::set<int> g_invader_lift_ours;      // the lifts this co-op game calls for the invaders
+
+namespace {
+const InvaderLift* invader_lift(int id) {
+    for (const InvaderLift& l : kInvaderLifts) {
+        if (l.event == id) return &l;
+    }
+    return nullptr;
+}
+
+bool in_lift_maps(const InvaderLift& l, int map) {
+    const uint32_t m = static_cast<uint32_t>(map) & 0xFFFF0000u;
+    return map != -1 && (m == l.map || m == l.other_map);
+}
+
+// A co-op player of the session stands in either of the lift's maps (as their game last reported it).
+bool coop_player_at_lift(const InvaderLift& l) {
+    for (const RemotePlayer& r : g_remote) {
+        if (r.known && !r.invader && in_lift_maps(l, r.map)) return true;
+    }
+    return false;
+}
+}  // namespace
+bool g_world_events = true;
+namespace {
+CondTestFn g_multiplay_orig = nullptr;
+
+template <size_t N>
+bool in_list(const int (&list)[N], int id) {
+    for (int v : list) {
+        if (v == id) return true;
+    }
+    return false;
+}
+
+int event_id_of(const uint8_t* event) {
+    uint32_t id = 0xFFFFFFFF;
+    if (event) read32(reinterpret_cast<uintptr_t>(event) + kEventId, &id);
+    return static_cast<int>(id);
+}
+
+void hk_multiplay_test(uint8_t* cond, float dt, uint8_t* event) {
+    g_multiplay_orig(cond, dt, event);
+    if (!g_world_events || !cond || !g_state.active) return;
+    const int eid = event_id_of(event);
+    if (!seamless_rules()) {
+        // New Londo's lift has a companion event (11600250) that shows "The contraption does not move" (10010170) to
+        // a player in multiplayer standing in its call areas; the co-op games fail its multiplayer tests
+        // (kEventsNoMultiplay), and an invader's game now does too: the invader saw it on stepping onto the lift
+        // that a co-op game then moved for them (the user's test, 2026-11-27).
+        if (g_state.invader && !g_state.leaving && eid == 11600250) {
+            cond[kCondResult] &= 0xFE;
+            return;
+        }
+        const InvaderLift* lift = invader_lift(eid);
+        if (!g_state.invader || g_state.leaving || !lift) return;
+        // Our player pulled one of this lift's levers this frame: the session is told (the co-op game that calls the
+        // lift for us moves it; our own copy follows its run).
+        {
+            uintptr_t lua = 0;
+            uint32_t who = 1, objact = 0;
+            if (read_ptr(image() + game::kLuaEventsVar, &lua) && lua && read32(lua + kObjActRecord, &who) &&
+                who == 0 && read32(lua + kObjActRecord + 4, &objact)) {
+                for (const InvaderLever& lv : kInvaderLevers) {
+                    if (lv.event != eid || lv.objact != static_cast<int>(objact)) continue;
+                    static double told_at = 0;
+                    static int told_id = 0;
+                    if (lv.objact != told_id || seconds() - told_at > 2.0) {
+                        told_id = lv.objact;
+                        told_at = seconds();
+                        LOG_INFO("[coop] Lift %d: we pulled its lever %d: the session is told", eid, lv.objact);
+                        if (g_lever_listener) g_lever_listener(lv.objact);
+                    }
+                }
+            }
+        }
+        // A co-op player near the lift calls it for us (their game sees us in its call area): our own copy follows
+        // their runs, as it always followed the co-op players' trips.
+        const bool coop_near = coop_player_at_lift(*lift);
+        static std::map<int, int> told;  // event -> 1 calls itself, 2 through a co-op game
+        const int how = coop_near ? 2 : 1;
+        if (told.size() < 8 && told[eid] != how) {
+            told[eid] = how;
+            LOG_INFO("[coop] Lift %d: %s", eid,
+                     coop_near ? "a co-op player is in its maps: their game calls it for us"
+                               : "no co-op player in its maps: our game calls it itself");
+        }
+        if (coop_near) return;
+    }
+    bool pass;
+    if (in_list(kEventsNoMultiplay, eid)) {
+        pass = false;
+    } else {
+        switch (cond[kCondKind]) {
+            case 0: pass = true; break;   // host
+            case 1: pass = false; break;  // client
+            case 2:                       // multiplayer
+                if (!in_list(kEventsSinglePlayer, eid)) return;
+                pass = false;
+                break;
+            case 3:  // single player
+                if (!in_list(kEventsSinglePlayer, eid)) return;
+                pass = true;
+                break;
+            default:
+                return;
+        }
+    }
+    cond[kCondResult] = static_cast<uint8_t>((cond[kCondResult] & 0xFE) | (pass ? 1 : 0));
+}
+
+// The NPC invasions (Kirk twice in the Demon Ruins, Paladin Leeroy, Maneater Mildred, Xanthous King Jeremiah, and the
+// one in the Depths) are map events that place a black NPC summon sign (2003[25], sign type 1) once the player
+// walks into an area, if the game is the host or alone and the player is in human form: "IF Character Type
+// (10000, Alive)" (EcTestChrType, vtable 0x13FCF18 slot 1 = 0x7DDE70, rcx cond: +0x28 entity, +0x2C type, result in
+// bit 0 of +0x10; PTDE vtable 0x11DD660, 0xBB75D0, +0x18, +0x1C, +8). The game has no other test for it (SosSignMan's
+// black sign summons whoever placed it). While the world is cursed by the Cursed Pendant, that test passes for a
+// hollow player too in these events, so the dark spirits invade the hollow as well (user request, 2026-10-23); a
+// world without the curse keeps the game's own rule.
+constexpr uintptr_t kChrTypeVtable = 0x13FCF18;  // PTDE 0x011DD660
+constexpr uintptr_t kChrTypeTest = 0x7DDE70;     // PTDE 0x00BB75D0
+constexpr int kNpcInvasionEvents[] = {11005039, 11105030, 11315030, 11405035, 11415035, 11415038};
+constexpr int kChrTypeAlive = 0, kChrTypeHollow = 8;
+
+void hk_chr_type_test(uint8_t* cond, float dt, uint8_t* event) {
+    game_fn<CondTestFn>(kChrTypeTest)(cond, dt, event);
+    if (!g_state.infection || !cond || !event || (cond[kCondResult] & 1)) return;
+    const int entity = *reinterpret_cast<int*>(cond + 0x28);
+    const int wanted = static_cast<int8_t>(cond[0x2C]);
+    if (entity != 10000 || wanted != kChrTypeAlive) return;
+    const int id = event_id_of(event);
+    if (!in_list(kNpcInvasionEvents, id)) return;
+    if (game::chr_type() != kChrTypeHollow) return;
+    cond[kCondResult] |= 1;
+    static int lines = 0;
+    static int last_id = 0;
+    if (id != last_id && ++lines <= 20) {
+        last_id = id;
+        LOG_INFO("[coop] The world is cursed: NPC invasion event %d takes us as human although we are hollow", id);
+    }
+}
+
+// The summon signs' filter (SosSignMan, 0x416830: rcx man, rdx sign, r8b placing; PTDE 0xDB1050), on every sign as
+// it is placed and as it is shown: a game in a session as a client (IsClient 0x50CEA0: SessMan state 6, or the
+// scripted summon's party slot in use; PTDE 0xD2A430) or in another player's world (GameMan+0xB7F == 0, 0x2CB180;
+// PTDE +0xB4F) gets none, and a player who is not human (chr type != 0) none but the hollow's own sign type 3. A co-op
+// guest is both, so the NPC signs its game places (Solaire's and the others', whose events run here as for the host)
+// never showed, and the NPC invasions' black signs never came: only the host could summon an NPC. For a co-op guest
+// an NPC's sign (+0xA8 = the NPC's entity, -1 a player's own sign; PTDE +0x88) is filtered as in the host's game;
+// the scripted summon still keeps them all away. Players' signs keep the game's rule (a guest's game cannot open a
+// session of its own).
+// While the world is cursed (Cursed Pendant) an NPC invasion's black sign (type 1) is placed for a hollow player too,
+// as its event's "human" test passes for them then (hk_chr_type_test): until 1.4.0 the event placed it and this filter
+// threw it away, so the curse brought no NPC invader to a hollow player, host or guest.
+constexpr uintptr_t kSignSession = 0x416873;    // test rcx,rcx (SessMan) ; je ok (5 bytes; the test runs to ok)
+constexpr uintptr_t kSignSessionOk = 0x416892;  // PTDE 0x00DB10C8
+constexpr uintptr_t kSignChrType = 0x4168BB;    // cmp eax,8 ; jne refused (5 bytes; then cmp byte [rbx+22h],3 ; jne)
+constexpr uintptr_t kSignChrTypeOk = 0x4168C6;  // PTDE 0x00DB10EE
+constexpr uintptr_t kSignRefused = 0x416939;    // PTDE 0x00DB116B
+constexpr uintptr_t kSignEntity = 0xA8;         // PTDE +0x88
+constexpr uintptr_t kSignKind = 0x22;
+constexpr uint8_t kBlackSign = 1;
+
+bool npc_sign(uintptr_t sign) {
+    uint32_t entity = 0xFFFFFFFF;
+    return sign && read32(sign + kSignEntity, &entity) && static_cast<int32_t>(entity) >= 0;
+}
+
+void log_sign(const char* what, uintptr_t sign) {
+    static std::set<std::pair<uint32_t, const char*>> told;
+    uint32_t entity = 0;
+    read32(sign + kSignEntity, &entity);
+    if (told.size() < 40 && told.insert({entity, what}).second) {
+        LOG_INFO("[coop] NPC sign of %d: %s", static_cast<int>(entity), what);
+    }
+}
+
+// The game's session and world test, true when it refuses the sign.
+bool sign_session_refused(uintptr_t sign, uintptr_t sess) {
+    // A summon outlives the loads in a session (summons.cpp), and the NPC's map's load event places his sign again
+    // whenever he stands at home in the host's eyes (m10_01 11015100): no sign for an NPC who is summoned now.
+    uint32_t entity = 0xFFFFFFFF;
+    if (seamless_rules() && npc_sign(sign) && read32(sign + kSignEntity, &entity) &&
+        summons::npc_summoned(static_cast<int32_t>(entity))) {
+        log_sign("not placed: that NPC is summoned in this world already", sign);
+        return true;
+    }
+    if (!sess) return false;
+    const bool client = game_fn<IsClientFn>(kIsClient)();
+    const bool special = summoned_by_npc();
+    const bool own = game_fn<bool (*)()>(kOwnWorldGetter)();
+    if (!client && own) return false;
+    if (special || !npc_sign(sign) || !g_state.active || !g_state.guest || g_state.invader || !seamless_rules()) {
+        if (npc_sign(sign)) {
+            log_sign(special ? "not placed: a scripted summon holds the party's slot"
+                             : "not placed: the game's session test (not a co-op guest of a session)",
+                     sign);
+        }
+        return true;
+    }
+    log_sign("placed for us, a co-op guest, as in the host's game", sign);
+    return false;
+}
+
+// rcx = [SessMan], rbx = the sign.
+void hk_sign_session(Regs& r) {
+    jump_rva(r, sign_session_refused(r.rbx, r.rcx) ? kSignRefused : kSignSessionOk);
+}
+
+bool hollow_black_sign(uintptr_t sign) {
+    if (!g_state.infection || !npc_sign(sign)) return false;
+    log_sign("an NPC invasion's sign for us although we are hollow: the world is cursed", sign);
+    return true;
+}
+
+// eax = our character's type (not 0), rbx = the sign.
+void hk_sign_chr_type(Regs& r) {
+    uint8_t kind = 0;
+    read8(r.rbx + kSignKind, &kind);
+    const bool ok = static_cast<uint32_t>(r.rax) == 8 && (kind == 3 || (kind == kBlackSign && hollow_black_sign(r.rbx)));
+    jump_rva(r, ok ? kSignChrTypeOk : kSignRefused);
+}
+
+// Before the filter, PTDE's sign maker asks which kinds of sign may stand now (the census 0xDB56D0 at 0xDB3A48,
+// 0xDB30E8 and 0xDB42A6, whose client test 0xDB53E6 a co-op guest's NPC sign census passes as the host's). Remastered
+// restructured it: a table of 26 sign kinds (0x1A2D820) read by per-kind methods (0x41ABD0, 0x41AC90, ...) that test
+// the session's state themselves. Not ported: whether a co-op guest's game makes Solaire's sign at all, so that it
+// reaches the filter above, is a check at run time first (map-rules.md 4.1).
+}  // namespace
+
+bool install_sign_filter() {
+    // test rcx,rcx ; je 0x416892
+    static const uint8_t kSession[5] = {0x48, 0x85, 0xC9, 0x74, 0x1A};
+    // cmp eax,8 ; jne 0x416939
+    static const uint8_t kType[5] = {0x83, 0xF8, 0x08, 0x75, 0x79};
+    return hooked(mid_hook(kSignSession, kSession, sizeof(kSession), &hk_sign_session), kSignSession) &&
+           hooked(mid_hook(kSignChrType, kType, sizeof(kType), &hk_sign_chr_type), kSignChrType);
+}
+
+// A run of a map event that another player's game started reaches this game as an event sync (FrpgEmkEventIns
+// slot 4, 0x7CA4C0: rcx event, rdx connection, r8w type, r9 data, size on the stack; PTDE 0xBC4000). Types 1 and 2
+// write the condition groups that passed there (the u16 that +0x20 points at, "line" in the lines below: AND n is
+// bit n-1, OR n bit 7+n, as PTDE's 0xBC3EC0 reads it) and the wait they passed at (+0x44), and set its player (+0x58
+// = 10001 + that player's slot, so "the player" 10000 of the run is them); type 1 only when the event waits where the
+// sender's did (+0x40, the index of the instruction it waits at), type 2 only in a client's game (0x50CE80,
+// Remastered's own). In the game's co-op only the host's game runs most map events, so what arrives is the world's
+// own state. In seamless co-op every game runs them, also for maps its player is not in: the host standing at
+// Firelink still ran the Undead Burg's Hellkite events, judged their "every player outside the bridge" tests from
+// there, and those runs reached the guest on the bridge, whose dragon then played the host's moves on top of its own
+// (2026-10-13 test, 19:24-19:27). A run counts for the other games only if the player whose game ran it stands in
+// that event's map; any other run is put back here and this game's copy of the event goes on from where it was.
+// Common events (ids below 10000000) belong to no map and always count, as does a run whose player's map is not known.
+namespace {
+constexpr uintptr_t kEmkEventVtable = 0x13FABF8;  // PTDE 0x011DCDA8
+constexpr uintptr_t kEventSyncFn = 0x7CA4C0;      // PTDE 0x00BC4000
+using EventSyncFn = void (*)(uintptr_t ev, uintptr_t conn, uint32_t type, uintptr_t data, uint32_t size);
+uintptr_t g_event_sync_orig = 0;
+}  // namespace
 
 // The map of a map event: ids 1AABxxxx are area AA, block B (11015302: m10_01, 0A010000). -1 for common events.
 int event_map(int id) {
     if (id < 10000000 || id >= 20000000) return -1;
     return ((id / 100000) % 100) << 24 | ((id / 10000) % 10) << 16;
 }
-void lift_step(uintptr_t) {}
-const InvaderLift kInvaderLifts[3] = {{11020301, 0x0A020000, 0x0A010000},
-                                      {11600200, 0x10000000, 0x0A020000},
-                                      {11510220, 0x0F010000, 0x0F010000}};
-const InvaderLever kInvaderLevers[2] = {{11020202, 11600200}, {11600203, 11600200}};
-std::map<int, double> g_lever_pending;
-std::set<int> g_invader_lift_ours;
-bool g_world_events = true;
+
+namespace {
+// The lifts between two maps: the event is one map's, and its other end stands in the other one, where the rider who
+// calls it from there is. Firelink's lift up to the Undead Parish (11020301, m10_02, flag 11020302) and New Londo's
+// up to Firelink (11600200, m16_00, flag 11600201). A run from that end was put back as one from another map: the
+// rider's lift went, the others' stood where it was, and the lift's flag, which every game shares, said it had gone.
+// Their copy then answered calls for the other end only (its tests read that flag), or showed the lift up while it
+// was down (2026-11-02, both lifts). A run carries the conditions that passed (the bits under the event's +0x20), so
+// a game that takes it rides the lift the same way the rider's did.
+struct CrossLift {
+    int event;
+    int other_map;
+};
+constexpr CrossLift kCrossLifts[] = {{11020301, 0x0A010000}, {11600200, 0x0A020000}};
+
+bool lift_end_map(int event, int map) {
+    for (const CrossLift& l : kCrossLifts) {
+        if (l.event == event && (static_cast<uint32_t>(map) & 0xFFFF0000) == static_cast<uint32_t>(l.other_map)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The map last reported by the player whose character is "the player" entity of a run (10001 + slot), -1 unknown.
+int remote_player_map(int entity) {
+    const int slot = entity - 10001;
+    for (const RemotePlayer& r : g_remote) {
+        uint32_t s = 0;
+        if (r.known && r.chr && read32(r.chr + kChrSlot, &s) && static_cast<int>(s) == slot) return r.map;
+    }
+    return -1;
+}
+
+void hold_lift_run(uintptr_t e, uint32_t type, uintptr_t data, uint32_t size);  // one game moves the lift (below)
+
+// The run word of an event: its pointer at +0x20 (a qword here, PTDE a dword), 0 none.
+uintptr_t run_word(uintptr_t ev) {
+    uintptr_t pc = 0;
+    return ev && read_ptr(ev + kEventRunWord, &pc) ? pc : 0;
+}
+
+void hk_event_sync(uintptr_t e, uintptr_t conn, uint32_t type, uintptr_t data, uint32_t size) {
+    hold_lift_run(e, type, data, size);
+    uint32_t who = 0, seq = 0;
+    const uintptr_t pc = run_word(e);
+    const bool saved = pc && read32(e + kEventPlayer, &who) && read32(e + kEventPassedWait, &seq);
+    const uint16_t at = saved ? *ptr<uint16_t>(pc) : 0;
+    uint32_t wait_before = 0;
+    if (e) read32(e + kEventWait, &wait_before);
+    reinterpret_cast<EventSyncFn>(g_event_sync_orig)(e, conn, type, data, size);
+    // An invader's game and a lift it may call (2.8.0): what came of each run of it (the co-op game that calls it
+    // for us sends its runs; up to 30 lines).
+    if (saved && g_state.invader && invader_lift(*ptr<int>(e + kEventId))) {
+        static int lines = 0;
+        uint32_t sent_wait = 0, word = 0;
+        if (size >= 4 && data) read32(data, &sent_wait);
+        if (size >= 8 && data) read32(data + 4, &word);
+        if (++lines <= 30) {
+            LOG_INFO("[coop] Lift %d: a run came (type %u, size %u, its wait %u, groups %04X; ours was at wait %u, now %u; "
+                     "word %04X -> %04X, player %d)", *ptr<int>(e + kEventId), type & 0xFFFF, size, sent_wait,
+                     word & 0xFFFF, wait_before, *ptr<uint32_t>(e + kEventWait), at, *ptr<uint16_t>(pc),
+                     *ptr<int>(e + kEventPlayer));
+        }
+    }
+    if (!saved || !g_world_events || !seamless_rules()) return;
+    const int by = *ptr<int>(e + kEventPlayer);
+    if (by < 10001 || by > 10010) return;
+    if (static_cast<uint32_t>(by) == who && *ptr<uint16_t>(pc) == at) return;  // the packet changed nothing
+    const int id = *ptr<int>(e + kEventId);
+    const int map = event_map(id);
+    if (map == -1) return;
+    const int theirs = remote_player_map(by);
+    if (theirs == -1) {
+        // No map for the run's player: no character here has the run's slot (chr+0x570; PTDE +0x410), or their game
+        // has not told us its map yet. A remote player's slot is 1..10 in the lines below (PTDE 2026-11-02), and
+        // runs matched by it were logged "in its map", "at the lift's other end" and "not taken here". Logged a few
+        // times.
+        static int told = 0;
+        if (told < 5) {
+            ++told;
+            char ids[160] = "";
+            size_t used = 0;
+            for (const RemotePlayer& r : g_remote) {
+                uint32_t pid = 0;
+                if (!r.known || !r.chr || !read32(r.chr + kChrSlot, &pid) || used + 32 >= sizeof(ids)) continue;
+                used += std::snprintf(ids + used, sizeof(ids) - used, "%s%u (map %08X)", used ? ", " : "", pid, r.map);
+            }
+            LOG_INFO("[coop] Event %d: a run from player %d taken (map not known); remote player ids: %s", id, by,
+                     used ? ids : "none");
+        }
+        return;
+    }
+    if ((static_cast<uint32_t>(theirs) & 0xFFFF0000) == static_cast<uint32_t>(map) || lift_end_map(id, theirs)) {
+        // Taken: this game's copy of the event goes on from the line that game reached, its conditions testing that
+        // player from now on. Logged the first two times for each event (the sleeping ambush, track_sleepers).
+        static std::map<int, int> taken;
+        static int lines = 0;
+        if (taken.size() < 200 && ++taken[id] <= 2 && ++lines <= 100) {
+            LOG_INFO("[coop] Event %d: a run from player %d (%s) taken here: line %u -> %u", id, by,
+                     lift_end_map(id, theirs) ? "at the lift's other end" : "in its map", at, *ptr<uint16_t>(pc));
+        }
+        return;
+    }
+    *ptr<uint16_t>(pc) = at;
+    *ptr<uint32_t>(e + kEventPlayer) = who;
+    *ptr<uint32_t>(e + kEventPassedWait) = seq;
+    static std::map<int, int> counts;
+    const int n = ++counts[id];
+    if (counts.size() <= 40 && (n == 1 || n == 10 || n == 100)) {
+        LOG_INFO("[coop] Event %d: a run from a player in map %08X is not taken here (the event is map %08X's; %d so far)",
+                 id, theirs, map, n);
+    }
+}
+
+// Our game passed a map event's condition and tells the other players (0x7CA5D0, rcx = the event, from the event
+// update after +0x58 = 10000; PTDE 0xBC42D0 from 0xBBF447: packet 0x2F to every session member, sync type 1). A
+// co-op guest's game holds these back from its join until its copy of the host's world is the host's (session.cpp
+// hold_event_runs): until then its events judge the host's world from what the guest brought (its own progress, or
+// another world it visited), and the others' games take the runs as the host's world's. On 2026-11-02 Darksim's
+// game, joining, passed Firelink's Lautrec and Firekeeper events, and every game of both sessions took the runs: the
+// Firekeeper dead in two hosts' worlds and in two guests' own. A held run stays in our game (its event goes on here;
+// what it changes there is replaced by the host's state).
+constexpr uintptr_t kRunSend = 0x7CA5D0;  // PTDE 0x00BC42D0
+using RunSendFn = void (*)(uintptr_t ev);
+RunSendFn g_run_send_orig = nullptr;
+}  // namespace
 uint32_t g_held_runs = 0;
-bool g_lift_ours = false;
-uintptr_t g_lift_driver_chr = 0;
+
+namespace {
+void hk_run_send(uintptr_t ev) {
+    if (g_hold_runs) {
+        ++g_held_runs;
+        return;
+    }
+    g_run_send_orig(ev);
+}
+
+// Randomly Set Event Flag In Range (2003[17]: 0x4924F0 called from 0x7D0ED4, rcx Lua events, edx first, r8d last,
+// r9b on; the event is the one the dispatcher runs, g_cur_event; PTDE 0xD6C9C0 from 0xBC1FA6). In the game's co-op
+// it runs on the host only (a "SKIP IF client" before it), so one game picks and the pick reaches the others with
+// the run's other flags. In seamless co-op the run that one game started ran again in the other game (event sync)
+// and picked again: the guest's game picked 11015322 for the Hellkite, the host's copy of the same run picked
+// 11015333, both flags reached both games and two attack events fired at once (2026-10-13, 19:27:00). A run that
+// another player's game started (its player is that player, not 10000) leaves the pick to that game, whose flag
+// arrives here.
+constexpr uintptr_t kRandomFlagSite = 0x7D0ED4;  // PTDE 0x00BC1FA6
+constexpr uintptr_t kRandomFlag = 0x4924F0;      // PTDE 0x00D6C9C0
+using RandomFlagFn = uintptr_t (*)(uintptr_t lua, int first, int last, uint8_t on);
+
+// Lautrec at Firelink Shrine. Each load of Firelink rolls whether he is away this time (m10_02 event 11020588, from
+// its second load on: present 1572/1577 -> one in three 1573 and his character 6301 disabled; away 1573 -> back on
+// the next load, enabled). In the game only the world's own player loads that world. Here every game that loads
+// Firelink in the host's world rolled for itself, and the roll and its return reached the other games only as state
+// flags, never as his character's enable state, which each game had set on its own load: the guest's roll put him away
+// (1573 everywhere) while the host's game still showed him, then a load put him back in one game and not the other.
+// A player's report (2.7.x, 2026-11-30): Lautrec stood at Firelink for the host and not for the guest who freed him.
+// In the 2026-11-05 test logs the two games sent 1573 and 1577 back and forth within seconds of their loads. Now
+// only the host's game rolls (a guest's run leaves the pick to the host, whose flag comes as any other), and in a
+// session his presence in every game follows the state the games share (lautrec_tick).
+constexpr int kLautrecRoll = 11020588;
+
+bool guest_in_hosts_world() { return g_state.active && g_state.guest && !g_state.invader && !game::own_world(); }
+
+bool random_pick_here(uintptr_t ev, int first, int last) {
+    if (!g_world_events || !seamless_rules() || !ev) return true;
+    uint32_t by = 10000, id = 0;
+    read32(ev + kEventId, &id);
+    if (static_cast<int>(id) == kLautrecRoll && guest_in_hosts_world()) {
+        static int told = 0;
+        if (++told <= 10) {
+            LOG_INFO("[coop] Event %d: Lautrec's roll at Firelink is the host's game's (flags %d-%d); ours waits for it",
+                     kLautrecRoll, first, last);
+        }
+        return false;
+    }
+    if (!read32(ev + kEventPlayer, &by) || static_cast<int>(by) < 10001 || by > 10010) return true;
+    static int lines = 0;
+    if (++lines <= 30) {
+        LOG_INFO("[coop] Event %d: the random pick among flags %d-%d is left to the game that started this run",
+                 static_cast<int>(id), first, last);
+    }
+    return false;
+}
+
+uintptr_t hk_random_flag(uintptr_t lua, int first, int last, uint8_t on) {
+    if (!random_pick_here(g_cur_event, first, last)) return 0;
+    return game_fn<RandomFlagFn>(kRandomFlag)(lua, first, last, on);
+}
+}  // namespace
+
+// ---------------------------------------------------------------- one game moves the Demon Ruins lift
+// The lift that works once the Centipede Demon is dead (object 1411400 in m14_01, event 11410400; 11410410 sets flag
+// 11410410 at the demon's death) moves toward the player of the game that runs it: "IF In/Outside Area" of the player
+// (10000) in four areas, against flag 11410401 (on: it stands at the end of animation 3), in four AND groups. Groups 1
+// and 4 (flag on, the player on it or calling it from the other end) set the flag off and play animation 1, groups 2
+// and 3 the other way with animation 3; then it waits for every player to be off and restarts, and a restart with the
+// flag on puts it there at once (Reproduce Object Animation 0). Every game runs the event, the flag is shared, and the
+// runs of anyone in the map are taken (hk_event_sync). The lift went back and forth and jumped between the ends
+// (report after 1.5.0) in two ways:
+//  * two games passed the test at once for their own players (one on each landing) and sent opposite trips;
+//  * the flag's change came before the run (the mod's message and the game's packet race: 7 ms ahead at the New
+//    Londo lift on 2026-11-05), and line 18 (SKIP IF flag 11410401 on) of the game taking the run then read the flag
+//    the other game had already turned: the trip the other way, its flag sent back, and the next restart put the lift
+//    at that end in the first game.
+// So one game moves the lift while players stand in its map (session.cpp picks it: the host there, else a co-op guest
+// there, else an invader; a player alone in the map is it): its test passes for any player there it sees in the area,
+// and the other games' own tests never pass, so they only take its runs (they take a run: its player is in the map).
+// Before line 18, the flag is the one the run's groups start from (lift_step). A run that comes while a game's copy
+// is still finishing the last trip (its wait for every player to be off is behind the other game's by the network's
+// lag) is not taken by the game (0x7CA4C0 type 1 takes a run only at the same wait: event +0x40) and was lost; it is
+// held and handed to the copy once it waits for the next call.
+//
+// EcTestRegionSide (3[02]; vtable 0x14006C0, slot 1 = 0x7E9B70, rcx cond; PTDE vtable 0x11DE4F4, 0xBB1D30): +0x28 mode
+// (0, which nothing changes), +0x29 the state wanted (1 inside), +0x2C the entity, +0x30 the area (PTDE +0x18, +0x19,
+// +0x1C, +0x20); result in bit 0 of +0x10. 0x488D30 (rcx Lua events, edx entity, r8d area -> al inside; PTDE 0xD6DF10)
+// finds the character: 10000 ours, 10001 + chr+0x570 another player's.
+// A run's word (*[event+0x20], u16) holds the groups that passed: AND n is bit n-1, OR n bit 7+n. The run writes it,
+// +0x58 (the player: 10001 + its slot) and +0x44 (the wait it passed); a restart clears it (0x7D4230).
+namespace {
+constexpr uintptr_t kRegionSideVtable = 0x14006C0;  // PTDE 0x011DE4F4
+constexpr uintptr_t kRegionSideTest = 0x7E9B70;     // PTDE 0x00BB1D30
+constexpr uintptr_t kInRegion = 0x488D30;           // PTDE 0x00D6DF10
+using InRegionFn = bool (*)(uintptr_t lua, int entity, int area);
+// The region test's fields.
+constexpr uintptr_t kRegionMode = 0x28, kRegionWanted = 0x29, kRegionEntity = 0x2C, kRegionArea = 0x30;
+
+struct DrivenLift {
+    int event;
+    int flag;           // where it stands
+    uint16_t from_on;   // the groups whose trip starts with the flag on
+    uint16_t from_off;  // and with it off
+};
+constexpr DrivenLift kDrivenLifts[] = {{11410400, 11410401, 0x0009, 0x0006}};
+}  // namespace
+
+bool g_lift_ours = false;         // our game moves it (g_lift_someone: some game does)
+uintptr_t g_lift_driver_chr = 0;  // that game's player's character here, when it is another game's
+
+// A run our copy could not take yet (it was still finishing the last trip): HeldRun (rules_internal.h).
 HeldRun g_lift_held;
+
+namespace {
+constexpr ULONGLONG kHeldRunMs = 15000;
+
+// The lift rules hold in a session, for invaders too (they ride the same lift in the same world).
+bool lift_rules() { return g_state.active && !g_state.leaving && g_world_events; }
+
+const DrivenLift* driven_lift(int id) {
+    for (const DrivenLift& l : kDrivenLifts) {
+        if (l.event == id) return &l;
+    }
+    return nullptr;
+}
+
+bool chr_in_region(int entity, int area) {
+    uintptr_t lua = 0;
+    if (!read_ptr(image() + game::kLuaEventsVar, &lua) || !lua) return false;
+    __try {
+        return game_fn<InRegionFn>(kInRegion)(lua, entity, area);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// A run of the lift (type 1: {the wait it passed, its word}) that our copy cannot take where it waits now: it is still
+// finishing the last trip, and the game would let the run go (0x7CA4C0 compares the waits). Held for it.
+void hold_lift_run(uintptr_t e, uint32_t type, uintptr_t data, uint32_t size) {
+    if (!g_lift_someone || g_lift_ours || !e || (type & 0xFFFF) != 1 || size < 8 || !data || !lift_rules()) return;
+    uint32_t id = 0, wait = 0, mine = 0, word = 0;
+    if (!read32(e + kEventId, &id) || !driven_lift(static_cast<int>(id)) || !read32(data, &wait) ||
+        !read32(data + 4, &word) || !read32(e + kEventWait, &mine) || wait == mine) {
+        return;
+    }
+    g_lift_held.event = static_cast<int>(id);
+    g_lift_held.wait = wait;
+    g_lift_held.groups = static_cast<uint16_t>(word & 0xFFFF);
+    g_lift_held.at = GetTickCount64();
+    LOG_INFO("[coop] Event %d: a run (groups %04X, from wait %u) came while our copy is at wait %u: held until it is back",
+             static_cast<int>(id), g_lift_held.groups, wait, mine);
+}
+
+// The held run goes to our copy once it waits where that run was sent from: what the game's sync writes for it.
+void hand_held_run(uintptr_t ev, int id) {
+    if (!g_lift_held.at || g_lift_held.event != id) return;
+    if (GetTickCount64() - g_lift_held.at > kHeldRunMs) {
+        LOG_INFO("[coop] Event %d: the held run (groups %04X) is dropped: our copy did not come back to its wait in %llu s",
+                 id, g_lift_held.groups, kHeldRunMs / 1000);
+        g_lift_held = {};
+        return;
+    }
+    uint32_t wait = 0;
+    const uintptr_t word = run_word(ev);
+    if (!read32(ev + kEventWait, &wait) || wait != g_lift_held.wait || !word) return;
+    uint32_t slot = 0;
+    if (g_lift_driver_chr && read32(g_lift_driver_chr + kChrSlot, &slot) && slot < 64) {
+        *ptr<uint32_t>(ev + kEventPlayer) = 10001 + slot;
+    }
+    *ptr<uint32_t>(ev + kEventPassedWait) = g_lift_held.wait;
+    *ptr<uint16_t>(word) = g_lift_held.groups;
+    LOG_INFO("[coop] Event %d: the held run (groups %04X, %llu ms old) handed to our copy, back at its wait %u", id,
+             g_lift_held.groups, GetTickCount64() - g_lift_held.at, wait);
+    g_lift_held = {};
+}
+
+// The entity id (10001 ..) by which the game's area tests find another player's character: 10001 + chr+0x570, checked
+// with the game's own lookup (chr_by_entity), else the id the lookup gives it; 0 none.
+int player_entity(uintptr_t chr) {
+    uint32_t slot = 0;
+    if (read32(chr + kChrSlot, &slot) && slot < 64 && chr_by_entity(10001 + static_cast<int>(slot)) == chr) {
+        return 10001 + static_cast<int>(slot);
+    }
+    for (int e = 10001; e <= 10010; ++e) {
+        if (chr_by_entity(e) == chr) return e;
+    }
+    return 0;
+}
+
+// This co-op game calls a cross-map lift for the invaders (kInvaderLifts): an invader standing in one of its call
+// areas passes the test as our own player would, and our run then reaches every game. After a trip the lift waits for
+// "the player" to be off its two cages ("Outside Area" tests) before it listens again; here that is our player, who is
+// not the rider, so an invader standing on the cage that brought them called it straight back (the two-PC test,
+// 2026-11-27 18:12: up with the invader, and 19 s later down again without them in our game). Those tests wait for
+// every invader to be off as well.
+void invader_lift_test(uint8_t* cond, uint8_t* event) {
+    if (g_invader_lift_ours.empty() || g_state.invader) return;
+    if (cond[kRegionMode] != 0 || *reinterpret_cast<int32_t*>(cond + kRegionEntity) != 10000) return;
+    const bool inside_test = cond[kRegionWanted] == 1;
+    if (cond[kRegionWanted] > 1 ||
+        (inside_test ? (cond[kCondResult] & 1) != 0 : (cond[kCondResult] & 1) == 0)) {
+        return;
+    }
+    const int id = event_id_of(event);
+    if (!g_invader_lift_ours.count(id)) return;
+    const int area = *reinterpret_cast<int32_t*>(cond + kRegionArea);
+    for (const RemotePlayer& r : g_remote) {
+        if (!r.known || !r.invader || !r.chr) continue;
+        uint32_t hp = 0;
+        if (!read32(r.chr + kChrHp, &hp) || static_cast<int>(hp) <= 0) continue;
+        const int pe = player_entity(r.chr);
+        if (!pe || !chr_in_region(pe, area)) continue;
+        if (!inside_test) {
+            cond[kCondResult] &= 0xFE;  // an invader is still on it: not yet
+            return;
+        }
+        cond[kCondResult] |= 1;
+        static ULONGLONG last = 0;
+        static int last_area = 0;
+        const ULONGLONG t = GetTickCount64();
+        if (area != last_area || t - last > 10000) {
+            last = t;
+            last_area = area;
+            LOG_INFO("[coop] Lift %d: an invader stands in its call area %d: our game calls it for them", id, area);
+        }
+        return;
+    }
+}
+
+void hk_objact_test(uint8_t* cond, float dt, uint8_t* event) {
+    game_fn<CondTestFn>(kObjActTest)(cond, dt, event);
+    if (!cond || !event || (cond[kCondResult] & 1) || g_lever_pending.empty() || g_state.invader || !lift_rules()) {
+        return;
+    }
+    const int objact = *reinterpret_cast<int32_t*>(cond + 0x28);
+    const auto it = g_lever_pending.find(objact);
+    if (it == g_lever_pending.end()) return;
+    if (seconds() - it->second > 3.0) {
+        g_lever_pending.erase(it);
+        return;
+    }
+    const int id = event_id_of(event);
+    if (!g_invader_lift_ours.count(id)) return;
+    cond[kCondResult] |= 1;
+    g_lever_pending.erase(it);
+    LOG_INFO("[coop] Lift %d: an invader pulled its lever %d: our game calls it for them", id, objact);
+}
+
+void hk_region_side_test(uint8_t* cond, float dt, uint8_t* event) {
+    game_fn<CondTestFn>(kRegionSideTest)(cond, dt, event);
+    if (cond && event && lift_rules()) invader_lift_test(cond, event);
+    if (!g_lift_someone || !cond || !event || !lift_rules()) return;
+    if (cond[kRegionMode] != 0 || cond[kRegionWanted] != 1 || *reinterpret_cast<int32_t*>(cond + kRegionEntity) != 10000) {
+        return;
+    }
+    const uintptr_t ev = reinterpret_cast<uintptr_t>(event);
+    const DrivenLift* lift = driven_lift(event_id_of(event));
+    if (!lift) return;
+    if (!g_lift_ours) {
+        // Our player calls it through the game that moves it, which sees them in the area.
+        cond[kCondResult] &= 0xFE;
+        hand_held_run(ev, lift->event);
+        return;
+    }
+    if (cond[kCondResult] & 1) return;  // our own player is there
+    const int area = *reinterpret_cast<int32_t*>(cond + kRegionArea);
+    for (const RemotePlayer& r : g_remote) {
+        if (!r.known || !r.chr || r.map == -1 || (static_cast<uint32_t>(r.map) & 0xFFFF0000) != kDrivenLiftMap) continue;
+        uint32_t slot = 0, hp = 0;
+        if (!read32(r.chr + kChrSlot, &slot) || slot >= 64 || !read32(r.chr + kChrHp, &hp) ||
+            static_cast<int>(hp) <= 0) {
+            continue;
+        }
+        if (!chr_in_region(10001 + static_cast<int>(slot), area)) continue;
+        cond[kCondResult] |= 1;
+        static int lines = 0;
+        static int last_area = 0;
+        if (area != last_area && ++lines <= 40) {
+            last_area = area;
+            LOG_INFO("[coop] Event %d: another player (character %p) is in area %d: the lift answers them", lift->event,
+                     reinterpret_cast<void*>(r.chr), area);
+        }
+        return;
+    }
+}
+}  // namespace
+
+// Before each instruction of the lift's event: its looks at the flag (SKIP IF Event Flag) read the flag the trip
+// starts from. Line 18, after the call, has the groups that passed in the word: they say where the lift stood when
+// the game that moved it sent the run, and the flag that game sent may have come first. The restart's look (line 0,
+// which puts the lift at the flag's end at once) has none; with a run held for our copy, the next trip starts where
+// ours ended, and the flag the other game sent for that trip (already here) would put the lift at its far end for a
+// moment, under a player standing on it.
+void lift_step(uintptr_t ev) {
+    if (!ev || !lift_rules()) return;
+    uint32_t id = 0;
+    if (!read32(ev + kEventId, &id)) return;
+    const DrivenLift* lift = driven_lift(static_cast<int>(id));
+    if (!lift) return;
+    uintptr_t instr = 0;
+    uint32_t bank = 0, index = 0;
+    if (!read_ptr(ev + kEventInstr, &instr) || !instr || !read32(instr, &bank) || !read32(instr + 4, &index)) return;
+    if (bank != 1003 || index != 1) return;  // SKIP IF Event Flag
+    const uintptr_t word = run_word(ev);
+    if (!word) return;
+    uint16_t groups = *ptr<uint16_t>(word);
+    const char* why = "the flag had changed before the run came";
+    if (!(groups & (lift->from_on | lift->from_off)) && !g_lift_ours && g_lift_held.at &&
+        g_lift_held.event == lift->event) {
+        groups = g_lift_held.groups;
+        why = "the held run starts there";
+    }
+    const bool from_on = (groups & lift->from_on) != 0, from_off = (groups & lift->from_off) != 0;
+    if (from_on == from_off) return;
+    if (game::flag(lift->flag) == from_on) return;
+    ++g_flag_quiet;
+    game::set_flag(lift->flag, from_on);
+    --g_flag_quiet;
+    static int lines = 0;
+    if (++lines <= 40) {
+        LOG_INFO("[coop] Event %d: flag %d %s again for this trip (groups %04X; %s)", lift->event, lift->flag,
+                 from_on ? "on" : "off", groups, why);
+    }
+}
+
+// The world events' hooks, before the event step (PTDE install(), in its order).
+int install_world_events() {
+    int failed = 0;
+    failed += install_one("NPC invasions in a cursed world",
+                          hooked(swap_pointer(kChrTypeVtable + 8, kChrTypeTest,
+                                              reinterpret_cast<const void*>(&hk_chr_type_test)),
+                                 kChrTypeVtable + 8));
+    failed += install_one("NPC summon signs for co-op guests", install_sign_filter());
+    {
+        // push rbx ; sub rsp,20h ; movzx eax,byte ptr [rcx+28h] ; xor r8b,r8b ; mov rbx,rcx
+        static const uint8_t k[16] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6,
+                                      0x41, 0x28, 0x45, 0x32, 0xC0, 0x48, 0x8B, 0xD9};
+        g_multiplay_orig = reinterpret_cast<CondTestFn>(
+            detour(kMultiplayTest, k, sizeof(k), reinterpret_cast<void*>(&hk_multiplay_test)));
+        failed += install_one("world events (multiplayer state test)",
+                              hooked(g_multiplay_orig != nullptr, kMultiplayTest));
+    }
+    return failed;
+}
+
+// After the event step (PTDE's order): the runs between the games.
+int install_event_runs() {
+    int failed = 0;
+    {
+        // push rbx ; sub rsp,130h ; mov rax,[__security_cookie]
+        static const uint8_t k[16] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x30, 0x01, 0x00,
+                                      0x00, 0x48, 0x8B, 0x05, 0x40, 0x12, 0x2E, 0x01};
+        g_run_send_orig = reinterpret_cast<RunSendFn>(detour(kRunSend, k, sizeof(k), reinterpret_cast<void*>(&hk_run_send)));
+        failed += install_one("a joining guest's event runs held", hooked(g_run_send_orig != nullptr, kRunSend));
+    }
+    failed += install_one("map event runs from another map",
+                          hooked(swap_pointer(kEmkEventVtable + 4 * 8, kEventSyncFn,
+                                              reinterpret_cast<const void*>(&hk_event_sync), &g_event_sync_orig),
+                                 kEmkEventVtable + 4 * 8));
+    failed += install_one("one game moves the Demon Ruins lift",
+                          hooked(swap_pointer(kRegionSideVtable + 8, kRegionSideTest,
+                                              reinterpret_cast<const void*>(&hk_region_side_test)),
+                                 kRegionSideVtable + 8));
+    return failed;
+}
+
+// After the ghost hooks, as in PTDE's install().
+int install_world_events_late() {
+    int failed = 0;
+    failed += install_one("a lift's lever an invader pulled",
+                          hooked(swap_pointer(kObjActTestVtable + 8, kObjActTest,
+                                              reinterpret_cast<const void*>(&hk_objact_test)),
+                                 kObjActTestVtable + 8));
+    failed += install_one("random picks of another game's runs",
+                          hooked(redirect_call(kRandomFlagSite, kRandomFlag, reinterpret_cast<const void*>(&hk_random_flag)),
+                                 kRandomFlagSite));
+    return failed;
+}
 
 // ================================================================ install
 // The first half's hooks, in the order PTDE's install() puts them in (rules_part2.cpp's install() calls this where
@@ -3559,10 +4376,12 @@ int install_first_half() {
     failed += install_bonfires();
     failed += install_one("teams", install_team());
     failed += install_one("world tendency", install_tendency());
+    failed += install_world_events();
     failed += install_one("map event working flags stay local", install_event_step());
+    failed += install_event_runs();
     failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
     failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 3202-4078 are not ported to Remastered yet (their hooks are not in)");
+    failed += install_world_events_late();
     return failed;
 }
 

@@ -54,7 +54,8 @@ constexpr uintptr_t kPageNext = 0x4E0530;     // PTDE 0x00D453D0; an Arxan jump 
 constexpr uintptr_t kPageCall = 0x4E0411;     // PTDE 0x00D45521: the tick's call of kPageNext
 constexpr uintptr_t kLineStop = 0x4E09C0;     // PTDE 0x00D44410
 // kLineStop's return address when kPageNext found no page left: its call at 0x4E056E in page next's body chunk (which
-// the stub reaches; PTDE 0x00D453FF). Checked at run time (kRanOutCall), as the chunk sits behind an Arxan stub.
+// the stub reaches; PTDE 0x00D453FF): `call 0x4E09C0 ; xor al,al` (no page left), the same bytes in the file and in the
+// running game (the unwrapped image; the stub 0x4E0530 itself stays Arxan's jump). Checked at run time (kRanOutCall).
 constexpr uintptr_t kRanOut = 0x4E0573;
 constexpr uintptr_t kRanOutCallSite = 0x4E056E;
 constexpr uintptr_t kWorldChrMan = 0x1C77E50;  // PTDE 0x0137D644

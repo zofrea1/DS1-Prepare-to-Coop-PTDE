@@ -36,13 +36,18 @@
 //    GameDataMan+0xC8 + slot (PTDE +0x84; five bytes, the qword at +0xD0 next: three bytes of padding, room for up to
 //    eight others). Remastered's users go through GameDataMan's own getters (0x7555D0.. 0x758F80), each checking the
 //    slot against 4 or walking it to 5 (PTDE: 16 + 3 bounds, 9 block ends and 6 inline bytes spread over the game);
-//    outside them, three loops over the slots in the session manager (0x50BEEE, 0x50C0DE, 0x517FA5).
+//    outside them, two loops over the slots in the session manager (0x50BEEE, 0x50C0DE). Left at five: the walk
+//    0x517F60 (loop end 0x517FA5), which pairs slot n with dword n of a five-entry array in the session manager's
+//    object at +0x318 (0xC8 bytes, from 0x509AA0: five dwords, +0x14 an amount, +0x18 a count, five names of 0x22
+//    from +0x1C; its caller 0x4C8342 waits until every other non-invader's dword is set, then gives our character
+//    vt+0x3E8 the amount). Walked to seven it would read the amount and the count as the flags of slots 5 and 6, and
+//    the wait could hold for good; at five, slots 5 and 6 are not waited for (as its five names keep five). The
+//    array's writer is not in the dumped image's clear code (a call-time decrypted function, it seems).
 //  * WorldChrMan's player characters live in a set (+0x38 its count, +0x40 entries of 0x38; PTDE +0x24, four of 0x20),
 //    made by 0x33EE60 (from 0x36E1C6) as 6 x 0x38.
 // All of it is widened here before the game makes these objects (coop_install_early, from dearxan's callback), each
 // patch checked against the bytes it replaces; nothing changes at six. The inline bytes cap this build at kWideMax.
-// TODO(step 2, the rest): the floating health bars and the HUD's gauges for players past the game's own (PTDE: the
-// filler 0x1012C30, records MenuMan+0x8F4, FrpgMenuDlgFloatingPCGauge RTTI 0x13C8928's update).
+// The floating health bars are fed from every other player first (below), seven of them: eight players at most here.
 // Left alone: the bound `cmp ecx,6` at 0x120A44 (and 0x1209CB) belongs to the Battle of Stoicism arena's scoring
 // (no PTDE twin): 0x120980 checks a score packet (type 64, two bytes: the scorer's and the victim's member numbers)
 // against the arena's own slots, a vector at +0x70 mapping a member to one of the arena's six; the object (0x150
@@ -84,13 +89,13 @@ const Imm kLastSlot[] = {
     {0x758F40, {0x83, 0xF8, 0x04}, 3, 2, 1}, {0x758F90, {0x83, 0xF8, 0x04}, 3, 2, 1},
 };
 // `cmp reg, 5` before `jl`/`jb`: the slot count (the getters' searches, the free-slot search 0x7557C0, the session
-// manager's resets of every slot 0x50BEEE / 0x50C0DE and its walk 0x517FA5).
+// manager's resets of every slot 0x50BEEE / 0x50C0DE; not 0x517FA5, above).
 const Imm kSlotCount[] = {
     {0x75563D, {0x83, 0xF9, 0x05}, 3, 2, 1},       {0x7556BE, {0x83, 0xF9, 0x05}, 3, 2, 1},
     {0x7557DB, {0x48, 0x83, 0xF8, 0x05}, 4, 3, 1}, {0x758EBD, {0x83, 0xF8, 0x05}, 3, 2, 1},
     {0x758F0D, {0x83, 0xF8, 0x05}, 3, 2, 1},       {0x758F5D, {0x83, 0xF8, 0x05}, 3, 2, 1},
     {0x758FAD, {0x83, 0xF8, 0x05}, 3, 2, 1},       {0x50BEEE, {0x83, 0xFB, 0x05}, 3, 2, 1},
-    {0x50C0DE, {0x83, 0xFB, 0x05}, 3, 2, 1},       {0x517FA5, {0x83, 0xFB, 0x05}, 3, 2, 1},
+    {0x50C0DE, {0x83, 0xFB, 0x05}, 3, 2, 1},
     {0x755262, {0xBD, 0x05, 0x00, 0x00, 0x00}, 5, 1, 4},  // mov ebp,5: a walk of the records (0x754FF0)
 };
 // GameDataMan's constructor 0x754B10.
@@ -214,16 +219,116 @@ void clamps_tick() {
 }
 
 // ---------------------------------------------------------------- the floating health bars
-// The HUD's floating bars over other players (and NPC phantoms): PTDE's filler 0x1012C30 fed record `slot` from party
-// entry `slot` while `slot` < the party's count, so an NPC phantom in one of the party's entries could leave a player
-// without a bar; PTDE feeds the filler from bar_list instead (every other player first, then the party's NPC
-// phantoms). TODO(step 2): Remastered's filler and records (FrpgMenuDlgFloatingPCGauge's update, vt+0x80 for PTDE's
-// vt+0x40) are not matched yet; until they are the game's own filler runs and bars_fed() is false (session.cpp then
-// reads the party's entries, as the game does).
-constexpr int kGameBars = 7;  // PTDE's seven; Remastered's count is not matched yet
+// The HUD's floating bars over other players (and NPC phantoms) are gauges of class FrpgMenuDlgFloatingPCGauge
+// (vtable 0x13C8928), each drawing the record of its slot (property 1004, kept at +0x208): MenuMan ([0x1C88D98]) +
+// 0x908 + 0x28 * slot, seven records (the getter 0x71C780: slot <= 6; PTDE MenuMan+0x8F4 + 0x20 * slot), filled every
+// frame by 0x670010 (PTDE 0x1012C30) and read by the gauge's update (vt+0x80 -> 0x6F5D80) and placing (0x6F61A0). The
+// filler fed record `slot` from party entry `slot` while `slot` < the party's entries in use (+0x14): entry 0, our own
+// character, drawing nothing, and an NPC phantom in one of the entries could leave a player without a bar. As PTDE
+// (1.4.0 .. 2.6.0, eight players), the filler takes its characters from bar_list instead, at any player count: every
+// other player's character first (WorldChrMan's player set), then the party's entries but ours (its NPC phantoms). An
+// NPC never keeps a bar from a player; it gets one back as soon as a player leaves. Seven bars hold the seven others of
+// eight players, so the records stay the game's own (PTDE moved them and made more gauges in the HUD only past eight,
+// 2.7.0). Its line-of-sight test (one bar a frame, [0x1C840E0] going round modulo 7) is kept.
+constexpr int kGameBars = 7;
+constexpr uintptr_t kMenuManVar = 0x1C88D98;  // PTDE 0x013786D0
+constexpr uintptr_t kBarRecords = 0x908;      // PTDE 0x8F4
+constexpr uintptr_t kBarRecord = 0x28;        // PTDE 0x20
+constexpr uintptr_t kWcmVar = 0x1C77E50;      // WorldChrMan (game.h kWorldChrManVar)
+constexpr uintptr_t kChrByHandle = 0x3714B0;  // (rcx WorldChrMan, edx handle) -> character or 0 (PTDE 0xE3E340)
+constexpr uintptr_t kPartyGetter = 0x2C9C90;  // PartyMemberInfo ([GameMan+0xCC8])
+// 0x6700AA: mov eax, [rax+14h] (rax = the party list: its entries in use, the filler's count) ; movaps [rsp+180h],
+// xmm8. 0x670132: call 0x2E9B80 (rcx the list, edx the slot -> the handle of entry `slot`, -1 past the count).
+constexpr uintptr_t kBarsCount = 0x6700AA;
+static const uint8_t kBarsCountBytes[12] = {0x8B, 0x40, 0x14, 0x44, 0x0F, 0x29, 0x84, 0x24, 0x80, 0x01, 0x00, 0x00};
+constexpr uintptr_t kBarsHandleCall = 0x670132;
+constexpr uintptr_t kPartyHandle = 0x2E9B80;
 bool g_bars = false;
+// The stress test's "any character" (PTDE's bars_kind at the filler's PlayerIns test): kept for the test's API; the
+// Remastered filler's test (vt+0x140, 0x67015D) is not changed while stress.cpp is a stub.
 int32_t g_all_bars = 0;
 int g_want_extra = 0;
+uint32_t g_bar_handles[kGameBars] = {};
+uintptr_t g_bar_chrs[kGameBars] = {};
+int g_bar_count = 0;
+int32_t g_bar_count_box[6] = {};  // the filler reads its count at [rax+14h]: rax points 0x14 before [5]
+
+uintptr_t chr_of_handle(uintptr_t wcm, uint32_t handle) {
+    if (handle == 0xFFFFFFFF) return 0;
+    __try {
+        return reinterpret_cast<uintptr_t (*)(uintptr_t, uint32_t)>(va(kChrByHandle))(wcm, handle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+void bar_list() {
+    g_bar_count = 0;
+    uintptr_t wcm = 0, self = 0, set = 0, party = 0;
+    if (!read_ptr(va(kWcmVar), &wcm) || !wcm) return;
+    read_ptr(wcm + 0x68, &self);
+    auto add = [&](uint32_t handle, uintptr_t chr) {
+        if (g_bar_count >= kGameBars || !chr || chr == self) return;
+        for (int i = 0; i < g_bar_count; ++i) {
+            if (g_bar_chrs[i] == chr) return;
+        }
+        g_bar_handles[g_bar_count] = handle;
+        g_bar_chrs[g_bar_count] = chr;
+        ++g_bar_count;
+    };
+    // The other players first, every one of them (WorldChrMan+0x38 the count, +0x40 entries of 0x38; 0 is ours),
+    // under their own handle (ChrIns+8), as the game finds them.
+    uint32_t n = 0;
+    if (read32(wcm + 0x38, &n) && read_ptr(wcm + 0x40, &set) && set && n <= kMaxPlayers) {
+        for (uint32_t s = 1; s < n; ++s) {
+            uintptr_t chr = 0;
+            uint32_t handle = 0xFFFFFFFF;
+            if (!read_ptr(set + s * kSetEntry, &chr) || !chr || !read32(chr + 8, &handle)) continue;
+            if (chr_of_handle(wcm, handle) == chr) add(handle, chr);
+        }
+    }
+    // Then the party's members in the party's order: its NPC phantoms take the bars left (and a player the set
+    // above missed gets one here).
+    __try {
+        party = reinterpret_cast<uintptr_t (*)()>(va(kPartyGetter))();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        party = 0;
+    }
+    if (party) {
+        for (int i = 0; i < partylist::entries(); ++i) {
+            uint32_t handle = 0xFFFFFFFF;
+            if (read32(party + 0x1C + i * 0x14, &handle) && handle != 0xFFFFFFFF) {
+                add(handle, chr_of_handle(wcm, handle));
+            }
+        }
+    }
+}
+
+void hk_bars_count(Regs& r) {
+    bar_list();
+    g_bar_count_box[5] = g_bar_count;
+    r.rax = reinterpret_cast<uintptr_t>(&g_bar_count_box[5]) - 0x14;  // the filler's mov eax, [rax+14h] reads it
+}
+
+uint32_t hk_bar_handle(uintptr_t, int slot) {
+    return slot >= 0 && slot < g_bar_count ? g_bar_handles[slot] : 0xFFFFFFFF;
+}
+
+bool install_bars() {
+    const uint8_t call[1] = {0xE8};
+    if (!bytes_match(kBarsCount, kBarsCountBytes, sizeof(kBarsCountBytes)) ||
+        !bytes_match(kBarsHandleCall, call, 1)) {
+        return false;
+    }
+    // The handle first: alone it changes nothing (the filler's count stays the party's until the count's hook).
+    if (!redirect_call(kBarsHandleCall, kPartyHandle, reinterpret_cast<const void*>(&hk_bar_handle))) return false;
+    if (!mid_hook(kBarsCount, kBarsCountBytes, sizeof(kBarsCountBytes), &hk_bars_count)) {
+        LOG_ERROR("[coop] Floating health bars: the filler's count could not be hooked (%s); its handles are ours but "
+                  "for no bar", last_error());
+        return false;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------- install
 int install_all() {
@@ -315,6 +420,10 @@ bool install_early(int max_players) {
         g_max = kGameMax;
         g_remote = kGameRemote;
     }
+    // The bars at any player count: with an NPC phantom in one of the party's entries, the game's own filler could
+    // leave a player without one.
+    g_bars = install_bars();
+    if (!g_bars) LOG_ERROR("[coop] The floating health bars do not match this build (the party's alone)");
     if (g_max == kGameMax) return true;
     const int failed = install_all();
     if (failed != 0) {
@@ -333,11 +442,19 @@ int max_players() { return g_max; }
 
 bool bars_fed() { return g_bars; }
 
-uintptr_t bar_chr(int) { return 0; }
+uintptr_t bar_chr(int slot) { return g_bars && slot >= 0 && slot < g_bar_count ? g_bar_chrs[slot] : 0; }
 
-uintptr_t bar_record(int) { return 0; }  // TODO(step 2): MenuMan's records (PTDE +0x8F4 + 0x20 * slot)
+uintptr_t bar_record(int slot) {
+    uintptr_t mm = 0;
+    if (slot < 0 || slot >= kGameBars || !read_ptr(va(kMenuManVar), &mm) || !mm) return 0;
+    return mm + kBarRecords + static_cast<uintptr_t>(slot) * kBarRecord;
+}
 
-int bar_slot(uintptr_t) { return -1; }
+int bar_slot(uintptr_t rec) {
+    const uintptr_t first = bar_record(0);
+    if (!first || rec < first || rec >= first + kGameBars * kBarRecord || (rec - first) % kBarRecord != 0) return -1;
+    return static_cast<int>((rec - first) / kBarRecord);
+}
 
 int gauges() { return kGameBars; }
 
@@ -370,8 +487,8 @@ void tick() {
 void log_status() {
     if (g_max == kGameMax) return;
     LOG_INFO("[coop] More players: up to %d in a session (the game's records, slots and character set widened, its "
-             "network sessions made for %u, its network heap %u MB; the floating health bars stay with the game's "
-             "own; %s)", g_max, g_people, g_net_heap >> 20,
+             "network sessions made for %u, its network heap %u MB; the floating health bars %s; %s)", g_max, g_people,
+             g_net_heap >> 20, g_bars ? "show every other player, seven at most" : "stay with the party's",
              partylist::widened() ? "the party list widened" : "players past the party's entries have no party entry");
 }
 

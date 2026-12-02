@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+#include "game.h"
+
+#include "hook.h"
+#include "players.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cmath>
+#include <cstring>
+
+namespace coop::game {
+
+namespace {
+
+// Session (FrpgSessionManagerImp). x64: one calling convention, `this` in rcx.
+constexpr uintptr_t kCreateSession = 0x50A740;  // PTDE 0xD2D4F0 thiscall(sess, map, timeout): (sess, float) -> bool
+constexpr uintptr_t kJoinSession = 0x50AF20;    // PTDE 0xD2D320 (sess, NRSessionSearchResult*)
+constexpr uintptr_t kLeaveSession = 0x50B420;   // PTDE 0xD2B460 (esi = sess): (sess)
+constexpr uintptr_t kAbortSession = 0x50C1D0;   // PTDE 0xD2B060 stdcall(sess): state 0, no title transition
+// PTDE's invitation helpers (0x6FE430 refresh, 0x6F9D90 copy, 0x6F8D80 valid, 0x6F8EE0 serialize, 0x6F95D0 init,
+// 0x6F9770 deserialize, 0x6F9290 dtor, streams 0x592650 0x592910 0x592780 0x467560 0x570C80 0x570E40): Remastered's
+// session design does not use them (session-design.md); the twins the session map found are 0x1071530 (refresh, via
+// 0x50B4E0), 0x1068360 (copy), 0x1068D60 (valid), 0x10680F0 (init), 0x1068270 (dtor).
+constexpr uintptr_t kWarpKick = 0x4AE9C0;       // PTDE 0xD62930 WarpNextStageKick (Lua native), no arguments
+constexpr uintptr_t kSetFlagCore = 0x4F22B0;    // PTDE 0xD38CB0 (efm, id, value, 0)
+constexpr uintptr_t kGetFlagCore = 0x4F23D0;    // PTDE 0xD38C40 (efm, id, 0) -> bool
+constexpr uintptr_t kCallLua = 0x4A7520;        // PTDE 0xD65410 (script, name) -> bool
+
+// EventFlagMan: +0x218 the active store (what the flag lookup 0x4F39A0 reads), stores of 0xF8 bytes from +0x28 (the
+// own world's first, +0x120 the other world's; PTDE +0x10C, +0x14, +0x90).
+constexpr uintptr_t kEfmActive = 0x218;
+constexpr uintptr_t kEfmOwnStore = 0x28;
+
+// PlayerGameData (GameDataMan+0x10) and GameDataMan fields.
+constexpr uintptr_t kPgdHumanity = 0x84;    // PTDE 0x7C (likely: the +8 shift of the soul level)
+constexpr uintptr_t kPgdSoulLevel = 0x90;   // PTDE 0x88 (GetLocalPlayerSoulLv: 0x4B0C10 -> 0x2E0360)
+constexpr uintptr_t kPgdSouls = 0x94;       // PTDE 0x8C (likely: the +8 shift)
+constexpr uintptr_t kPgdRing1 = 0x288;      // PTDE 0x280 (likely: the +8 shift)
+constexpr uintptr_t kPgdRing2 = 0x28C;      // PTDE 0x284
+constexpr uintptr_t kGdmDeaths = 0x98;      // PTDE 0x5C (AddDeathCount: 0x4B01F0 -> 0x7589D0; PTDE 0xD5DE20)
+
+// Characters.
+constexpr uintptr_t kWcmPlayer = 0x68;       // PTDE 0x3C
+constexpr uintptr_t kWcmPlayerCount = 0x38;  // PTDE 0x24
+constexpr uintptr_t kWcmPlayers = 0x40;      // PTDE 0x28
+constexpr uintptr_t kWcmPlayerEntry = 0x38;  // PTDE 0x20
+constexpr uintptr_t kChrType = 0xD4;         // PTDE 0x70 (getter 0x322180)
+constexpr uintptr_t kChrCtrl = 0x68;         // PTDE 0x28
+constexpr uintptr_t kCtrlBody = 0x28;        // PTDE 0x1C (the physics body: +0x10 position, +0x4 facing)
+constexpr uintptr_t kCtrlAnim = 0x48;        // PTDE 0x2C (ActionCtrl), the animation played at +0x80 (PTDE +0x60)
+
+uintptr_t deref(uintptr_t rva) {
+    uintptr_t v = 0;
+    return read_ptr(image() + rva, &v) ? v : 0;
+}
+
+template <typename T>
+T field(uintptr_t base, uintptr_t off, T fallback) {
+    if (!base) return fallback;
+    T v;
+    __try {
+        std::memcpy(&v, reinterpret_cast<const void*>(base + off), sizeof(T));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return fallback;
+    }
+    return v;
+}
+
+template <typename T>
+void put(uintptr_t base, uintptr_t off, T v) {
+    if (!base) return;
+    std::memcpy(reinterpret_cast<void*>(base + off), &v, sizeof(T));
+}
+
+template <typename Fn>
+Fn fn(uintptr_t rva) {
+    return reinterpret_cast<Fn>(image() + rva);
+}
+
+}  // namespace
+
+uintptr_t game_man() { return deref(kGameManVar); }
+uintptr_t game_data_man() { return deref(kGameDataManVar); }
+uintptr_t sess_man() { return deref(kSessManVar); }
+uintptr_t event_flag_man() { return deref(kEventFlagManVar); }
+
+uintptr_t player() {
+    const uintptr_t wcm = deref(kWorldChrManVar);
+    return wcm ? field<uintptr_t>(wcm, kWcmPlayer, 0) : 0;
+}
+
+uintptr_t player_game_data() {
+    const uintptr_t gdm = game_data_man();
+    return gdm ? field<uintptr_t>(gdm, 0x10, 0) : 0;
+}
+
+int session_state() { return field<int>(sess_man(), kSessState, 0); }
+int join_step() { return field<int>(sess_man(), kSessJoinStep, 0); }
+void set_join_step(int step) { put<int>(sess_man(), kSessJoinStep, step); }
+
+int member_count() {
+    const uintptr_t s = sess_man();
+    if (!s) return 0;
+    const uintptr_t b = field<uintptr_t>(s, kSessMembersBegin, 0), e = field<uintptr_t>(s, kSessMembersEnd, 0);
+    return e >= b ? static_cast<int>((e - b) / kSessMemberSize) : 0;
+}
+
+uint32_t pending_send_bytes() { return field<uint32_t>(sess_man(), 0x188, 0); }
+
+bool own_world() { return field<uint8_t>(game_man(), kGmOwnWorld, 1) != 0; }
+int chr_type() { return field<int>(player(), kChrType, -1); }
+int map_id() { return -1; }  // PTDE PlayerIns+0x444: not found on Remastered yet
+
+bool position(Vec3* pos, float* angle) {
+    const uintptr_t p = player();
+    if (!p) return false;
+    const uintptr_t ctrl = field<uintptr_t>(p, kChrCtrl, 0);
+    const uintptr_t body = field<uintptr_t>(ctrl, kCtrlBody, 0);
+    if (!body) return false;
+    *pos = field<Vec3>(body, 0x10, Vec3{0, 0, 0});
+    if (angle) *angle = field<float>(body, 0x4, 0.0f);
+    return true;
+}
+
+int chr_action(uintptr_t chr) {
+    const uintptr_t ctrl = chr ? field<uintptr_t>(chr, kChrCtrl, 0) : 0;
+    const uintptr_t anim = ctrl ? field<uintptr_t>(ctrl, kCtrlAnim, 0) : 0;
+    return anim ? field<int>(anim, 0x80, -1) : -1;
+}
+
+bool chr_position(uintptr_t chr, Vec3* pos) {
+    const uintptr_t ctrl = field<uintptr_t>(chr, kChrCtrl, 0);
+    const uintptr_t body = field<uintptr_t>(ctrl, kCtrlBody, 0);
+    if (!body) return false;
+    *pos = field<Vec3>(body, 0x10, Vec3{0, 0, 0});
+    return true;
+}
+
+int play_region() { return -1; }  // PTDE PlayerIns+0x284: not found on Remastered yet
+
+bool invasion_point(int, const Vec3&, int, float, float, InvasionPoint*) {
+    return false;  // PTDE WorldPointManImp 0x137D6E8 and its region tables: not found on Remastered yet
+}
+
+std::vector<uintptr_t> remote_player_chrs() {
+    std::vector<uintptr_t> out;
+    const uintptr_t wcm = deref(kWorldChrManVar);
+    const uint32_t n = field<uint32_t>(wcm, kWcmPlayerCount, 0);
+    const uintptr_t arr = field<uintptr_t>(wcm, kWcmPlayers, 0);
+    if (!arr) return out;
+    const uintptr_t me = player();
+    for (uint32_t i = 1; i < n && i < static_cast<uint32_t>(players::kMaxPlayers); ++i) {
+        const uintptr_t chr = field<uintptr_t>(arr, i * kWcmPlayerEntry, 0);
+        if (chr && chr != me) out.push_back(chr);
+    }
+    return out;
+}
+
+bool is_remote_player(uintptr_t chr) {
+    if (!chr) return false;
+    const uintptr_t wcm = deref(kWorldChrManVar);
+    const uint32_t n = field<uint32_t>(wcm, kWcmPlayerCount, 0);
+    const uintptr_t arr = field<uintptr_t>(wcm, kWcmPlayers, 0);
+    if (!arr) return false;
+    for (uint32_t i = 1; i < n && i < static_cast<uint32_t>(players::kMaxPlayers); ++i) {
+        if (field<uintptr_t>(arr, i * kWcmPlayerEntry, 0) == chr) return chr != player();
+    }
+    return false;
+}
+
+uint32_t anim_state(uintptr_t, int) { return 0xFFFFFFFF; }  // PTDE 0xE2C030: not found on Remastered yet
+uintptr_t manipulator(uintptr_t) { return 0; }               // PTDE ChrCtrl+0x54: not found on Remastered yet
+uintptr_t override_manipulator(uintptr_t) { return 0; }      // PTDE ChrCtrl+0x244: not found on Remastered yet
+
+int last_bonfire() { return field<int>(game_man(), kGmLastBonfire, -1); }
+bool loading() { return player() == 0; }
+bool in_game() { return player_game_data() != 0 && player() != 0; }
+
+float stop_idle_timer() {
+    const uintptr_t s = sess_man();
+    if (!s) return 0;
+    const float left = field<float>(s, kSessIdleTimer, -1.0f);
+    if (left > 0) put<float>(s, kSessIdleTimer, -1.0f);
+    return left > 0 ? left : 0;
+}
+
+bool create_session(int /*map: Remastered's create takes none*/, float timeout) {
+    const uintptr_t s = sess_man();
+    if (!s) return false;
+    return fn<bool (*)(uintptr_t, float)>(kCreateSession)(s, timeout);
+}
+
+bool build_invitation(int, int, std::vector<uint8_t>*) { return false; }  // see game.h
+
+bool join_from_invitation(const uint8_t*, uint32_t, int, const Vec3&, float) { return false; }  // see game.h
+
+void leave_session() {
+    const uintptr_t s = sess_man();
+    if (!s) return;
+    fn<void (*)(uintptr_t)>(kLeaveSession)(s);
+}
+
+void abort_session() {
+    const uintptr_t s = sess_man();
+    if (!s) return;
+    __try {
+        fn<void (*)(uintptr_t)>(kAbortSession)(s);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void keep_room_open() {
+    const uintptr_t s = sess_man();
+    if (!s) return;
+    put<float>(s, kSessRoomTimer, -1.0f);
+    put<uint8_t>(s, kSessLocked, 0);
+}
+
+bool flag(int id) {
+    const uintptr_t efm = event_flag_man();
+    if (!efm || id < 0) return false;
+    return fn<bool (*)(uintptr_t, int, int)>(kGetFlagCore)(efm, id, 0);
+}
+
+void set_flag(int id, bool on) {
+    const uintptr_t efm = event_flag_man();
+    if (!efm || id < 0) return;
+    fn<void (*)(uintptr_t, int, bool, int)>(kSetFlagCore)(efm, id, on, 0);
+}
+
+void set_own_world_flag(int id, bool on) {
+    const uintptr_t efm = event_flag_man();
+    if (!efm) return;
+    const uintptr_t active = field<uintptr_t>(efm, kEfmActive, 0);
+    put<uintptr_t>(efm, kEfmActive, efm + kEfmOwnStore);
+    set_flag(id, on);
+    put<uintptr_t>(efm, kEfmActive, active);
+}
+
+int bonfire_map(int bonfire) {
+    if (bonfire < 0) return -1;
+    const int area = (bonfire / 100000) % 100;
+    const int block = (bonfire / 10000) % 10;
+    if (area == 99) return -1;
+    return (area << 24) | (block << 16);
+}
+
+void warp(int map, int point) {
+    const uintptr_t gm = game_man();
+    if (!gm || !player_game_data()) return;
+    put<int>(gm, kGmWarpMap, map);
+    put<int>(gm, kGmWarpPoint, point);
+    if (point < 0) put<uint8_t>(gm, kGmUseBonfire, 1);
+    fn<void (*)()>(kWarpKick)();
+}
+
+bool call_lua(const char* name) {
+    // As 0x485C10 does for OnIrregularLeaveSession (PTDE 0xD2D2F0): the script is [[0x1C7B1B0] + 8].
+    uintptr_t events = 0, script = 0;
+    if (!read_ptr(image() + kLuaEventsVar, &events) || !events || !read_ptr(events + 8, &script) || !script) {
+        return false;
+    }
+    __try {
+        return fn<bool (*)(uintptr_t, const char*)>(kCallLua)(script, name);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int soul_level() { return field<int>(player_game_data(), kPgdSoulLevel, 0); }
+void test_wear_ring(int id) {
+    if (const uintptr_t pgd = player_game_data()) put<int>(pgd, kPgdRing1, id);
+}
+bool ring_equipped(int id) {
+    const uintptr_t pgd = player_game_data();
+    return pgd && (field<int>(pgd, kPgdRing1, -1) == id || field<int>(pgd, kPgdRing2, -1) == id);
+}
+int souls() { return field<int>(player_game_data(), kPgdSouls, 0); }
+void set_souls(int value) { put<int>(player_game_data(), kPgdSouls, value < 0 ? 0 : value); }
+int humanity() { return field<int>(player_game_data(), kPgdHumanity, 0); }
+void set_humanity(int value) { put<int>(player_game_data(), kPgdHumanity, value < 0 ? 0 : value); }
+int death_count() { return field<int>(game_data_man(), kGdmDeaths, 0); }
+
+}  // namespace coop::game

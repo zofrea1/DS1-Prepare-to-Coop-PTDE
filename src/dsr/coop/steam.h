@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+#pragma once
+
+// Steam for the seamless co-op module, through PTDE's own steam_api.dll (SteamMatchMaking009,
+// SteamNetworking005). The module keeps its own invisible lobby for finding the session and talks to the
+// other players on a private peer-to-peer channel; the game's session uses its own lobby and channels 0/1.
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace coop::steam {
+
+constexpr int kChannel = 9;  // the game reads channels 0 and 1
+
+// Before the game initialises Steam (DllMain): run as `app_id`, and get a per-frame tick on the game thread
+// (right after the game's SteamAPI_RunCallbacks). A non-empty `game_tag` limits the game's own lobbies
+// (sessions, signs, invasions, messages) to players with the same tag.
+bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag, bool game_net_log);
+// LinkUnmoddedGames: some of the game's own searches for the players it links with go out without our tag, so our game
+// links with unmodded PTDE games on Spacewar too (they could already link with us). `links` gives how many games the
+// game is linked with now (the untagged searches stop at 15 of the 20, keeping room for Prepare to Co-op players).
+void set_link_unmodded(bool on, int (*links)());
+bool link_unmodded();
+// The low halves (lobby key 2000000f) of games holding many lobbies, left out of the untagged searches (netlog.cpp's
+// count finds them).
+void set_flooding_games(const std::vector<std::string>& low_halves);
+// After SteamAPI_Init: interfaces and callbacks. Safe to call every frame; true once ready.
+bool ready();
+uint32_t app_id();
+uint64_t self();
+std::string persona(uint64_t id);
+// Steam's clock (Unix seconds), the same in every game; 0 when Steam cannot say.
+uint32_t server_time();
+
+// Lobbies. Results arrive on the game thread from inside SteamAPI_RunCallbacks.
+using LobbyResult = std::function<void(bool ok, uint64_t lobby)>;
+void create_lobby(int max_members, LobbyResult done);
+// `not_equal`: keys whose value must differ; a lobby without the key does not pass (Steam, 2026-11-26). Steam returns
+// at most 50.
+void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>& equal,
+                         const std::vector<std::pair<std::string, std::string>>& not_equal, int max_results,
+                         std::function<void(std::vector<uint64_t>)> done);
+void find_lobbies(const std::vector<std::pair<std::string, std::string>>& equal, int max_results,
+                  std::function<void(std::vector<uint64_t>)> done);
+void join_lobby(uint64_t lobby, LobbyResult done);
+void leave_lobby(uint64_t lobby);
+bool set_lobby_data(uint64_t lobby, const char* key, const char* value);
+std::string lobby_data(uint64_t lobby, const char* key);
+// Every key and value of a lobby (one from a search result, or one we are in).
+std::vector<std::pair<std::string, std::string>> lobby_all_data(uint64_t lobby);
+void set_lobby_joinable(uint64_t lobby, bool joinable);
+uint64_t lobby_owner(uint64_t lobby);
+std::vector<uint64_t> lobby_members(uint64_t lobby);
+// We are among `lobby`'s members. A lost connection to Steam takes us out of every lobby, and Steam deletes a lobby
+// its last member left.
+bool in_lobby(uint64_t lobby);
+// The connection to Steam's servers: false from Steam's word that it is lost until it is back. reconnects() counts
+// the returns.
+bool online();
+int reconnects();
+
+// Called when someone enters (true) or leaves (false) a lobby we are in.
+void on_lobby_member(std::function<void(uint64_t lobby, uint64_t user, bool entered)> fn);
+
+// Peer to peer on kChannel.
+bool send(uint64_t to, const void* data, uint32_t size, bool reliable);
+void poll(const std::function<void(uint64_t from, const uint8_t* data, uint32_t size)>& fn);
+void accept(uint64_t peer);  // let `peer` open a P2P session with us
+// Asked for a session request from a player not accepted yet: true lets them in at once (a lobby member whose entry
+// Steam has not told us of yet).
+void set_accept_check(std::function<bool(uint64_t peer)> fn);
+void close(uint64_t peer);
+void on_p2p_failed(std::function<void(uint64_t peer, int error)> fn);
+
+}  // namespace coop::steam

@@ -14,6 +14,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "motion.h"
 #include "partylist.h"
 #include "session.h"
 #include "spectate.h"
@@ -3179,35 +3180,327 @@ int install_bonfires() {
     return failed;
 }
 
-// ================================================================ not ported yet
-// PTDE rules.cpp lines 2894-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
-// initial values. Each moves up as its section is ported.
+// ---------------------------------------------------------------- teams (Ominous Tome, invaders)
+// Who may hit whom comes from the team relation table (0x1A2B020, 19 x 19 bytes, row attacker, column target,
+// 1 = hostile; PTDE 0x12DF268), read with each character's team (chr+0xD8, PTDE +0x74; 0x322380 returns it, or 0xF
+// while state 0x84 is on; PTDE 0xE68C80). Most callers inline that lookup, so the team itself is changed on the
+// characters. Players are team 1 (4 hollow). Remastered Seamless Co-op puts allies on 0xF ("allies hostile") or 0x12
+// ("teams") and invaders on 0x10: Remastered has a second, more hostile relation table in which 0xF is hostile to every
+// team. PTDE has only the first table, where 0xF is friendly to players; its team hostile to everyone (players,
+// enemies, bosses and itself) is 13, and 16 (invaders) is hostile to players and to itself (and to 13 .. 18), the
+// game's own black phantoms 3 to players and to 13 .. 18 only. (PTC uses PTDE's teams on Remastered too: the first
+// table is the same.)
+// Invaders in one world (2.8.0, the user's wish: a band of invaders must mind its swings): each invader's game used to
+// keep the others on the game's own team 3 and itself on 16, and the table has 3 -> 16 hostile but 16 -> 3 not, so one
+// game took the other invader for an enemy and the other for an ally: a backstab began and did no damage (2026-11-26,
+// a band of three). Now each invader's game puts the other invaders on 16 too, when their game does the same
+// (RemotePlayer::friendly_fire), and 16 harms 16 both ways in every game. Lock-on keeps them out (teams_neutral), as it
+// keeps allies out under the Ominous Tome's friendly fire: they are still one team.
+namespace {
+constexpr uintptr_t kTeamType = 0x322380;  // PTDE 0x00E68C80 (rcx chr) -> team
+constexpr uintptr_t kTeamOffset = 0xD8;    // PTDE 0x74
+constexpr int kTeamEveryone = 13;
+constexpr int kTeamInvader = 16;
+using TeamFn = int (*)(uintptr_t chr);
+void* g_team_orig = nullptr;
+std::map<uintptr_t, int> g_team_saved;  // character -> its team before we changed it
+// WorldChrMan's players (PTDE +0x24 count, +0x28 array of 0x20-byte records): the character first in each record.
+constexpr uintptr_t kWcmPlayerCount = 0x38, kWcmPlayers = 0x40, kWcmPlayerSize = 0x38;
+}  // namespace
 
 std::vector<RemotePlayer> g_remote;
-bool is_remote_player(uintptr_t) { return false; }
-void apply_teams() {}
+
+bool is_remote_player(uintptr_t chr) {
+    const uintptr_t wcm = world_chr_man();
+    uint32_t n = 0;
+    uintptr_t arr = 0;
+    if (!wcm || !read32(wcm + kWcmPlayerCount, &n) || !read_ptr(wcm + kWcmPlayers, &arr) || !arr) return false;
+    for (uint32_t i = 1; i < n && i < 8; ++i) {
+        uintptr_t p = 0;
+        if (read_ptr(arr + i * kWcmPlayerSize, &p) && p == chr) return true;
+    }
+    return false;
+}
+
+namespace {
+// The team a player's character gets under the session's rules, -1 = the game's own.
+int wanted_team(uintptr_t chr) {
+    if (!g_state.active || g_state.leaving || !chr) return -1;
+    if (chr == game::player()) return g_state.invader ? kTeamInvader : -1;
+    for (const auto& r : g_remote) {
+        if (r.chr != chr || !r.known) continue;
+        // We invade: the world's players keep a player team, hostile to ours; another invader shares ours (when their
+        // game does the same: see above).
+        if (g_state.invader) return r.invader && r.friendly_fire ? kTeamInvader : -1;
+        if (r.invader) return kTeamInvader;
+        // Allies hostile, or free for all: everyone fights everyone.
+        if (g_state.world_rules == 1 || g_state.world_rules == 3) return kTeamEveryone;
+        if (g_state.world_rules == 2) {
+            // Teams: the host against the guests.
+            if (g_state.host) return kTeamEveryone;
+            return r.host ? kTeamEveryone : -1;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+// The world rules make another player hostile for fighting only (friendly fire): checks that are not about
+// hitting someone run with the teams the game gave the characters (see teams_neutral).
+int g_neutral = 0;
+
+int team_override(uintptr_t chr) {
+    if (!g_state.active || g_state.leaving || !chr || g_neutral) return -1;
+    if (chr != game::player() && !is_remote_player(chr)) return -1;
+    return wanted_team(chr);
+}
+
+void write_team(uintptr_t chr, int team) {
+    __try {
+        *ptr<int>(chr + kTeamOffset) = team;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+}  // namespace
+
+// Every frame: the wanted teams on the characters, the old ones back when the rules no longer apply.
+void apply_teams() {
+    if (game::loading()) {
+        g_team_saved.clear();  // the characters are gone
+        return;
+    }
+    std::vector<uintptr_t> chrs;
+    if (const uintptr_t me = game::player()) chrs.push_back(me);
+    for (const auto& r : g_remote) {
+        if (r.chr && is_remote_player(r.chr)) chrs.push_back(r.chr);
+    }
+    for (uintptr_t chr : chrs) {
+        const int want = wanted_team(chr);
+        auto it = g_team_saved.find(chr);
+        if (want >= 0) {
+            uint32_t cur = 0;
+            if (!read32(chr + kTeamOffset, &cur)) continue;
+            if (it == g_team_saved.end()) {
+                g_team_saved[chr] = static_cast<int>(cur);
+                LOG_INFO("[coop] Team of %s character %p: %u -> %d", chr == game::player() ? "our" : "a remote",
+                         reinterpret_cast<void*>(chr), cur, want);
+            }
+            if (static_cast<int>(cur) != want) write_team(chr, want);
+        } else if (it != g_team_saved.end()) {
+            write_team(chr, it->second);
+            LOG_INFO("[coop] Team of character %p back to %d", reinterpret_cast<void*>(chr), it->second);
+            g_team_saved.erase(it);
+        }
+    }
+    // Characters that left keep nothing of ours.
+    for (auto it = g_team_saved.begin(); it != g_team_saved.end();) {
+        bool present = false;
+        for (uintptr_t c : chrs) present |= c == it->first;
+        it = present ? std::next(it) : g_team_saved.erase(it);
+    }
+}
+
+namespace {
+// Friendly fire (Ominous Tome, world rules 1) puts allies on team 13 so they can hurt each other. Lock-on and the
+// bonfire's "an enemy is here" check are not part of that: they run with the teams the game gave the characters.
+// Teams mode (world rules 2) keeps team 13 for those checks, so opponents lock on and a nearby opponent blocks a rest,
+// and so does free for all (world rules 3, 1.4.0): the same teams as friendly fire, with every ally to lock on to.
+bool friendly_fire_only() { return g_state.active && g_state.world_rules == 1; }
+
+// A character whose team the world rules or an invasion changed for fighting only: an ally under the Tome's friendly
+// fire, or another invader in our invader's game (2.8.0).
+bool fighting_only(uintptr_t chr, int want) {
+    if (want == kTeamEveryone) return friendly_fire_only();
+    return want == kTeamInvader && g_state.invader && chr != game::player();
+}
+
+void teams_neutral() {
+    if (g_neutral++ != 0) return;
+    for (const auto& [chr, saved] : g_team_saved) {
+        if (fighting_only(chr, wanted_team(chr))) write_team(chr, saved);
+    }
+}
+
+void teams_restore() {
+    if (g_neutral <= 0 || --g_neutral != 0) return;
+    for (const auto& [chr, saved] : g_team_saved) {
+        const int want = wanted_team(chr);
+        if (fighting_only(chr, want)) write_team(chr, want);
+    }
+}
+
+// Lock-on (0x40B0F0: rcx LockTgtMan, xmm1 dt, r8; PTDE 0xDBACD0, called every frame at 0xE4025B and 0xE41BD9; here
+// from the WorldChrMan update at 0x36E602 and 0x36E88F) keeps the lockable points whose character is hostile to the
+// player. Friendly fire (the Ominous Tome, and invaders among themselves since 2.8.0) lets allies hurt each other but
+// not lock on to each other, so the lock-on runs with the teams the game gave them.
+constexpr uintptr_t kLockOn = 0x40B0F0;                        // PTDE 0x00DBACD0
+constexpr uintptr_t kLockOnSites[] = {0x36E602, 0x36E88F};  // PTDE 0x00E41BD9, 0x00E4025B
+using LockOnFn = void (*)(uintptr_t ltm, float dt, uintptr_t arg);
+
+void hk_lock_on(uintptr_t ltm, float dt, uintptr_t arg) {
+    teams_neutral();
+    game_fn<LockOnFn>(kLockOn)(ltm, dt, arg);
+    teams_restore();
+}
+
+// The bonfire refuses a rest while a character hostile to players is about and fighting (0x372320: rcx WorldChrMan,
+// edx block, called from the bonfire object at 0x4CD6AC, which keeps the answer at bonfire+0x4B; PTDE 0xE3DF90 from
+// 0xD58B49: a "yes" offers the bonfire's "cannot use" prompt instead of the rest, as HasPartyMembers does). A player
+// made hostile by the world rules does not count, so a companion does not lock the bonfire. A living co-op teammate
+// in a boss fight does: a rest resets every player's world, the boss's and its arena's too in the middle of that
+// fight, while a boss fight is won or lost by the team together (spectate.cpp). A teammate who fell and spectates
+// does not count, so a rest still ends a fight nobody is left to finish.
+// The same answer is what stands a sitting player up: every shop of the bonfire talk (Level Up, Attune Magic,
+// the Bottomless Box, Reinforce, Repair, the warp list) leaves through its closing states as soon as the bonfire's
+// button is unavailable (talk function 37, the button's state), the game's own way out when an enemy comes near. A
+// player who sat down before the fight began keeps the bonfire instead: the rest that resets the world is behind
+// them, and what the menu does after it is their own (the warp rows close for the fight, see travel_closed).
+constexpr uintptr_t kBonfireFoes = 0x372320;      // PTDE 0x00E3DF90
+constexpr uintptr_t kBonfireFoesSite = 0x4CD6AC;  // PTDE 0x00D58B49
+using BonfireFoesFn = bool (*)(uintptr_t wcm, uintptr_t block);
+
+// The local player sits at a bonfire, past its rest: the sitting loop (7701, 7711, 7721: the three ways to sit) or a
+// ceremony played seated, kindling (7699) or Reverse Hollowing (7697). Not sitting down (7700, 7710, 7720: the rest
+// happens during it), the first lighting (7698, which leads into a rest), standing up (7702, 7712, 7722) or the warp
+// (7725). Between a seated ceremony and the loop that follows it no event animation may be held for a moment, which
+// is bridged for a second.
+bool seated_anim(int anim) {
+    return anim == 7701 || anim == 7711 || anim == 7721 || anim == 7699 || anim == 7697;
+}
+
+bool at_bonfire() {
+    static ULONGLONG seated_at = 0;
+    const int anim = motion::remote_open_anim(game::player());
+    const ULONGLONG t = GetTickCount64();
+    if (seated_anim(anim)) {
+        seated_at = t;
+        return true;
+    }
+    return anim == 0 && seated_at != 0 && t - seated_at < 1000;
+}
+
+bool teammate_boss_fight() {
+    return seamless_rules() && !g_state.invader && g_state.teammate_boss_fight && !at_bonfire();
+}
+
+bool hk_bonfire_foes(uintptr_t wcm, uintptr_t block) {
+    teams_neutral();
+    const bool foes = game_fn<BonfireFoesFn>(kBonfireFoes)(wcm, block);
+    teams_restore();
+    return foes || teammate_boss_fight();
+}
+
+int hk_team(uintptr_t chr) {
+    const int team = team_override(chr);
+    return team != -1 ? team : reinterpret_cast<TeamFn>(g_team_orig)(chr);
+}
+}  // namespace
+
+bool install_bonfire_foes() {
+    return hooked(redirect_call(kBonfireFoesSite, kBonfireFoes, reinterpret_cast<const void*>(&hk_bonfire_foes)),
+                  kBonfireFoesSite);
+}
+
+int install_lock_on() {
+    int bad = 0;
+    for (uintptr_t site : kLockOnSites) {
+        if (!hooked(redirect_call(site, kLockOn, reinterpret_cast<const void*>(&hk_lock_on)), site)) ++bad;
+    }
+    return bad;
+}
+
+bool install_team() {
+    // push rbx ; sub rsp,20h ; mov ebx,[rcx+0D8h] ; mov rcx,[rcx+278h]
+    static const uint8_t k[19] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x99, 0xD8, 0x00,
+                                  0x00, 0x00, 0x48, 0x8B, 0x89, 0x78, 0x02, 0x00, 0x00};
+    g_team_orig = detour(kTeamType, k, sizeof(k), reinterpret_cast<void*>(&hk_team));
+    return hooked(g_team_orig != nullptr, kTeamType);
+}
+
+// ---------------------------------------------------------------- world tendency (Cursed Pendant)
+// EcTestTendency (event condition, vtable 0x1400B48 slot 1 = 0x7EA870, rcx = the condition; PTDE vtable 0x11DE5F0
+// slot 1 = 0xBB1810): condition +0x28 tendency (0 white, 1 black), +0x29 comparison, result in bit 0 of +0x10 (PTDE
+// +0x18, +0x19, +8). Remastered Seamless Co-op replaces world tendency: white tests are never true; black "above" (2)
+// is true and black "at most" (5) is false exactly while the host's world is cursed by the Cursed Pendant; other black
+// tests keep their result.
+namespace {
+constexpr uintptr_t kTendencyVtable = 0x1400B48;  // PTDE 0x011DE5F0
+constexpr uintptr_t kTendencyTest = 0x7EA870;     // PTDE 0x00BB1810
+uintptr_t g_tendency_orig = 0;
+
+void hk_tendency(uint8_t* cond, uintptr_t, uintptr_t) {
+    const uint8_t type = cond[0x28];
+    const uint8_t cmp = cond[0x29];
+    if (type == 0) {
+        cond[kCondResult] &= 0xFE;
+        return;
+    }
+    if (cmp == 2) {
+        cond[kCondResult] = (cond[kCondResult] & 0xFE) | (g_state.infection ? 1 : 0);
+    } else if (cmp == 5) {
+        cond[kCondResult] = (cond[kCondResult] & 0xFE) | (g_state.infection ? 0 : 1);
+    }
+}
+}  // namespace
+
+bool install_tendency() {
+    return hooked(swap_pointer(kTendencyVtable + 8, kTendencyTest, reinterpret_cast<const void*>(&hk_tendency),
+                               &g_tendency_orig), kTendencyVtable + 8);
+}
+
+// The disasters themselves are the maps' events. In 14 maps one event waits for black tendency over 50 for six
+// frames in a row and then sets the map's disaster flag (e.g. 11010050, the Undead Burg's 13 black phantoms),
+// which another event turns into enabled black phantoms; after 600 s it ends the disaster only if the
+// tendency is no longer black (flag 1xx15075). A third event ends it at once when 1xx15075 or the global flag
+// 735 is on: it clears 735, the disaster flag and 1xx15075, and kills the phantoms. Ash Lake and the Undead
+// Asylum have one phantom each, enabled while black and killed when the tendency drops, behind a flag that
+// stays on. The disaster flags are saved like any other, so a map that was cursed and is not loaded would bring
+// its phantoms back for another 600 s on the next visit. Lifting the curse therefore clears every map's disaster
+// flag, and sets 735 when the current map has the event that ends its disaster at once. A guest's game copies the
+// flags set in the host's world into the guest's own world (after_set_flag), but not these: a disaster of the host's
+// world, from the curse or the host's own black tendency, would otherwise follow the guest home and bring the
+// phantoms there for 600 s.
 const int kDisasterFlags[16] = {11000050, 11010050, 11100050, 11200050, 11210080, 11300050, 11310060, 11325090,
                                 11400080, 11410050, 11500050, 11510050, 11600050, 11700050, 11800050, 11815090};
+
 namespace {
 bool disaster_flag(int id) {
     return std::find(std::begin(kDisasterFlags), std::end(kDisasterFlags), id) != std::end(kDisasterFlags);
 }
+}  // namespace
+
+// Maps (area << 24 | block << 16) whose events end the disaster when flag 735 (kDisasterEnd) is on.
+const int kDisasterEndMaps[14] = {0x0A000000, 0x0A010000, 0x0B000000, 0x0C000000, 0x0C010000,
+                                  0x0D000000, 0x0D010000, 0x0E000000, 0x0E010000, 0x0F000000,
+                                  0x0F010000, 0x10000000, 0x11000000, 0x12000000};
+
+// The rest of a disaster stays in the host's world as well: each map's "ended" flag (1xx15075 above; the id
+// differs per map), 735, and 5000 / 5001, which the events set when a disaster starts and ends. The game shows
+// "Disasters are gone after the defeat of the Gravelord Servant" whenever 5001 is on (PTDE 0xD78E85), then clears
+// 4300, 5000 and 5001 straight in the active store (PTDE 0xD60190, not through the flag setter). Copied into a guest's
+// own world, 5001 was never cleared there and showed that notice at home; lifting a host's curse (735 -> the end
+// event -> 5001) did it every time. A 735 copied home and not cleared by the end event here (it had already run on
+// this load) ended the guest's own next disaster at once.
+namespace {
 constexpr int kDisasterEndFlags[] = {11005085, 11015075, 11105075, 11205085, 11215095, 11305069, 11315045,
                                      11405095, 11415095, 11505095, 11515045, 11605095, 11705085, 11805095};
 }  // namespace
+
 bool host_disaster_flag(int id) {
     return disaster_flag(id) || id == kDisasterEnd || id == 5000 || id == 5001 ||
            std::find(std::begin(kDisasterEndFlags), std::end(kDisasterEndFlags), id) != std::end(kDisasterEndFlags);
 }
+
+// ================================================================ not ported yet
+// PTDE rules.cpp lines 3202-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
+// initial values. Each moves up as its section is ported.
+
 // The map of a map event: ids 1AABxxxx are area AA, block B (11015302: m10_01, 0A010000). -1 for common events.
 int event_map(int id) {
     if (id < 10000000 || id >= 20000000) return -1;
     return ((id / 100000) % 100) << 24 | ((id / 10000) % 10) << 16;
 }
 void lift_step(uintptr_t) {}
-const int kDisasterEndMaps[14] = {0x0A000000, 0x0A010000, 0x0B000000, 0x0C000000, 0x0C010000,
-                                  0x0D000000, 0x0D010000, 0x0E000000, 0x0E010000, 0x0F000000,
-                                  0x0F010000, 0x10000000, 0x11000000, 0x12000000};
 const InvaderLift kInvaderLifts[3] = {{11020301, 0x0A020000, 0x0A010000},
                                       {11600200, 0x10000000, 0x0A020000},
                                       {11510220, 0x0F010000, 0x0F010000}};
@@ -3250,6 +3543,8 @@ int install_first_half() {
     failed += install_one("guest's own items", install_items() == 0);
     failed += install_one("guest's own item and conversation flags", install_flag_store());
     failed += install_one("bonfire party check", install_has_party_bonfire());
+    failed += install_one("bonfire foes check", install_bonfire_foes());
+    failed += install_one("lock-on (friendly fire)", install_lock_on() == 0);
     failed += install_one("HavePartyMember (deaths)", install_have_party_member());
     failed += install_one("talk party check", install_has_party_talk());
     failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);
@@ -3262,10 +3557,12 @@ int install_first_half() {
     failed += install_one("respawn points set by events", install_respawn_point());
     failed += install_one("multiplayer walls", install_multiwall());
     failed += install_bonfires();
+    failed += install_one("teams", install_team());
+    failed += install_one("world tendency", install_tendency());
     failed += install_one("map event working flags stay local", install_event_step());
     failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
     failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 2894-4078 are not ported to Remastered yet (their hooks are not in)");
+    LOG_INFO("[coop] Rules, first half: PTDE lines 3202-4078 are not ported to Remastered yet (their hooks are not in)");
     return failed;
 }
 

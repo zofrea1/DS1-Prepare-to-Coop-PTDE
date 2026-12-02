@@ -2793,8 +2793,8 @@ bool boss_fight_in_world() {
 }
 
 // Where an invader arrives in our world, as the game's own invasions do: the black invasion point of the play
-// region we stand in (the collision's PlayRegionID, PlayerIns+0x284; one point per play region in the maps'
-// MSBs). Where our play region has none (connecting stretches the multiplayer walls used to close, Firelink
+// region we stand in (the collision's PlayRegionID, PlayerIns+0x354, PTDE +0x284; one point per play region in the
+// maps' MSBs). Where our play region has none (connecting stretches the multiplayer walls used to close, Firelink
 // Shrine, the Undead Asylum), the nearest point of our own map within kNearPoint across and kNearRise up or down;
 // with none in reach, on the host (false). Until 1.3.0 that was any point within 50 m in a straight line: from
 // Firelink, the New Londo Ruins' points below it, and the invader stood behind a lift the host had not used yet.
@@ -7674,15 +7674,14 @@ bool extra_seen(uint64_t origin, uint32_t seq) {
     return false;
 }
 
-// An event to every linked game but `except`, its id in each game's numbering. A PTDE game's own event already went
-// over PTDE's node network: it goes to Remastered games only (D77).
+// An event to every linked game but `except`. Its id is PTDE's numbering (bells::canonical_id, taken where it was
+// rung: only the ringer's game knows which bell its 10010 was; bells::received takes either). A PTDE game's own event
+// already went over PTDE's node network: it goes to Remastered games only (D77).
 void spread_event(int32_t id, uint64_t origin, uint8_t game, uint32_t seq, uint8_t hops, uint64_t except) {
     for (uint64_t to : linked_nodes()) {
         if (to == except || to == origin) continue;
-        const bool ptde = game_of_peer(to) != kGameRemastered;
-        if (ptde && game != kGameRemastered) continue;
-        const int32_t sent = ptde ? bells::canonical_id(id) : id;
-        send_extra(to, kDbEventMeddle, kPtdeKindEvent, origin, game, seq, hops, reinterpret_cast<const uint8_t*>(&sent),
+        if (game != kGameRemastered && game_of_peer(to) != kGameRemastered) continue;
+        send_extra(to, kDbEventMeddle, kPtdeKindEvent, origin, game, seq, hops, reinterpret_cast<const uint8_t*>(&id),
                    4);
     }
 }
@@ -7714,7 +7713,7 @@ void carry_extras() {
             int32_t id = 0;
             std::memcpy(&id, payload, 4);
             netlog::extra(true, kDbEventMeddle, kPtdeKindEvent, reinterpret_cast<const uint8_t*>(&id), 4, 0);
-            spread_event(id, me, kGameRemastered, seq, 2, 0);
+            spread_event(bells::canonical_id(id), me, kGameRemastered, seq, 2, 0);
         } else if (kind == kRelayVagrant && size >= vagrants::kDataSize) {
             std::vector<uint8_t> ptde(vagrants::kPtdeDataSize);
             vagrants::to_ptde(payload, ptde.data());

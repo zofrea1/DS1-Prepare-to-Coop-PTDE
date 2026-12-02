@@ -38,7 +38,7 @@ struct Aim {
 };
 #pragma pack(pop)
 
-// Wraps the bullet initialization (both calls of 0xDA8170). False when the game's bytes differ.
+// Wraps the bullet initialization (both calls of 0x4241D0; PTDE 0xDA8170). False when the game's bytes differ.
 bool install();
 // Every frame on the game thread while in a session (`active`): our own aimed bullets born since the last frame go out
 // through `send`, and the other players' reports are matched with their bullets' copies here.

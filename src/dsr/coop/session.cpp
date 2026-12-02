@@ -2478,6 +2478,7 @@ void host_open_lobby() {
         g_lobby = lobby;
         steam::set_lobby_data(lobby, "ptdesc", "1");
         steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionRemastered);  // D3
+        steam::set_lobby_data(lobby, kLobbyKeyXplay, std::to_string(crossplay::kXplay).c_str());  // D48
         steam::set_lobby_data(lobby, "ptdesc_ver", kLegacyProtocol);
         steam::set_lobby_data(lobby, "ptdesc_proto", std::to_string(g_protocol).c_str());
         steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
@@ -5240,6 +5241,7 @@ void send_info() {
     more5.floor_map = g_info_floor_map;
     more5.floor_index = g_info_floor_index;
     more6.look = static_cast<uint8_t>(own_look());
+    more6.game = kGameRemastered;
     if (const uintptr_t pgd = game::player_game_data()) {
         for (int k = 0; k < 9; ++k) {
             int32_t v = 0;
@@ -7059,7 +7061,7 @@ void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
 //    0xF, the game's member-left handler 0x50CA90 as in vanilla). The game's CloseP2PSessionWithUser is steam.cpp's
 //    no-op (D1).
 // A Remastered guest of a Remastered host makes the host's PTDE players its members the same way (the game's sessions
-// are a full mesh): the host's lobby lists them (kLobbyKeyPtdeMembers). A PTDE host (13.6) is not joined yet.
+// are a full mesh): each player's Info says its game (InfoMore6.game). A PTDE host (13.6) is not joined yet.
 constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder {object, lock} (PTDE +4)
 constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;  // DLNRD::SteamSessionLight
 constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
@@ -7202,52 +7204,6 @@ void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
     }
 }
 
-// Host: our lobby lists the PTDE players we let in, for our Remastered guests (kLobbyKeyPtdeMembers). Guest: our
-// host's lobby's list, read once a second.
-void share_ptde_members() {
-    static double last = 0;
-    static std::string published;
-    if (!g_lobby || now() - last < 1.0) return;
-    last = now();
-    if (g_role == Role::Host) {
-        std::string list;
-        for (uint64_t id : g_admitted) {
-            const auto it = g_peer_game.find(id);
-            if (it == g_peer_game.end() || it->second == kGameRemastered) continue;
-            if (!list.empty()) list += ',';
-            list += std::to_string(id);
-        }
-        if (list != published && steam::set_lobby_data(g_lobby, kLobbyKeyPtdeMembers, list.c_str())) published = list;
-        return;
-    }
-    published.clear();
-    static std::set<uint64_t> listed;  // what the last read listed (a line for each newcomer)
-    if (g_role != Role::Guest) {
-        listed.clear();
-        return;
-    }
-    const std::string list = steam::lobby_data(g_lobby, kLobbyKeyPtdeMembers);
-    std::set<uint64_t> now_listed;
-    size_t at = 0;
-    while (at < list.size()) {
-        size_t end = list.find(',', at);
-        if (end == std::string::npos) end = list.size();
-        const uint64_t id = std::strtoull(list.substr(at, end - at).c_str(), nullptr, 10);
-        at = end + 1;
-        if (!id || id == steam::self() || id == g_host) continue;
-        now_listed.insert(id);
-        const auto it = g_peer_game.find(id);
-        if (it == g_peer_game.end() || it->second != kGamePtde) {
-            g_peer_game[id] = kGamePtde;
-            crossplay::peer_game(id, kGamePtde);
-        }
-        if (!listed.count(id)) {
-            LOG_INFO("[coop] Our host's lobby lists %s as a Prepare to Die Edition player", steam::persona(id).c_str());
-        }
-    }
-    listed.swap(now_listed);
-}
-
 // D70: once per game session, whether it encrypts its frames: SteamSessionLight's keys (+0x4B8 / +0x4C0, set by
 // 0x10B6ED0) at the moment it first has another member. Without keys the frames for PTDE players are plaintext at the
 // tunnel; with them cross-play needs the pre-encryption send (0x10BD6D0) for PTDE players.
@@ -7310,7 +7266,6 @@ void pump_game_frames() {
     }
     crossplay::drain_to_game(&frame_to_game);
     crossplay::tick();
-    share_ptde_members();
     log_session_keys();
 }
 
@@ -7623,6 +7578,17 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
+            // Protocol 10: the sender's game, for a fellow guest (the host's comes with Welcome, a joiner's with Hello).
+            if (as(&more6) && g_role == Role::Guest && from != g_host) {
+                const auto known = g_peer_game.find(from);
+                if (known == g_peer_game.end() || known->second != more6.game) {
+                    g_peer_game[from] = more6.game;
+                    crossplay::peer_game(from, more6.game);
+                    if (more6.game != kGameRemastered) {
+                        LOG_INFO("[coop] %s plays Dark Souls: Prepare to Die Edition", steam::persona(from).c_str());
+                    }
+                }
+            }
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;

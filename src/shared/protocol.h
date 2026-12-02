@@ -613,6 +613,10 @@ enum Game : uint8_t { kGamePtde = 0, kGameRemastered = 1 };
 constexpr const char* kLobbyKeyEdition = "ptdesc_edition";
 constexpr const char* kEditionPtde = "ptde";
 constexpr const char* kEditionRemastered = "dsr";
+// A Remastered host's lobby lists the PTDE players it let in (decimal Steam ids, comma-separated; empty none), so that
+// its Remastered guests make them members of their game's session too (D2, session-design 13.5). A PTDE build reads
+// nothing from it.
+constexpr const char* kLobbyKeyPtdeMembers = "ptdesc_ptde";
 
 // Message types, after kLizardsBack (62). D49: cross assumed 63 for GameFrame.
 constexpr uint8_t kGameFrame = 63;  // GameFrameMsg: one frame of the game's own session, on our channel (D1)

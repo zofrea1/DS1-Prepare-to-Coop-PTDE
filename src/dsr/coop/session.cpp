@@ -1275,6 +1275,12 @@ struct PtdeFrameOut {
     std::vector<uint8_t> frame;  // the session frame (behind the DLNR header byte)
 };
 std::vector<PtdeFrameOut> g_to_ptde;      // under g_route_lock: our game's kind-0 frames for PTDE players
+struct ControlOut {
+    uint64_t to;
+    uint8_t header;              // the DLNR header byte: kind 1 or 3, the sub-channel
+    std::vector<uint8_t> frame;  // the control frame (NXRV, version, code, payload)
+};
+std::vector<ControlOut> g_control_out;    // under g_route_lock: our game's control frames for PTDE players (13.3)
 std::atomic<int> g_route_dropped{0};
 std::atomic<int> g_route_promoted{0};
 std::atomic<uint8_t> g_ptde_sub{0xFF};    // the sub-channel of our game's first kind-0 frame (13.4), for PTDE senders
@@ -6967,10 +6973,10 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
         return true;
     }
     if (game != kGameRemastered) {
-        // A PTDE player: only session data crosses, translated by cross on the game thread (D2). Control and voice
-        // stay here (synthetic members answer the control, session-design 13.3); a frame the game encrypted cannot
-        // be translated.
-        if (kind != 0 || (data[0] & 0x40) != 0) {
+        // A PTDE player: only session data crosses, translated by cross on the game thread (D2). Control frames are
+        // answered here for them, the way a Remastered game would (the synthetic member's fake peer, 13.3); voice
+        // stays here; a frame the game encrypted cannot be translated (D70: logged with the session's keys).
+        if (kind == 2 || (data[0] & 0x40) != 0) {
             if (g_route_dropped.fetch_add(1) < 20) {
                 LOG_INFO("[coop] The game's frame (kind %u%s) for a PTDE player dropped", kind,
                          (data[0] & 0x40) ? ", encrypted" : "");
@@ -6978,7 +6984,11 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
             return true;
         }
         AcquireSRWLockExclusive(&g_route_lock);
-        g_to_ptde.push_back({to, std::vector<uint8_t>(data + 1, data + size)});
+        if (kind == 0) {
+            g_to_ptde.push_back({to, std::vector<uint8_t>(data + 1, data + size)});
+        } else {
+            g_control_out.push_back({to, data[0], std::vector<uint8_t>(data + 1, data + size)});
+        }
         ReleaseSRWLockExclusive(&g_route_lock);
         return true;
     }
@@ -7032,18 +7042,220 @@ void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
     steam::game_frame_in(from, packet.data(), static_cast<uint32_t>(packet.size()));
 }
 
+// ---------------------------------------------------------------- synthetic members (D2, session-design 13)
+// A PTDE player has no DLNR of Remastered's to shake hands with, so our game's session (SteamSessionLight) is told of
+// them as Steam would tell it of a lobby member, and their side of the handshake is answered here:
+//  * in: a LobbyChatUpdate record "entered" (0x10B6B80, the session's own callback, which only queues the record
+//    under the session's lock +0x4D8) for each PTDE player of our PTC session. The session's pump (slot 35, 0x10B9F10)
+//    makes the member (0x10B7850: initial 0, host flag from GetLobbyOwner of the session's lobby +0x3F0) and starts
+//    its task: our game sends it 0xC (connect), then 0xD (its auth ticket), and waits for 0x24 and for the ticket
+//    check of theirs, or 5 s;
+//  * the fake peer: our game's control frames for a PTDE player come to route_game_frame (kinds 1 and 3) and are
+//    answered on the game thread, as a Remastered game answers them: 0xC -> 0x24 (no nonce: the session has no keys,
+//    D70), 0xF (leaving) -> 0x26, and for 0xD the ticket check's result is given as Steam gives it
+//    (ValidateAuthTicketResponse, 0x10B6E20: OK), so the member is connected at once. Then the game posts "member
+//    joined" (event 0xE) and its session manager gives the player a slot; its world sync goes to cross as kind 0;
+//  * out: a LobbyChatUpdate record "left" (change 2): the member gets the error 0x8001101F00000002 and leaves (event
+//    0xF, the game's member-left handler 0x50CA90 as in vanilla). The game's CloseP2PSessionWithUser is steam.cpp's
+//    no-op (D1).
+// A Remastered guest of a Remastered host makes the host's PTDE players its members the same way (the game's sessions
+// are a full mesh): the host's lobby lists them (kLobbyKeyPtdeMembers). A PTDE host (13.6) is not joined yet.
+constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder {object, lock} (PTDE +4)
+constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;  // DLNRD::SteamSessionLight
+constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
+constexpr uintptr_t kLightLobby = 0x3F0;               // the session's Steam lobby (the game's own)
+constexpr uintptr_t kLobbyChatUpdate = 0x10B6B80;      // (session, LobbyChatUpdate_t*): queues record kind 1
+constexpr uintptr_t kAuthResponse = 0x10B6E20;         // (session, ValidateAuthTicketResponse_t*): queues record kind 4
+constexpr uint8_t kCtlConnect = 0x0C, kCtlConnectAnswer = 0x24, kCtlTicket = 0x0D, kCtlLeave = 0x0F,
+                  kCtlLeaveAnswer = 0x26;
+// A control frame: "NXRV", the version 0x0584 (big-endian), the code (13.1).
+const uint8_t kControlHead[6] = {0x4E, 0x58, 0x52, 0x56, 0x05, 0x84};
+
+#pragma pack(push, 8)
+struct LobbyChatUpdateRec {  // Steam's LobbyChatUpdate_t, as 0x10B6B80 reads it
+    uint64_t lobby;
+    uint64_t user;
+    uint64_t making;
+    uint32_t change;  // 1 entered, 2 left
+};
+struct AuthResponseRec {  // Steam's ValidateAuthTicketResponse_t
+    uint64_t id;
+    int32_t response;  // 0 k_EAuthSessionResponseOK
+    uint64_t owner;
+};
+#pragma pack(pop)
+
+// Our game's session object, 0 when none (or not the class this build knows).
+uintptr_t dlnr_session() {
+    const uintptr_t sess = game::sess_man();
+    uintptr_t light = 0, vt = 0;
+    if (!sess || !read_ptr(sess + kSessDlnr, &light) || !light || !read_ptr(light, &vt)) return 0;
+    return vt == va(kSteamSessionLightVt) ? light : 0;
+}
+
+bool lobby_chat_update(uintptr_t light, uint64_t lobby, uint64_t user, uint32_t change) {
+    LobbyChatUpdateRec r{lobby, user, user, change};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, LobbyChatUpdateRec*)>(va(kLobbyChatUpdate))(light, &r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool auth_ok(uintptr_t light, uint64_t user) {
+    AuthResponseRec r{user, 0, user};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, AuthResponseRec*)>(va(kAuthResponse))(light, &r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// The fake peer's answer: a control frame of `code` from `from`, on the kind and sub-channel the question came on.
+void control_answer(uint64_t from, uint8_t header, uint8_t code) {
+    uint8_t packet[1 + sizeof(kControlHead) + 1];
+    packet[0] = static_cast<uint8_t>(header & 0x3F);  // never the encrypted bit
+    std::memcpy(packet + 1, kControlHead, sizeof(kControlHead));
+    packet[1 + sizeof(kControlHead)] = code;
+    steam::game_frame_in(from, packet, sizeof(packet));
+}
+
+void answer_control(const ControlOut& c) {
+    const uintptr_t light = dlnr_session();
+    if (c.frame.size() < sizeof(kControlHead) + 1 || std::memcmp(c.frame.data(), kControlHead, sizeof(kControlHead))) {
+        static int told = 0;
+        if (++told <= 10) {
+            LOG_INFO("[coop] A control frame of the game's for a PTDE player is not one this build knows (%u bytes): "
+                     "dropped", static_cast<unsigned>(c.frame.size()));
+        }
+        return;
+    }
+    const uint8_t code = c.frame[sizeof(kControlHead)];
+    switch (code) {
+        case kCtlConnect:
+            control_answer(c.to, c.header, kCtlConnectAnswer);
+            break;
+        case kCtlTicket:
+            if (!light || !auth_ok(light, c.to)) {
+                LOG_ERROR("[coop] Could not give the game the ticket check of PTDE player %016llX (the member goes on "
+                          "after the game's own 5 s)", static_cast<unsigned long long>(c.to));
+            }
+            break;
+        case kCtlLeave:
+            control_answer(c.to, c.header, kCtlLeaveAnswer);
+            break;
+        default: {
+            static uint32_t told[8] = {};  // one line per code
+            if (!(told[code >> 5] & (1u << (code & 31)))) {
+                told[code >> 5] |= 1u << (code & 31);
+                LOG_INFO("[coop] The game sent control code 0x%02X to a PTDE player: no answer (a Remastered game's "
+                         "is not needed for a PTDE member)", code);
+            }
+            break;
+        }
+    }
+}
+
+// The PTDE players our game's session holds as synthetic members, for the session object and lobby they were made in.
+std::set<uint64_t> g_synth;
+uintptr_t g_synth_light = 0;
+uint64_t g_synth_lobby = 0;
+
+// Every frame: the session's members follow the route's PTDE players.
+void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
+    const uintptr_t light = dlnr_session();
+    const int state = game::session_state();
+    uint64_t lobby = 0;
+    const bool ready = light && (state == 3 || state == 4 || state == 6) && read(light + kLightLobby, &lobby) && lobby;
+    if (!ready || light != g_synth_light || lobby != g_synth_lobby) {
+        if (!g_synth.empty()) {
+            LOG_INFO("[coop] The game's session ended or changed: its %d PTDE member(s) went with it",
+                     static_cast<int>(g_synth.size()));
+        }
+        g_synth.clear();
+        g_synth_light = ready ? light : 0;
+        g_synth_lobby = ready ? lobby : 0;
+        if (!ready) return;
+    }
+    for (auto it = g_synth.begin(); it != g_synth.end();) {
+        const auto r = route.find(*it);
+        if (r != route.end() && r->second != kGameRemastered) {
+            ++it;
+            continue;
+        }
+        lobby_chat_update(light, lobby, *it, 2);
+        LOG_INFO("[coop] %s (Prepare to Die Edition) left our game's session", steam::persona(*it).c_str());
+        it = g_synth.erase(it);
+    }
+    for (const auto& [id, game] : route) {
+        if (game == kGameRemastered || g_synth.count(id)) continue;
+        if (!lobby_chat_update(light, lobby, id, 1)) {
+            static int told = 0;
+            if (++told <= 10) LOG_ERROR("[coop] Could not tell the game's session of PTDE player %016llX", id);
+            continue;
+        }
+        g_synth.insert(id);
+        LOG_INFO("[coop] %s (Prepare to Die Edition) is a member of our game's session now (synthetic, lobby %016llX)",
+                 steam::persona(id).c_str(), static_cast<unsigned long long>(lobby));
+    }
+}
+
+// Host: our lobby lists the PTDE players we let in, for our Remastered guests (kLobbyKeyPtdeMembers). Guest: our
+// host's lobby's list, read once a second.
+void share_ptde_members() {
+    static double last = 0;
+    static std::string published;
+    if (!g_lobby || now() - last < 1.0) return;
+    last = now();
+    if (g_role == Role::Host) {
+        std::string list;
+        for (uint64_t id : g_admitted) {
+            const auto it = g_peer_game.find(id);
+            if (it == g_peer_game.end() || it->second == kGameRemastered) continue;
+            if (!list.empty()) list += ',';
+            list += std::to_string(id);
+        }
+        if (list != published && steam::set_lobby_data(g_lobby, kLobbyKeyPtdeMembers, list.c_str())) published = list;
+        return;
+    }
+    published.clear();
+    static std::set<uint64_t> listed;  // what the last read listed (a line for each newcomer)
+    if (g_role != Role::Guest) {
+        listed.clear();
+        return;
+    }
+    const std::string list = steam::lobby_data(g_lobby, kLobbyKeyPtdeMembers);
+    std::set<uint64_t> now_listed;
+    size_t at = 0;
+    while (at < list.size()) {
+        size_t end = list.find(',', at);
+        if (end == std::string::npos) end = list.size();
+        const uint64_t id = std::strtoull(list.substr(at, end - at).c_str(), nullptr, 10);
+        at = end + 1;
+        if (!id || id == steam::self() || id == g_host) continue;
+        now_listed.insert(id);
+        const auto it = g_peer_game.find(id);
+        if (it == g_peer_game.end() || it->second != kGamePtde) {
+            g_peer_game[id] = kGamePtde;
+            crossplay::peer_game(id, kGamePtde);
+        }
+        if (!listed.count(id)) {
+            LOG_INFO("[coop] Our host's lobby lists %s as a Prepare to Die Edition player", steam::persona(id).c_str());
+        }
+    }
+    listed.swap(now_listed);
+}
+
 // D70: once per game session, whether it encrypts its frames: SteamSessionLight's keys (+0x4B8 / +0x4C0, set by
 // 0x10B6ED0) at the moment it first has another member. Without keys the frames for PTDE players are plaintext at the
 // tunnel; with them cross-play needs the pre-encryption send (0x10BD6D0) for PTDE players.
 void log_session_keys() {
-    constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder (PTDE +4)
-    constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;
-    constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
     static uintptr_t told = 0;
-    const uintptr_t sess = game::sess_man();
-    uintptr_t light = 0, vt = 0, a = 0, b = 0;
-    if (!sess || !read_ptr(sess + kSessDlnr, &light) || !light || light == told || game::member_count() < 2) return;
-    if (!read_ptr(light, &vt) || vt != va(kSteamSessionLightVt)) return;
+    const uintptr_t light = dlnr_session();
+    uintptr_t a = 0, b = 0;
+    if (!light || light == told || game::member_count() < 2) return;
     told = light;
     read_ptr(light + kLightKeyA, &a);
     read_ptr(light + kLightKeyB, &b);
@@ -7084,16 +7296,21 @@ void pump_game_frames() {
         g_peer_game.erase(id);
     }
     std::vector<PtdeFrameOut> out;
+    std::vector<ControlOut> control;
     AcquireSRWLockExclusive(&g_route_lock);
     if (next != g_route) g_route = next;
     out.swap(g_to_ptde);
+    control.swap(g_control_out);
     ReleaseSRWLockExclusive(&g_route_lock);
+    sync_synthetic(next);
     before = std::move(next);
+    for (const auto& c : control) answer_control(c);
     for (const auto& f : out) {
         crossplay::from_game(f.to, f.frame.data(), static_cast<uint32_t>(f.frame.size()), &frame_to_game);
     }
     crossplay::drain_to_game(&frame_to_game);
     crossplay::tick();
+    share_ptde_members();
     log_session_keys();
 }
 
@@ -7181,27 +7398,34 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 show_hello_mismatch(from, m, them);
                 return;
             }
-            // Protocol 10 (D3): the joiner's game. A PTDE player joins through synthetic members (session-design
-            // 13.5), which this build does not make yet: refused until then.
+            // Protocol 10 (D3): the joiner's game. A PTDE player joins as a synthetic member of our game's session
+            // (session-design 13.5, sync_synthetic); its build echoes our translation tables' version (D48), and one
+            // that names other tables is refused.
             uint8_t game = kGamePtde;
+            uint16_t xplay = 0;
             if (size >= sizeof(HelloMore2)) {
                 HelloMore2 more2{};
                 std::memcpy(&more2, data, sizeof(more2));
                 game = more2.game;
+                xplay = more2.xplay;
             }
-            crossplay::peer_game(from, game);
-            g_peer_game[from] = game;
-            if (game != kGameRemastered) {
+            if (game != kGameRemastered && xplay != crossplay::kXplay) {
                 Welcome w{};
                 fill_header(&w, kWelcome);
                 w.status = kVersion;
                 send_to(from, w);
                 static int told = 0;
                 if (++told <= 20) {
-                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition: refused (joins across the two "
-                             "games are not in this build yet)", steam::persona(from).c_str());
+                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition with translation tables %u (ours "
+                             "%u): refused", steam::persona(from).c_str(), xplay, crossplay::kXplay);
                 }
                 return;
+            }
+            crossplay::peer_game(from, game);
+            g_peer_game[from] = game;
+            if (game != kGameRemastered) {
+                LOG_INFO("[coop] %s knocks from Dark Souls: Prepare to Die Edition (translation tables %u)",
+                         steam::persona(from).c_str(), xplay);
             }
             steam::accept(from);
             unmark_lost(from);  // asking again

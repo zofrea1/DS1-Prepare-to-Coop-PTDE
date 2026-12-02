@@ -2870,15 +2870,22 @@ void host_answer(const Pending& p) {
                  p.invade ? "refused" : "told to come back after it");
     }
     // Between maps or at the title screen there is no world to arrive in yet, and none while our death waits
-    // (spectating): the joiner asks again.
+    // (spectating): the joiner asks again. What made us busy goes into the log line below, in words.
+    std::string busy;
     if (w.status == kOk && (!game::in_game() || game::loading() || !game::own_world() || world::local_dead())) {
         w.status = kBusy;
+        busy = !game::player_game_data() ? "the title screen (no character loaded)"
+               : game::loading()         ? "a load (no player in the world)"
+               : !game::own_world()      ? "we are not in our own world"
+                                         : "our player is down";
     }
     std::vector<uint8_t> inv;
     if (w.status == kOk) {
         // join type: -1 white (co-op, own body kept by the guest's rules), -2 black (invader)
         if (!game::build_invitation(p.invade ? -2 : -1, 0, &inv) || inv.size() > sizeof(w.invitation)) {
             w.status = kBusy;
+            busy = inv.size() > sizeof(w.invitation) ? "our game's invitation is too long for the welcome"
+                                                     : "our game made no invitation (its session is not hosting)";
         } else if (g_cfg.cross_play) {
             // The cross-check for 10.3's invitation (once).
             crossplay::note_invitation(inv.data(), static_cast<uint32_t>(inv.size()), steam::self());
@@ -2888,8 +2895,12 @@ void host_answer(const Pending& p) {
     // through the invitation: without that id there is nothing to join yet, and it asks again.
     const auto joiner_game = g_peer_game.find(p.from);
     const bool remastered = joiner_game != g_peer_game.end() && joiner_game->second == kGameRemastered;
-    const uint64_t game_lobby = remastered && w.status == kOk ? crossplay::game_lobby() : 0;
-    if (remastered && w.status == kOk && !game_lobby) w.status = kBusy;
+    std::string no_lobby;
+    const uint64_t game_lobby = remastered && w.status == kOk ? crossplay::game_lobby(&no_lobby) : 0;
+    if (remastered && w.status == kOk && !game_lobby) {
+        w.status = kBusy;
+        busy = "no game lobby for a Remastered joiner: " + no_lobby;
+    }
     if (w.status == kOk) {
         const auto& st = rules::state();
         // Guests arrive at the host's last bonfire (where the host last rested); invaders at a black invasion point
@@ -2965,7 +2976,7 @@ void host_answer(const Pending& p) {
     // Why, in words: an older player's game holds four (1.3.0 and before), so it is told "full" by a session of four
     // players, or of four and an invader (2026-11-01: an invader of 1.3.0 knocked seven times on a session of five,
     // each time answered full and gone from the lobby within a second, as its game then looks for another world).
-    char why[160] = "";
+    char why[320] = "";
     switch (w.status) {
         case kOk: std::snprintf(why, sizeof(why), "welcome"); break;
         case kFull:
@@ -2978,7 +2989,7 @@ void host_answer(const Pending& p) {
                               "holds %d)", in_session, held, room, p.max_players);
             }
             break;
-        case kBusy: std::snprintf(why, sizeof(why), "busy (a load, the title screen, or our player is down)"); break;
+        case kBusy: std::snprintf(why, sizeof(why), "busy (%s)", busy.c_str()); break;
         case kRefused: std::snprintf(why, sizeof(why), "refused"); break;
         case kBossFight: std::snprintf(why, sizeof(why), "a boss fight"); break;
         case kCooldown: std::snprintf(why, sizeof(why), "invasion cooldown, %u s left", wait); break;

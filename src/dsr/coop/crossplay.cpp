@@ -843,10 +843,14 @@ void set_frame_sender(FrameSender fn) {
 void peer_game(uint64_t peer, uint8_t game) {
     std::lock_guard<std::mutex> lock(g_lock);
     if (game == protocol::kGamePtde) {
-        Peer& p = g_peers[peer];
-        p.host = peer == g_ptde_host;
-        LOG_INFO("[coop] Cross-play: %016llx runs PTDE; its game frames are translated here",
-                 static_cast<unsigned long long>(peer));
+        // Told once while the peer is ours: each answer to our knock names the host's game again (every 0.75 s while
+        // it is busy).
+        const auto [it, added] = g_peers.try_emplace(peer);
+        it->second.host = peer == g_ptde_host;
+        if (added) {
+            LOG_INFO("[coop] Cross-play: %016llx runs PTDE; its game frames are translated here",
+                     static_cast<unsigned long long>(peer));
+        }
     } else {
         g_peers.erase(peer);
     }

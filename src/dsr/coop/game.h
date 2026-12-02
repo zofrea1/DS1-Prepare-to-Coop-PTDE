@@ -85,10 +85,13 @@ bool chr_position(uintptr_t chr, Vec3* pos);
 // The action (animation id) a character plays now, -1 none or unreadable: [ChrCtrl+0x48]+0x80 (PTDE ActionCtrl+0x60,
 // ActionCtrl = ChrCtrl+0x2C; see src/coop/game.h for why not ChrCtrl+0x350 there).
 int chr_action(uintptr_t chr);
-// The local player's play region (PTDE PlayerIns+0x284); not found on Remastered yet: -1.
+// The local player's play region (PlayerIns+0x354, PTDE +0x284; the collision's PlayRegionID: area/block * 1000 +
+// region, e.g. 101010 in the Undead Burg), -1 none.
 int play_region();
-// A black invasion point (MSB regions named 黒侵入ポイント, entity = map base + 4000..4999, one per play region).
-// PTDE reads them from WorldPointManImp (0x137D6E8); not found on Remastered yet: false.
+// A black invasion point (MSB regions named 黒侵入ポイント, entity = map base + 4000..4999, one per play region):
+// the one of play region `region` wherever it is, else the nearest to `from` in map `map` (-1 any) within
+// `max_dist` across and `max_rise` up or down, among the loaded maps. Firelink Shrine, the Undead Asylum and Ash
+// Lake have none.
 struct InvasionPoint {
     int id = -1;
     int map = -1;      // the point's map (area << 24 | block << 16)

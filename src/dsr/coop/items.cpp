@@ -50,9 +50,11 @@ constexpr uintptr_t kInventoryAdd = 0x7479E0;
 constexpr uintptr_t kItemGetVar = 0x1C891A8;  // PTDE 0x0137E174
 constexpr uintptr_t kItemGetPush = 0x728C90;  // PTDE 0x00C22830
 constexpr uintptr_t kMenuManVar = 0x1C88D98;  // PTDE 0x013786D0
-// The "none" handle pair (PlayerIns+0x17C/+0x180; PTDE 0x012E0C64/0x012E0C68 and +0xFC/+0x100): 0x32C100 compares them.
+// The "none" handle pair (PlayerIns+0x16C/+0x170; PTDE 0x012E0C64/0x012E0C68 and +0xFC/+0x100): the event animation's
+// start 0x32C130 writes +0x16C/+0x174 (PTDE 0xE69590: +0xFC/+0x104), and 0x32C3F0 / 0x32C4FC test +0x16C/+0x170 against
+// the pair (PTDE 0xE67509: +0xFC/+0x100); world's motion table (map-world.md). +0x17C is the next slot (PTDE +0x10C).
 constexpr uintptr_t kNoEventAnim[2] = {0x1A2BC90, 0x1A2BC94};
-constexpr uintptr_t kChrEventAnim[2] = {0x17C, 0x180};  // PTDE 0xFC, 0x100
+constexpr uintptr_t kChrEventAnim[2] = {0x16C, 0x170};  // PTDE 0xFC, 0x100
 constexpr uintptr_t kChrHp = 0x3E8;                     // PTDE 0x2D4
 // (0, category, id, count): erases whole inventory slots of the item, `count` of them (each through 0x746C40, after the
 // quick-bar cleanup when the slot is on the quick bar); count <= 0 erases every slot of it. A slot is a whole stack:

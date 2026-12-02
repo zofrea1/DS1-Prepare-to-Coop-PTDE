@@ -71,6 +71,8 @@ constexpr uint32_t kLightLobby = 0x1A0;       // u64: the game lobby (create tas
 constexpr uint32_t kRecordTask = 0x14;
 constexpr uint32_t kRecordState = 0x50;
 constexpr uint32_t kRecordSteamId = 0xA0;
+constexpr uint32_t kRecordLobbyEvent = 0xB9;  // the member task's wait (0x730DD0) needs this and +0xB8, the other
+                                             // game's connect confirm
 
 // A member id's Steam id (party.cpp's reading): +0 SteamPlayerData, its +0xC SteamOnlineIDData, its +0x28 the id.
 constexpr uint32_t kSteamPlayerDataVt = 0x010FB604;
@@ -774,6 +776,76 @@ void lobby_enter_tick() {
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
 }
 
+// ---------------------------------------------------------------- the other PTDE players of a Remastered host's
+// session (10.3). In a real lobby our game hears of each player who enters it (LobbyChatUpdate: 0x72BECB accepts
+// (id, 0, 1)), and its packet path takes a player it does not know when the packet is connect info (type 0xC or
+// 0x24: 0x72BCA5 accepts (id, 0, 0)). A record made either way waits in the member task (0x730DD0) for the other
+// game's connect confirm (+0xB8) and for that lobby event (+0xB9), and an accept for a record that exists only sets
+// +0xB9 (0x72B856). The synthetic lobby has no events: a PTDE player the host told us arrived is accepted as one who
+// entered (its record sends our connect info, 0x730E80, and the other game's packet path takes it), and a record the
+// packet path made for a PTDE player of our lobby gets its lobby event the same way. A player who left our lobby
+// leaves the game's session as LobbyChatUpdate's leave does. Game thread only.
+struct Fellow {
+    bool present = false;  // in our PTC lobby now
+    bool arrived = false;  // the host told us it arrived, and it runs PTDE
+    bool member = false;   // accepted by us (a record was made or given its event)
+    int tries = 0;         // accepts that made no record (at most kFellowTries)
+    DWORD next_try = 0;
+};
+constexpr int kFellowTries = 5;
+std::map<uint64_t, Fellow> g_fellows;
+
+void manage_fellows(uint32_t sess) {
+    if (g_fellows.empty()) return;
+    const uint32_t light = session_light(sess);
+    const uint32_t state = deref(sess + kSessState);
+    uint32_t lo = 0, hi = 0;
+    // Our game is joining (4) or in (6) the synthetic lobby's session.
+    const bool ours = g_dummy && light && (state == 4 || state == 6) && read32(light + kLightLobby, &lo) &&
+                      read32(light + kLightLobby + 4, &hi) && (static_cast<uint64_t>(hi) << 32 | lo) == g_dummy;
+    const DWORD now = GetTickCount();
+    for (auto it = g_fellows.begin(); it != g_fellows.end();) {
+        const uint64_t id = it->first;
+        Fellow& f = it->second;
+        const uint32_t record = ours ? reinterpret_cast<FindRecordFn>(kFindRecord)(light, nullptr, &id) : 0;
+        if (!f.present) {
+            uint32_t rs = 0;
+            if (record && f.member && read32(record + kRecordState, &rs) && (rs == 1 || rs == 2)) {
+                reinterpret_cast<LeaveFn>(kLeave)(record, nullptr, 2, kLeaveCode);
+                bump(kLeaves);
+                LOG_INFO("[coop] Cross-play: PTDE player %016llx left our lobby; its member leaves the game's session",
+                         static_cast<unsigned long long>(id));
+            }
+            it = g_fellows.erase(it);
+            continue;
+        }
+        if (ours && static_cast<int32_t>(now - f.next_try) >= 0) {
+            uint8_t event = 1;
+            const bool waits = record && read8(record + kRecordLobbyEvent, &event) && event == 0;
+            // Made once per stay in our lobby: a record whose handshake failed is not made again (as a lobby
+            // member's entry event comes once).
+            if (waits || (!record && !f.member && f.arrived && state == 6 && f.tries < kFellowTries)) {
+                reinterpret_cast<AcceptFn>(kAccept)(light, nullptr, &id, 0, 1);
+                bump(kAccepts);
+                f.next_try = now + 2000;
+                const uint32_t made = reinterpret_cast<FindRecordFn>(kFindRecord)(light, nullptr, &id);
+                uint32_t rs = 0;
+                if (made) read32(made + kRecordState, &rs);
+                if (made) {
+                    f.member = true;
+                } else {
+                    ++f.tries;
+                }
+                LOG_INFO("[coop] Cross-play: PTDE player %016llx %s (record %08X, state %u)",
+                         static_cast<unsigned long long>(id),
+                         waits ? "connecting to us: its lobby event given" : "arrived: made a member of the game's session",
+                         made, rs);
+            }
+        }
+        ++it;
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- API
@@ -838,6 +910,7 @@ void tick() {
     const uint32_t sess = deref(kSessManVar);
     if (sess) {
         manage_members(sess);
+        manage_fellows(sess);
         fill_assess(sess);
     }
     const DWORD now = GetTickCount();
@@ -927,6 +1000,16 @@ bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<u
     LOG_INFO("[coop] Cross-play: joining the Remastered host %016llx through synthetic lobby %016llx (%zu member(s))",
              static_cast<unsigned long long>(host), static_cast<unsigned long long>(lobby), members.size());
     return true;
+}
+
+void set_ptde_fellows(const std::vector<std::pair<uint64_t, bool>>& fellows) {
+    for (auto& [id, f] : g_fellows) f.present = false;
+    for (const auto& [id, arrived] : fellows) {
+        if (!id) continue;
+        Fellow& f = g_fellows[id];
+        f.present = true;
+        f.arrived = arrived;
+    }
 }
 
 bool is_remastered_peer(uint64_t peer) {

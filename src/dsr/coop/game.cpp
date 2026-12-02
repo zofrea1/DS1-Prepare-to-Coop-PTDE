@@ -3,6 +3,7 @@
 #include "game.h"
 
 #include "hook.h"
+#include "log.h"
 #include "players.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -346,11 +347,48 @@ bool join_lobby_session(uintptr_t s, uint64_t lobby) {
     return ok;
 }
 
+// As what and where the summoned player arrives. PTDE's sign join (0xDB4822..0xDB4910) writes GameMan's join type and
+// flag (+0xBE4/+0xBE8) before JoinSession and the point after it. Remastered's sign join (0x7F9B20, 0x7FDCD0) writes
+// the same fields through one function, 0x41CFA0 (map*, pos*, angle, join type, flag): the join type and flag
+// (setters 0x2CAD10, 0x2CAD70: +0xCC0, +0xCC4), the point {x, y, z, 1} and {0, angle, 0, 0} at +0xAB0/+0xAC0 and
+// again at +0xAE0/+0xAF0, the map at +0xAD4 (setters 0x2C8E90, 0x2C8ED0, 0x2C98D0, 0x2C98F0, 0x2C98B0; PTDE +0xA80,
+// +0xA90, +0xAB0, +0xAC0, +0xAA4). Two rules of Remastered's own come with it: it copies the flag to PlayerGameData
+// +0x118 (PTDE copies it later, 0xEFC6D0), and in m15_01 a point inside region 1512795 keeps x <= 432 (w 0 there).
+// Remastered's signs take the type and flag from a table by sign kind (0x1A2D810: white -1/1, black -2/2); the
+// invitation of Prepare to Co-op carries its own, as on PTDE.
+constexpr uintptr_t kSignJoinPoint = 0x41CFA0;
+// This exe's code, checked once: the writer's head through its type and flag setter calls, its point setter calls
+// and PlayerGameData write (0x41D071), and the two setters, whose offsets the write before the join uses.
+const uint8_t kSignJoinHead[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x55, 0x56, 0x57, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70, 0x0F, 0x29, 0x74,
+    0x24, 0x60, 0x48, 0x8B, 0x05, 0x65, 0xE8, 0x68, 0x01, 0x48, 0x33, 0xC4, 0x48, 0x89, 0x45, 0xE0, 0x48, 0x8B,
+    0xD9, 0x0F, 0x28, 0xF2, 0x41, 0x8B, 0xC9, 0x48, 0x8B, 0xFA, 0xE8, 0x3D, 0xDD, 0xEA, 0xFF, 0x8B, 0x75, 0x40,
+    0x40, 0x0F, 0xB6, 0xCE, 0xE8, 0x91, 0xDD, 0xEA, 0xFF, 0xF2, 0x0F, 0x10, 0x07, 0x8B, 0x47, 0x08};
+constexpr uintptr_t kSignJoinWrites = 0x41D071;
+const uint8_t kSignJoinWritesCode[] = {
+    0x48, 0x8D, 0x4D, 0xC0, 0xE8, 0x16, 0xBE, 0xEA, 0xFF, 0x48, 0x8D, 0x4D, 0xD0, 0xE8, 0x4D, 0xBE, 0xEA, 0xFF,
+    0x48, 0x8D, 0x4D, 0xB0, 0x89, 0x5D, 0xB0, 0xE8, 0x21, 0xC8, 0xEA, 0xFF, 0x48, 0x8D, 0x4D, 0xC0, 0xE8, 0x38,
+    0xC8, 0xEA, 0xFF, 0x48, 0x8D, 0x4D, 0xD0, 0xE8, 0x4F, 0xC8, 0xEA, 0xFF, 0x48, 0x8B, 0x05, 0x88, 0xD4, 0x86,
+    0x01, 0x48, 0x8B, 0x48, 0x10, 0x48, 0x85, 0xC9, 0x74, 0x07, 0x40, 0x88, 0xB1, 0x18, 0x01, 0x00, 0x00};
+constexpr uintptr_t kSetJoinType = 0x2CAD10;
+const uint8_t kSetJoinTypeCode[] = {0x48, 0x8B, 0x05, 0xF1, 0xA0, 0x9A, 0x01, 0x89, 0x88, 0xC0, 0x0C, 0x00, 0x00, 0xC3};
+constexpr uintptr_t kSetJoinFlag = 0x2CAD70;
+const uint8_t kSetJoinFlagCode[] = {0x48, 0x8B, 0x05, 0x91, 0xA0, 0x9A, 0x01, 0x88, 0x88, 0xC4, 0x0C, 0x00, 0x00, 0xC3};
+
+bool sign_join_known() {
+    static const bool known = bytes_match(kSignJoinPoint, kSignJoinHead, sizeof(kSignJoinHead)) &&
+                              bytes_match(kSignJoinWrites, kSignJoinWritesCode, sizeof(kSignJoinWritesCode)) &&
+                              bytes_match(kSetJoinType, kSetJoinTypeCode, sizeof(kSetJoinTypeCode)) &&
+                              bytes_match(kSetJoinFlag, kSetJoinFlagCode, sizeof(kSetJoinFlagCode));
+    return known;
+}
+
 }  // namespace
 
 bool join_from_invitation(const uint8_t* data, uint32_t data_size, int map, const Vec3& pos, float angle) {
     const uintptr_t s = sess_man();
-    if (!s || !game_man() || !data || data_size < 16) return false;
+    const uintptr_t gm = game_man();
+    if (!s || !gm || !data || data_size < 16) return false;
     const int st = session_state();
     if (st != 0 && st != 2 && st != 5) return false;  // the states the vanilla guest code accepts (0x7F9AC0)
     int join_type = -1, flag = 0;
@@ -359,15 +397,27 @@ bool join_from_invitation(const uint8_t* data, uint32_t data_size, int map, cons
     std::memcpy(&flag, data + 4, 4);
     std::memcpy(&lobby, data + 8, 8);
     if (!lobby) return false;
-    // PTDE also writes GameMan's join type and flag (+0xBE4/+0xBE8) and the summon point (+0xA80..+0xAC0) here.
-    // Their Remastered twins are not found yet (runtime check: the game's default join type and arrival point; the
-    // step 2 -> 3 move reads the join type from [WorldChrMan+0x68]+0x354, session-design 13.8).
-    (void)join_type;
-    (void)flag;
-    (void)map;
-    (void)pos;
-    (void)angle;
-    return join_lobby_session(s, lobby);
+    if (!sign_join_known()) {
+        static bool told = false;
+        if (!told) LOG_ERROR("[coop] This game's sign join (0x41CFA0) is not the one this build knows: no join");
+        told = true;
+        return false;
+    }
+    // The type picks the arrival script after join step 3 (0x50E8F0 -> 0x4869A0, OnBeJoinStart_*; 0 runs none), and
+    // the flag in 12..25 also lets 0x490184 move to step 4. In PTDE's order: type and flag first.
+    // (The step 2 -> 3 move's own check, 0x486CD0, reads the local player's play region, PlayerIns+0x354, written by
+    // SetFloor 0x326CBC: it leaves the session only for a region <= -10. Not the join type.)
+    put<int>(gm, kGmJoinType, join_type);
+    put<uint8_t>(gm, kGmJoinFlag, static_cast<uint8_t>(flag));
+    const bool ok = join_lobby_session(s, lobby);
+    // Then the point, as the game's sign join writes it (PTDE writes it whatever JoinSession answers, as here).
+    const float point[3] = {pos.x, pos.y, pos.z};
+    __try {
+        fn<void (*)(const int*, const float*, float, int, int)>(kSignJoinPoint)(&map, point, angle, join_type, flag);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return ok;
 }
 
 void leave_session() {

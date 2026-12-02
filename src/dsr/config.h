@@ -67,7 +67,7 @@ struct CoopConfig {
     // The host's decides for its session.
     bool share_items = true;
     // The other players' characters (co-operators, invaders) place their feet on stairs and slopes as yours does
-    // (the FPS Unlock's foot placement for other characters, footik.cpp; FootIkNpcs does the NPCs). Each game's own
+    // (the FPS Unlock's foot placement for other characters, footik.h; FootIkNpcs does the NPCs). Each game's own
     // choice, for what it draws.
     bool foot_ik_players = true;
     // The other players' characters (co-operators, invaders) carry the player light the game gives only yours (the

@@ -13,7 +13,7 @@
 //   PTDE.
 // - Remastered's covenant items (EquipParamGoods 131-139, unnamed, used with "Join Covenant?"): nine more gifts of
 //   common event 911 (slots 49-57), each on the flag the talk script sets when its covenant is joined. They follow
-//   PTDE's rule for gifts (below); whether those flags are shared in a session is the rules' choice (D17).
+//   PTDE's rule for gifts (below); those flags are each player's own (rules.cpp's talk flags, D71).
 {11000800, 1000500, 12020000, {0, 0, 0}, -1, 0},  // m10_00 c1202: Humanity
 {11000851, 1000099, 26600000, {0, 0, 0}, -1, 0},  // m10_00 c2660: Sack
 {11000852, 1000090, 26600000, {0, 0, 0}, -1, 0},  // m10_00 c2660: Sack

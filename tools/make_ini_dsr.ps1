@@ -48,7 +48,8 @@ $template = Replace-Once $template (
     "#    2022. Steam shows you as playing Spacewar.") (
     "#  - The game runs as Steam's Spacewar (app 480), cut off from FromSoftware's servers (see`n" +
     "#    the top of this file). Steam shows you as playing Spacewar.")
-# Remastered's game holds six players, the co-op up to eight (D5; the HUD's seven bars).
+# Remastered's game holds six players (PTDE four); the co-op makes room for up to 64 on both (G7). PTDE's test
+# history and version notes are left out.
 $template = Replace-Once $template (
     "# How many players a session holds: the host, the guests and the invaders together, 2 to 64`n" +
     "# (NPC summons do not count). The game itself holds 4; Prepare to Co-op makes room for up to`n" +
@@ -58,14 +59,14 @@ $template = Replace-Once $template (
     "# later). Every other player and every NPC summon gets a floating health bar (the game's HUD has`n" +
     "# seven; more are made in it as needed). The game makes room for this many when it starts, so a`n" +
     "# higher number takes effect after a restart. 4 = the game's own number.") (
-    "# How many players a session holds: the host, the guests and the invaders together, 2 to 8`n" +
-    "# on Remastered (NPC summons do not count; Prepare to Die Edition's build takes up to 64). The`n" +
-    "# game itself holds 6; Prepare to Co-op makes room for up to 8. Every player's game needs room:`n" +
-    "# a host lets a player in only when every game in the session, the joiner's too, is set high`n" +
-    "# enough (a Prepare to Die Edition game holds 4 by itself). Every other player gets a floating`n" +
-    "# health bar, and NPC summons the bars left over (the game's HUD has seven). The game makes room`n" +
-    "# for this many when it starts, so a higher number takes effect after a restart. 6 = the game's`n" +
-    "# own number.")
+    "# How many players a session holds: the host, the guests and the invaders together, 2 to 64`n" +
+    "# (NPC summons do not count). The game itself holds 6; Prepare to Co-op makes room for up to`n" +
+    "# 64. Every player's game needs room: a host lets a seventh player in only when every game in`n" +
+    "# the session, the joiner's too, is set high enough (a Prepare to Die Edition game in the`n" +
+    "# session holds 4 by itself). Every other player and every NPC summon gets a floating health`n" +
+    "# bar (the game's HUD has seven; more are made in it as needed). The game makes room for this`n" +
+    "# many when it starts, so a higher number takes effect after a restart. 6 = the game's own`n" +
+    "# number.")
 # D76: the update check wants this game's download in the release.
 $template = Replace-Once $template (
     "# At each start, look on Prepare to Co-op's GitHub Releases page for a newer version, and`n" +

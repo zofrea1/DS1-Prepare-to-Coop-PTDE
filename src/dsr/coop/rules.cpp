@@ -1843,8 +1843,12 @@ bool install_has_party_talk() {
 //
 // Remastered compares the byte (cmp byte [rax+145h],80h) and branches on the carry: at 0x34997C (jb: a person) and
 // 0x431B63 (cmovae: type 4). The mid-hooks after each compare set the carry for a co-op guest, so the game's own
-// branch keeps the NPC a person. A third copy of the test was moved by Arxan into its own section (0x26437E6, back
-// into 0x31F7xx), obfuscated even in the unwrapped image: runtime check (D12).
+// branch keeps the NPC a person. A third copy of the test was moved by Arxan into its own section, obfuscated even in
+// the unwrapped image (D12). arxtrace.py shows it: 0x2206F2E tests the NpcParam row (null: 0x31F7DE, nothing), then
+// 0x26437E6 compares the byte, and below 0x80 goes to 0x31F7DE, else to 0x31F7D7 (jmp -> or byte [rbx+2AAh],10h, then
+// the same return). Another select (0x2DA3DF6, 0x306AB99) reaches 0x31F7D7 directly on ZF. It does not make the NPC
+// type 4 but sets chr+0x2AA bit 0x10, whose meaning, and the test on that other path, are not known yet: runtime
+// check, not hooked (a 5-byte mid-hook at 0x31F7D7 jumping to 0x31F7DE would be the place).
 namespace {
 constexpr uintptr_t kWanderGhostSites[] = {0x34997C, 0x431B63};  // PTDE 0x00E5B90D, 0x00E6618F
 }  // namespace
@@ -2820,6 +2824,72 @@ bool install_event_done() {
     const bool finish = hooked(g_event_finish_orig != nullptr, kEventFinish);
     return hooked(redirect_call(kEventDoneWrite, kSetEventFlag, reinterpret_cast<const void*>(&hk_event_done)),
                   kEventDoneWrite) && finish;
+}
+
+// ---------------------------------------------------------------- why a throw did not happen (diagnostic)
+// A hit that can start a throw (a backstab, a riposte, a plunging attack) asks PTDE's 0xE2E8A0 (eax = the character
+// hit, esi = the attacker's action controller, chr+0x28 -> +0x2C, ecx = the hit's throw id) whether a ThrowParam row
+// allows it; -1 means none did, and the hit lands as plain damage. On 2026-10-16 a co-op guest's plunging attack
+// on the Asylum Demon did its damage without the throw while the host's took. The rows' checks (PTDE 0xE2D640) read
+// the characters' throw masks from their effects' states (state 1 none, 2 and 3 more), the target's "can be thrown"
+// animation id, its busy bits, both throw nodes (chr+0x330, state +0x10) and the chr+0x202 bit 4 of either side, then
+// the two positions. A failed attempt by our own character is logged with all of these.
+//
+// Remastered: the rows' check is 0x3874F0 (rcx = the attacker's action controller, +0x10 -> +0x10 the attacker; rdx =
+// the hit: +0 the character hit, +8 its kind (2 and 4 never throw), +0xC the throw type that ThrowParam's +0x20 is
+// compared with), called at 0x3874D0 from a function whose entry Arxan keeps (the unwrapped image and arxtrace.py: a
+// row found sets [rbx+0x1DC] bit 0x200000 there). That call is redirected. Of PTDE's checks these are mapped and
+// logged: both throw nodes (chr+0x448, both needed), the +0x2AA bit 4 of either side (PTDE +0x202), who moves the
+// target, and the positions. The effect states, the "can be thrown" id and the busy bits are not mapped on Remastered
+// and are left out.
+namespace {
+constexpr uintptr_t kThrowTrySite = 0x3874D0;  // PTDE 0x00E2E8A0 was detoured; here its one call
+constexpr uintptr_t kThrowTry = 0x3874F0;
+constexpr uintptr_t kChrThrowNode = 0x448;     // PTDE 0x330
+constexpr uintptr_t kChrThrowBits = 0x2AA;     // PTDE 0x202 (bit 4: no throw)
+using ThrowTryFn = int (*)(uintptr_t action, uintptr_t hit, uintptr_t, uintptr_t);
+int g_throw_lines = 0;
+
+void throw_failed(uintptr_t action, uintptr_t hit) {
+    if (g_throw_lines >= 30 || !g_state.active) return;
+    uintptr_t a1 = 0, attacker = 0, target = 0;
+    if (!read_ptr(action + 0x10, &a1) || !a1 || !read_ptr(a1 + 0x10, &attacker) || attacker != game::player()) return;
+    if (!read_ptr(hit, &target) || !target) return;
+    ++g_throw_lines;
+    uint32_t kind = 0, throw_type = 0;
+    read32(hit + 8, &kind);
+    read32(hit + 0xC, &throw_type);
+    uintptr_t t_node = 0, a_node = 0, current = 0, own_ai = 0, net_ai = 0;
+    read_ptr(target + kChrThrowNode, &t_node);
+    read_ptr(attacker + kChrThrowNode, &a_node);
+    uint8_t t_bits = 0, a_bits = 0;
+    read8(target + kChrThrowBits, &t_bits);
+    read8(attacker + kChrThrowBits, &a_bits);
+    read_ptr(target + 0x70, &current);
+    read_ptr(target + kChrOwnCtrl, &own_ai);
+    read_ptr(target + kChrNetCtrl, &net_ai);
+    const char* control = current && current == own_ai ? "this game" : current && current == net_ai ? "another game" : "?";
+    game::Vec3 tp{}, ap{};
+    const bool pos = game::chr_position(target, &tp) && game::chr_position(attacker, &ap);
+    const float dx = ap.x - tp.x, dz = ap.z - tp.z;
+    LOG_INFO("[coop] Our throw attempt (throw type %u, hit kind %u) on character %d found no throw: target moved by %s, "
+             "throw node %s, 0x2AA %02X; ours: throw node %s, 0x2AA %02X; we are %.2f m above it, %.2f m away%s",
+             throw_type, kind, chr_int(target, kChrEntity), control, t_node ? "yes" : "none", t_bits,
+             a_node ? "yes" : "none", a_bits, pos ? ap.y - tp.y : 0.0f, pos ? std::sqrt(dx * dx + dz * dz) : 0.0f,
+             pos ? "" : " (positions unknown)");
+}
+
+int hk_throw_try(uintptr_t action, uintptr_t hit, uintptr_t c, uintptr_t d) {
+    const int row = game_fn<ThrowTryFn>(kThrowTry)(action, hit, c, d);
+    if (row == -1) throw_failed(action, hit);
+    return row;
+}
+}  // namespace
+
+bool install_throw_try() {
+    const bool ok = redirect_call(kThrowTrySite, kThrowTry, reinterpret_cast<const void*>(&hk_throw_try));
+    if (!ok) LOG_ERROR("[coop] Throw diagnostic did not match this build");
+    return ok;
 }
 
 // ---------------------------------------------------------------- a respawn point set by the world's events
@@ -4371,6 +4441,7 @@ int install_first_half() {
     failed += install_one("the host's NPCs live through a guest's rest", install_set_hp());
     failed += install_one("the host's NPCs live through a guest's rest (kills)", install_kills() == 0);
     failed += install_one("finished events are finished at home too", install_event_done());
+    install_throw_try();  // a diagnostic: its failure does not stop the co-op
     failed += install_one("respawn points set by events", install_respawn_point());
     failed += install_one("multiplayer walls", install_multiwall());
     failed += install_bonfires();

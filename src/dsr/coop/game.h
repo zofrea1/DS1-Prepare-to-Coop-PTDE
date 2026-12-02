@@ -77,7 +77,7 @@ void test_wear_ring(int id);
 constexpr int kRingDarkmoonBlade = 102;  // Darkmoon Blade Covenant Ring
 constexpr int kRingCatCovenant = 103;    // Cat Covenant Ring
 int chr_type();                // PlayerIns+0xD4 (PTDE +0x70): 0 human, 1 white, 2 black, 8 hollow, 12 intruder
-int map_id();                  // PTDE PlayerIns+0x444; not found on Remastered yet: -1
+int map_id();                  // PlayerIns+0x5D0 (PTDE +0x444): (area << 24) | (block << 16); -1 without a player
 bool position(Vec3* pos, float* angle);
 // Another character's position (ChrIns: +0x68 ChrCtrl, its +0x28 the physics body, +0x10 position; PTDE +0x28, +0x1C,
 // +0x10).

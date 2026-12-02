@@ -27,6 +27,7 @@
 #include "title.h"
 #include "version.h"
 
+#include <atomic>
 #include <string>
 
 namespace {
@@ -145,6 +146,13 @@ bool arxan_neutered() { return coop::arxan::neutered(); }
 // leaves the launch setting alone.
 bool runs_networking() { return g_coop_on; }
 
+// D33: the input a co-op view hides from the game (coop_set_input_mask).
+std::atomic<const DsrInputMask* (*)()> g_input_mask{nullptr};
+const DsrInputMask* input_mask() {
+    const auto fn = g_input_mask.load(std::memory_order_acquire);
+    return fn && g_coop_on ? fn() : nullptr;
+}
+
 const DsrExtension kExtension = {"Prepare to Co-op Edition v" PREPARE_TO_COOP_VERSION " (Remastered)",
                                  &attach,
                                  &wait_patching,
@@ -154,8 +162,11 @@ const DsrExtension kExtension = {"Prepare to Co-op Edition v" PREPARE_TO_COOP_VE
                                  &present,
                                  &hooks_steam_imports,
                                  &arxan_neutered,
-                                 &runs_networking};
+                                 &runs_networking,
+                                 &input_mask};
 
 }  // namespace
 
 const DsrExtension* dsr_extension() { return &kExtension; }
+
+void coop_set_input_mask(const DsrInputMask* (*fn)()) { g_input_mask.store(fn, std::memory_order_release); }

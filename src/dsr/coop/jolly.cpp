@@ -26,12 +26,11 @@ namespace {
 // the gesture menu and reading the controller): Beckon 6800, Point up 6802, Point down 6803, Point forward 6805, Bow
 // 6810, Wave 6815, Joy 6825, Praise the Sun 6801 (made from the menu after putting it in the equipped list:
 // PlayerGameData+0x334 -> GestureEquipData, 8 slots at +8, (id << 1) | display << 16; Praise the Sun is id 15).
-// Remastered: the controller is at +0x68 (PTDE +0x28). Its gesture field (PTDE +0x370) is not matched yet: no
-// static writer was found (map-feat.md, phase 1b item 1). Runtime check: during a gesture, scan the controller for the
-// gesture's animation (6800..6830, -1 otherwise), as PTDE's was found. Until then kCtrlGesture is 0 and jolly
-// cooperation is off (one log line).
+// Remastered: the controller is at +0x68 (PTDE +0x28) and its gesture field at +0x400 (PTDE +0x370), found
+// 2026-12-02 the way PTDE's was: the whole controller read before, during and after a gesture made from the gesture
+// menu (keyboard G); +0x400 alone read -1, Beckon 6800, -1, and for a second gesture -1, Bow 6810, -1.
 constexpr uintptr_t kCtrl = 0x68;          // PTDE 0x28
-constexpr uintptr_t kCtrlGesture = 0;      // PTDE 0x370; TODO runtime check
+constexpr uintptr_t kCtrlGesture = 0x400;  // PTDE 0x370
 constexpr int kPraiseTheSun = 6801;
 constexpr int kBeckon = 6800;  // JollyTest
 // Replenishment's own effect (miracle 5040 -> SpEffect 570): 10 HP a second for 60 s, with its icon.
@@ -68,7 +67,6 @@ std::string utf8(const std::wstring& w) {
 int gesture(uintptr_t chr) {
     uintptr_t ctrl = 0;
     uint32_t g = 0xFFFFFFFF;
-    if (!kCtrlGesture) return -1;
     if (!chr || !read_ptr(chr + kCtrl, &ctrl) || !ctrl || !read32(ctrl + kCtrlGesture, &g)) return -1;
     return static_cast<int>(g);
 }
@@ -124,15 +122,6 @@ void set_test(bool on) { g_test = on; }
 
 bool tick() {
     if (!g_enabled) return false;
-    if (!kCtrlGesture) {
-        static bool said = false;
-        if (!said) {
-            said = true;
-            LOG_INFO("[coop] Jolly cooperation is off on Remastered for now: the controller's gesture field is not "
-                     "matched yet");
-        }
-        return false;
-    }
     const uintptr_t me = game::player();
     if (!me || game::loading()) {
         g_prev = -1;

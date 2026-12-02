@@ -272,7 +272,7 @@ void note_sent(int n, uint8_t kind, const uint8_t* data, size_t size) {
 }
 
 std::string links_text() {
-    return std::to_string(link_count()) + " other game(s) (Prepare to Co-op's links are not counted on Remastered yet)";
+    return std::to_string(link_count()) + " other game(s) (Prepare to Co-op's links)";
 }
 
 }  // namespace
@@ -315,9 +315,9 @@ bool extra(bool sent, int db, int kind, const uint8_t* data, size_t size, uint64
 
 void trace_messages(int lines) { InterlockedExchange(&g_trace_left, lines); }
 
-// PTDE: the game's node table's count less our own node. Remastered: Prepare to Co-op's links (D31), the carrier's;
-// none counted here yet.
-int link_count() { return 0; }
+// PTDE: the game's node table's count less our own node. Remastered: Prepare to Co-op's links (D31): our session's
+// players of either game, not ourselves (session::linked_nodes; the lobby-search neighbours are not among them yet).
+int link_count() { return static_cast<int>(session::linked_nodes().size()); }
 
 void tick() {
     const ULONGLONG now = GetTickCount64();

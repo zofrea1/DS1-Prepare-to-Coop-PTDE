@@ -12,6 +12,7 @@
 // PTDE<->PTDE play is the same as without this file.
 
 #include <cstdint>
+#include <vector>
 
 namespace coop::crossplay {
 
@@ -37,5 +38,21 @@ bool is_remastered_peer(uint64_t peer);
 // Our game's own session lobby (the Steam lobby id SteamSessionLight keeps at +0x1A0, stored by its create and join
 // tasks), 0 outside a session: WelcomeMore2.game_lobby for a Remastered guest (session-design 13.6). Only reads.
 uint64_t game_lobby();
+
+// ---- A Remastered host (crossplay-design 10.3, D47): our game joins its session through a lobby no Steam lobby is.
+// One of our own invitations (host_answer, while our game hosts): kept as the pattern of the join's invitation, our
+// lobby id found in it. The first one is logged in hex (the layout's runtime check).
+void note_invitation(const uint8_t* data, uint32_t size);
+// The synthetic lobby for a Remastered host: an id in Steam's lobby form that no lobby has (host's account number).
+uint64_t synthetic_lobby(uint64_t host);
+// An invitation for `lobby` ([join type][flag][search result], what game::join_from_invitation reads), made from the
+// kept pattern; false without one.
+bool make_invitation(uint64_t lobby, int32_t join_type, int32_t flag, std::vector<uint8_t>* out);
+// Game thread, right before the game is handed that invitation: our game's Steam matchmaking answers for `lobby`
+// (JoinLobby 0, members = `members` with the host first, owner = the host, its data empty, LeaveLobby ends it) and the
+// lobby entry the join waits for is handed to the game once it asked to join (0x728750). Every member is then made
+// by the game's own join; the host's (a Remastered player) connects without a handshake. False: hooks not in.
+// host 0 cancels.
+bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<uint64_t>& members);
 
 }  // namespace coop::crossplay

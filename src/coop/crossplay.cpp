@@ -11,9 +11,11 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <string>
 #include <vector>
 
 // The recipe is crossplay-design.md section 10.2 (phase 1b, verified statically): the member is a real DLNR record
@@ -577,6 +579,201 @@ void fill_assess(uint32_t sess) {
     }
 }
 
+// ---------------------------------------------------------------- a Remastered host's session (10.3)
+// The join (crossplay-design 10.3): JoinSession 0xD2D320 stores the lobby id of the invitation's search result at
+// SessionLight+0x1A0; the join step 0x728C70 calls JoinLobby (matchmaking vt+0x38) and registers its call result only
+// for a non-zero handle (0x727C60); the step 0x72C590 waits for OnLobbyEnter 0x728750 (+0x1C8), checks the response
+// and the lobby, then 0x72C050 asks GetNumLobbyMembers / GetLobbyMemberByIndex and accepts each (id, 1, 1); +0x81 (the
+// host) is GetLobbyOwner == id.
+constexpr uint32_t kOnLobbyEnter = 0x00728750;  // thiscall(SessionLight, LobbyEnter_t*, bool io_failure); ret 8
+constexpr int kMmSlots = 38;                    // ISteamMatchmaking009
+constexpr DWORD kEnterWaitMs = 15000;
+
+#pragma pack(push, 8)
+struct LobbyEnterMsg {  // LobbyEnter_t
+    uint64_t lobby;
+    uint32_t permissions;
+    uint8_t locked;
+    uint32_t response;  // EChatRoomEnterResponse: 1 success
+};
+#pragma pack(pop)
+static_assert(sizeof(LobbyEnterMsg) == 24, "LobbyEnter_t");
+
+std::vector<uint8_t> g_invite;  // one of our invitations, the pattern
+size_t g_invite_lobby_at = 0;   // where our lobby id was in it
+uint64_t g_dummy = 0;           // the synthetic lobby we answer for (game thread)
+uint64_t g_dummy_host = 0;
+std::vector<uint64_t> g_dummy_members;
+bool g_enter_due = false;       // the game asked to join it: its lobby entry is handed over in tick
+DWORD g_enter_since = 0;
+void** g_mm_copy = nullptr;
+void** g_mm_prev = nullptr;     // the vtable the game's matchmaking interface had before ours (steam.cpp's)
+
+void* mm_prev(int slot) { return g_mm_prev[slot]; }
+
+uint64_t __fastcall mm_join(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) {
+        g_enter_due = true;
+        g_enter_since = GetTickCount();
+        return 0;  // no call result to wait for: the entry comes from tick
+    }
+    return reinterpret_cast<uint64_t(__fastcall*)(void*, void*, uint64_t)>(mm_prev(14))(self, edx, lobby);
+}
+
+void __fastcall mm_leave(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) {
+        LOG_INFO("[coop] Cross-play: our game left the Remastered host's session (synthetic lobby %016llx)",
+                 static_cast<unsigned long long>(lobby));
+        g_dummy = 0;
+        g_enter_due = false;
+        return;
+    }
+    reinterpret_cast<void(__fastcall*)(void*, void*, uint64_t)>(mm_prev(15))(self, edx, lobby);
+}
+
+int __fastcall mm_count(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) return static_cast<int>(g_dummy_members.size());
+    return reinterpret_cast<int(__fastcall*)(void*, void*, uint64_t)>(mm_prev(17))(self, edx, lobby);
+}
+
+// CSteamID comes back through a hidden pointer on x86 too (0x72C0B6 pushes it last).
+CSteamID* __fastcall mm_member(void* self, void* edx, CSteamID* out, uint64_t lobby, int index) {
+    if (g_dummy && lobby == g_dummy) {
+        *out = CSteamID(index >= 0 && static_cast<size_t>(index) < g_dummy_members.size() ? g_dummy_members[index] : 0);
+        return out;
+    }
+    return reinterpret_cast<CSteamID*(__fastcall*)(void*, void*, CSteamID*, uint64_t, int)>(mm_prev(18))(self, edx, out,
+                                                                                                     lobby, index);
+}
+
+const char* __fastcall mm_get_data(void* self, void* edx, uint64_t lobby, const char* key) {
+    if (g_dummy && lobby == g_dummy) return "";
+    return reinterpret_cast<const char*(__fastcall*)(void*, void*, uint64_t, const char*)>(mm_prev(19))(self, edx, lobby,
+                                                                                                    key);
+}
+
+bool __fastcall mm_set_data(void* self, void* edx, uint64_t lobby, const char* key, const char* value) {
+    if (g_dummy && lobby == g_dummy) return true;
+    return reinterpret_cast<bool(__fastcall*)(void*, void*, uint64_t, const char*, const char*)>(mm_prev(20))(
+        self, edx, lobby, key, value);
+}
+
+int __fastcall mm_data_count(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) return 0;
+    return reinterpret_cast<int(__fastcall*)(void*, void*, uint64_t)>(mm_prev(21))(self, edx, lobby);
+}
+
+const char* __fastcall mm_get_member_data(void* self, void* edx, uint64_t lobby, uint64_t user, const char* key) {
+    if (g_dummy && lobby == g_dummy) return "";
+    return reinterpret_cast<const char*(__fastcall*)(void*, void*, uint64_t, uint64_t, const char*)>(mm_prev(24))(
+        self, edx, lobby, user, key);
+}
+
+void __fastcall mm_set_member_data(void* self, void* edx, uint64_t lobby, const char* key, const char* value) {
+    if (g_dummy && lobby == g_dummy) return;
+    reinterpret_cast<void(__fastcall*)(void*, void*, uint64_t, const char*, const char*)>(mm_prev(25))(self, edx, lobby,
+                                                                                                    key, value);
+}
+
+bool __fastcall mm_chat(void* self, void* edx, uint64_t lobby, const void* body, int size) {
+    if (g_dummy && lobby == g_dummy) return true;
+    return reinterpret_cast<bool(__fastcall*)(void*, void*, uint64_t, const void*, int)>(mm_prev(26))(self, edx, lobby,
+                                                                                                   body, size);
+}
+
+bool __fastcall mm_request_data(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) return true;
+    return reinterpret_cast<bool(__fastcall*)(void*, void*, uint64_t)>(mm_prev(28))(self, edx, lobby);
+}
+
+int __fastcall mm_member_limit(void* self, void* edx, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) return 250;
+    return reinterpret_cast<int(__fastcall*)(void*, void*, uint64_t)>(mm_prev(32))(self, edx, lobby);
+}
+
+bool __fastcall mm_joinable(void* self, void* edx, uint64_t lobby, bool on) {
+    if (g_dummy && lobby == g_dummy) return true;
+    return reinterpret_cast<bool(__fastcall*)(void*, void*, uint64_t, bool)>(mm_prev(34))(self, edx, lobby, on);
+}
+
+CSteamID* __fastcall mm_owner(void* self, void* edx, CSteamID* out, uint64_t lobby) {
+    if (g_dummy && lobby == g_dummy) {
+        *out = CSteamID(g_dummy_host);
+        return out;
+    }
+    return reinterpret_cast<CSteamID*(__fastcall*)(void*, void*, CSteamID*, uint64_t)>(mm_prev(35))(self, edx, out,
+                                                                                                lobby);
+}
+
+// Our methods over the vtable the game's matchmaking interface has now (steam.cpp's copy): once.
+bool chain_matchmaking() {
+    if (g_mm_copy) return true;
+    HMODULE api = GetModuleHandleA("steam_api.dll");
+    using Accessor = void*(__cdecl*)();
+    const auto get = api ? reinterpret_cast<Accessor>(GetProcAddress(api, "SteamMatchmaking")) : nullptr;
+    void* mm = get ? get() : nullptr;
+    if (!mm) return false;
+    void** vt = *static_cast<void***>(mm);
+    void** copy = static_cast<void**>(
+        VirtualAlloc(nullptr, kMmSlots * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    void** prev = static_cast<void**>(
+        VirtualAlloc(nullptr, kMmSlots * sizeof(void*), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!copy || !prev) return false;
+    std::memcpy(copy, vt, kMmSlots * sizeof(void*));
+    std::memcpy(prev, vt, kMmSlots * sizeof(void*));
+    g_mm_prev = prev;
+    copy[14] = reinterpret_cast<void*>(&mm_join);
+    copy[15] = reinterpret_cast<void*>(&mm_leave);
+    copy[17] = reinterpret_cast<void*>(&mm_count);
+    copy[18] = reinterpret_cast<void*>(&mm_member);
+    copy[19] = reinterpret_cast<void*>(&mm_get_data);
+    copy[20] = reinterpret_cast<void*>(&mm_set_data);
+    copy[21] = reinterpret_cast<void*>(&mm_data_count);
+    copy[24] = reinterpret_cast<void*>(&mm_get_member_data);
+    copy[25] = reinterpret_cast<void*>(&mm_set_member_data);
+    copy[26] = reinterpret_cast<void*>(&mm_chat);
+    copy[28] = reinterpret_cast<void*>(&mm_request_data);
+    copy[32] = reinterpret_cast<void*>(&mm_member_limit);
+    copy[34] = reinterpret_cast<void*>(&mm_joinable);
+    copy[35] = reinterpret_cast<void*>(&mm_owner);
+    g_mm_copy = copy;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(mm), copy);
+    return true;
+}
+
+// Game thread: once the game asked to join the synthetic lobby, the lobby entry it waits for.
+void lobby_enter_tick() {
+    if (!g_enter_due) return;
+    const uint32_t sess = deref(kSessManVar);
+    const uint32_t light = sess ? session_light(sess) : 0;
+    uint32_t lo = 0, hi = 0;
+    const bool asked = light && read32(light + kLightLobby, &lo) && read32(light + kLightLobby + 4, &hi) &&
+                       (static_cast<uint64_t>(hi) << 32 | lo) == g_dummy;
+    if (!asked) {
+        if (GetTickCount() - g_enter_since > kEnterWaitMs) {
+            g_enter_due = false;
+            LOG_ERROR("[coop] Cross-play: our game asked to join the Remastered host's session but its session holds "
+                      "another lobby; the join is left to time out");
+        }
+        return;
+    }
+    g_enter_due = false;
+    LobbyEnterMsg e{};
+    e.lobby = g_dummy;
+    e.response = 1;
+    LobbyEnterMsg* pe = &e;
+    const uint32_t fn = kOnLobbyEnter;
+    __asm {
+        mov ecx, light
+        push 0
+        push pe
+        call fn
+    }
+    LOG_INFO("[coop] Cross-play: our game entered the Remastered host's session (synthetic lobby %016llx, %zu member(s) "
+             "listed)",
+             static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- API
@@ -637,6 +834,7 @@ void tick() {
     if (!g_any_remastered) return;  // PTDE players only: nothing here has touched the game
     if (g_hooks == Hooks::None) install_hooks();
     if (g_hooks != Hooks::In) return;
+    lobby_enter_tick();
     const uint32_t sess = deref(kSessManVar);
     if (sess) {
         manage_members(sess);
@@ -663,6 +861,72 @@ uint64_t game_lobby() {
     uint32_t lo = 0, hi = 0;
     if (!light || !read32(light + kLightLobby, &lo) || !read32(light + kLightLobby + 4, &hi)) return 0;
     return static_cast<uint64_t>(hi) << 32 | lo;
+}
+
+void note_invitation(const uint8_t* data, uint32_t size) {
+    if (!g_invite.empty() || !data || size < 16) return;
+    static bool told = false;
+    const uint64_t lobby = game_lobby();
+    if (!lobby) return;
+    std::vector<size_t> at;
+    for (size_t i = 8; i + 8 <= size; ++i) {
+        if (std::memcmp(data + i, &lobby, 8) == 0) at.push_back(i);
+    }
+    std::string hex;
+    char b[4];
+    for (uint32_t i = 0; i < size; ++i) {
+        std::snprintf(b, sizeof(b), "%02X", data[i]);
+        hex += b;
+    }
+    if (at.size() != 1) {
+        if (!told) {
+            told = true;
+            LOG_ERROR("[coop] Cross-play: our lobby %016llx is in our invitation %zu time(s), not once; it cannot be "
+                      "the pattern (%u bytes): %s",
+                      static_cast<unsigned long long>(lobby), at.size(), size, hex.c_str());
+        }
+        return;
+    }
+    g_invite.assign(data, data + size);
+    g_invite_lobby_at = at[0];
+    LOG_INFO("[coop] Cross-play: our invitation (%u bytes, our lobby %016llx at +%zu) kept as the pattern for joining a "
+             "Remastered host: %s",
+             size, static_cast<unsigned long long>(lobby), at[0], hex.c_str());
+}
+
+uint64_t synthetic_lobby(uint64_t host) {
+    // Universe 1, account type 8 (chat, as lobbies), instance 0x7FFFF (no lobby uses it), the host's account number.
+    return 0x0187FFFF00000000ull | (host & 0xFFFFFFFFull);
+}
+
+bool make_invitation(uint64_t lobby, int32_t join_type, int32_t flag, std::vector<uint8_t>* out) {
+    if (g_invite.empty() || !out) return false;
+    *out = g_invite;
+    std::memcpy(out->data(), &join_type, 4);
+    std::memcpy(out->data() + 4, &flag, 4);
+    std::memcpy(out->data() + g_invite_lobby_at, &lobby, 8);
+    return true;
+}
+
+bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<uint64_t>& members) {
+    g_enter_due = false;
+    if (!host || !lobby) {
+        g_dummy = 0;
+        return true;
+    }
+    InterlockedExchange(&g_any_remastered, 1);
+    if (g_hooks == Hooks::None) install_hooks();
+    if (g_hooks != Hooks::In) return false;
+    if (!chain_matchmaking()) {
+        LOG_ERROR("[coop] Cross-play: Steam's matchmaking interface was not found; cannot join a Remastered host");
+        return false;
+    }
+    g_dummy_host = host;
+    g_dummy_members = members;
+    g_dummy = lobby;
+    LOG_INFO("[coop] Cross-play: joining the Remastered host %016llx through synthetic lobby %016llx (%zu member(s))",
+             static_cast<unsigned long long>(host), static_cast<unsigned long long>(lobby), members.size());
+    return true;
 }
 
 bool is_remastered_peer(uint64_t peer) {

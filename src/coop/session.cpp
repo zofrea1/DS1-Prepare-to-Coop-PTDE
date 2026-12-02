@@ -1063,6 +1063,7 @@ std::wstring fit_or(const std::wstring& line, const std::wstring& short_form) {
 struct PeerVersion {
     uint32_t protocol = 0;
     std::string mod;
+    bool remastered = false;  // a Remastered host's lobby (ptdesc_edition "dsr"): cross-play's protocol
 };
 
 PeerVersion lobby_version(uint64_t lobby) {
@@ -1071,12 +1072,14 @@ PeerVersion lobby_version(uint64_t lobby) {
     if (p.empty()) p = steam::lobby_data(lobby, "ptdesc_ver");
     v.protocol = static_cast<uint32_t>(std::strtoul(p.c_str(), nullptr, 10));
     v.mod = steam::lobby_data(lobby, "ptdesc_mod");
+    v.remastered = steam::lobby_data(lobby, kLobbyKeyEdition) == kEditionRemastered;
     return v;
 }
 
 // Players can play together only with the same protocol (and, with kRequireSameVersion, the same Prepare to Co-op
-// version).
+// version). A Remastered world (crossplay-design 10.3) speaks cross-play's protocol with us, with CrossPlay on.
 bool same_version(const PeerVersion& v) {
+    if (v.remastered) return g_cfg.cross_play && v.protocol == kProtocolCrossPlay;
     return v.protocol == g_protocol && (!kRequireSameVersion || v.mod == g_version);
 }
 
@@ -2874,6 +2877,8 @@ void host_answer(const Pending& p) {
         // join type: -1 white (co-op, own body kept by the guest's rules), -2 black (invader)
         if (!game::build_invitation(p.invade ? -2 : -1, 0, &inv) || inv.size() > sizeof(w.invitation)) {
             w.status = kBusy;
+        } else if (g_cfg.cross_play) {
+            crossplay::note_invitation(inv.data(), static_cast<uint32_t>(inv.size()));  // the pattern for 10.3
         }
     }
     // A Remastered joiner (protocol 10) joins our game's session through its lobby id (session-design 13.6), never
@@ -7156,16 +7161,45 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             WelcomeMore m{};
             if (from != g_host) return;
             // Protocol 10: a Remastered host says so behind WelcomeMore. Its game session is joined through a
-            // synthetic lobby (crossplay-design 10.3), which this build does not make yet.
+            // synthetic lobby (crossplay-design 10.3): our game gets an invitation of ours for that lobby (its
+            // invitation is Remastered's), crossplay answers for the lobby, and the host's frames come as kGameFrame.
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
             g_peer_game[from] = host_game;
             if (host_game == kGameRemastered && as(&m) && m.w.status == kOk) {
-                LOG_INFO("[coop] %s hosts in Dark Souls Remastered: joining it is not in this build yet",
-                         steam::persona(from).c_str());
-                m.w.status = kVersion;
-                m.w.invitation_size = 0;
-                guest_on_welcome(m.w, 0);
+                const uint64_t lobby = crossplay::synthetic_lobby(from);
+                std::vector<uint8_t> inv;
+                const char* why = nullptr;
+                if (g_cfg.cross_play && game::session_state() == 3) {
+                    // Our own world's session is still up: one of its invitations is the pattern (as host_answer).
+                    std::vector<uint8_t> own;
+                    if (game::build_invitation(-1, 0, &own)) {
+                        crossplay::note_invitation(own.data(), static_cast<uint32_t>(own.size()));
+                    }
+                }
+                if (!g_cfg.cross_play) {
+                    why = "CrossPlay is off";
+                } else if (!crossplay::make_invitation(lobby, m2.join_type, m2.join_flag, &inv) ||
+                           inv.size() > sizeof(m.w.invitation)) {
+                    why = "no invitation of ours to make it from yet (host once with this game running)";
+                } else if (!crossplay::enter_remastered_session(from, lobby, {from, steam::self()})) {
+                    why = "the cross-play hooks are not in";
+                }
+                if (why) {
+                    LOG_INFO("[coop] %s hosts in Dark Souls Remastered: not joining (%s)", steam::persona(from).c_str(),
+                             why);
+                    m.w.status = kVersion;
+                    m.w.invitation_size = 0;
+                    guest_on_welcome(m.w, 0);
+                    break;
+                }
+                LOG_INFO("[coop] %s hosts in Dark Souls Remastered: joining through synthetic lobby %016llx",
+                         steam::persona(from).c_str(), static_cast<unsigned long long>(lobby));
+                sync_cross_play_peers();  // the host is a Remastered member before our game's join makes its record
+                std::memcpy(m.w.invitation, inv.data(), inv.size());
+                m.w.invitation_size = static_cast<uint32_t>(inv.size());
+                guest_on_welcome(m.w, m.wait_s);
+                if (g_step != Step::Joining) crossplay::enter_remastered_session(0, 0, {});
                 break;
             }
             if (as(&m)) {

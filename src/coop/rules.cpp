@@ -3142,10 +3142,14 @@ __declspec(naked) void hk_team() {
 // +0x18 tendency (0 white, 1 black), +0x19 comparison, result in bit 0 of +8. Remastered Seamless Co-op
 // replaces world tendency: white tests are never true; black "above" (2) is true and black "at most" (5) is
 // false exactly while the host's world is cursed by the Cursed Pendant; other black tests keep their result.
+// The game's own test runs first (it computes the result from the world's tendency, 0xD3DFD0), so those other black
+// tests have a result of this evaluation. Until 2.9.0 it never ran, and they kept whatever bit 0 held before.
 constexpr uint32_t kTendencyVtable = 0x011DE5F0;
 constexpr uint32_t kTendencyTest = 0x00BB1810;
+uint32_t g_tendency_orig = 0;  // the slot's value when it was swapped (the game's test)
 
-void __fastcall hk_tendency(uint8_t* cond, void*, int, int) {
+void __fastcall hk_tendency(uint8_t* cond, void*, int a, int b) {
+    if (g_tendency_orig) reinterpret_cast<void(__thiscall*)(uint8_t*, int, int)>(g_tendency_orig)(cond, a, b);
     const uint8_t type = cond[0x18];
     const uint8_t cmp = cond[0x19];
     if (type == 0) {
@@ -8254,7 +8258,8 @@ int install() {
         g_team_orig = detour(kTeamType, k, sizeof(k), reinterpret_cast<void*>(&hk_team));
         failed += install_one("team types", g_team_orig != nullptr);
     }
-    failed += install_one("world tendency", swap_pointer(kTendencyVtable + 4, kTendencyTest, reinterpret_cast<void*>(&hk_tendency)));
+    failed += install_one("world tendency", swap_pointer(kTendencyVtable + 4, kTendencyTest, reinterpret_cast<void*>(&hk_tendency),
+                                                         &g_tendency_orig));
     failed += install_one("NPC invasions in a cursed world",
                           swap_pointer(kChrTypeVtable + 4, kChrTypeTest, reinterpret_cast<void*>(&hk_chr_type_test)));
     failed += install_one("NPC summon signs for co-op guests", install_sign_filter());

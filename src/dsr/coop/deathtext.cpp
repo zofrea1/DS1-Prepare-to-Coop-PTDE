@@ -7,28 +7,15 @@
 #include "log.h"
 #include "rules.h"
 #include "world.h"
+// D68: title.cpp (ui) swaps the band, title_death_band: 1 the band shows it, 0 Menu14 does not exist yet (ask again
+// next frame), -1 it cannot be changed (title.cpp logged why; YOU DIED stays).
+#include "../title.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <atomic>
 #include <cstdint>
-
-// D68: title.cpp (ui) swaps the band, src/dsr/title.h: 1 the band shows it, 0 Menu14 does not exist yet (ask again
-// next frame), -1 it cannot be changed (title.cpp logged why; YOU DIED stays). Declared here until title.h has it;
-// while title.cpp does not define it the linker takes deathtext_band_missing instead (/alternatename).
-int title_death_band(bool team);
-int deathtext_band_missing(bool team);
-#pragma comment(linker, "/alternatename:?title_death_band@@YAH_N@Z=?deathtext_band_missing@@YAH_N@Z")
-
-int deathtext_band_missing(bool) {
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true)) {
-        LOG_ERROR("[coop] Death text: this build has no death band (title.cpp's title_death_band, D68); a team wipe "
-                  "shows YOU DIED");
-    }
-    return -1;
-}
 
 namespace coop::deathtext {
 

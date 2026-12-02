@@ -1704,7 +1704,7 @@ bool install_loot() {
 // PTDE's in order (likely); the item packet reader tests each packet kind (5 calls) where PTDE tested
 // once (0xDC9041), and 4 state tests have no PTDE twin (more client checks of the same item manager, which follow
 // the same rule). PTDE's area unload (0xE94950) inlined a copy of the removal's first check (0xE94AB8); Remastered's
-// (0x305000) calls the chain walk 0x3FB220 and the removal itself (0x3FDB30, PTDE 0xDC7E00), so its check is 0x3FDB72
+// (0x305000) calls the chain walk 0x3FB220 and the removal itself (0x3FDB30, PTDE 0xDC76F0), so its check is 0x3FDB72
 // below (read in the unwrapped image).
 namespace {
 struct ClientCheck {
@@ -3503,12 +3503,16 @@ bool install_team() {
 // +0x18, +0x19, +8). Remastered Seamless Co-op replaces world tendency: white tests are never true; black "above" (2)
 // is true and black "at most" (5) is false exactly while the host's world is cursed by the Cursed Pendant; other black
 // tests keep their result.
+// The game's own test runs first (it computes the result from the world's tendency, 0x4EA0E0; PTDE 0xD3DFD0), so those
+// other black tests have a result of this evaluation. Until 2.9.0 it never ran (PTDE too), and they kept whatever bit
+// 0 held before.
 namespace {
 constexpr uintptr_t kTendencyVtable = 0x1400B48;  // PTDE 0x011DE5F0
 constexpr uintptr_t kTendencyTest = 0x7EA870;     // PTDE 0x00BB1810
-uintptr_t g_tendency_orig = 0;
+uintptr_t g_tendency_orig = 0;  // the slot's value when it was swapped (the game's test)
 
-void hk_tendency(uint8_t* cond, uintptr_t, uintptr_t) {
+void hk_tendency(uint8_t* cond, uintptr_t a, uintptr_t b) {
+    if (g_tendency_orig) reinterpret_cast<void (*)(uint8_t*, uintptr_t, uintptr_t)>(g_tendency_orig)(cond, a, b);
     const uint8_t type = cond[0x28];
     const uint8_t cmp = cond[0x29];
     if (type == 0) {

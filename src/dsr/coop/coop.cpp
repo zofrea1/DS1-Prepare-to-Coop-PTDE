@@ -47,7 +47,7 @@
 #include "bells.h"
 #include "../title.h"  // title_install_early (the menu textures and the title movie)
 
-// The PTDE FPS Unlock's footik.h (FootIkPlayers) has no Remastered twin: see footik_set_players below.
+#include "footik.h"  // the Remastered FPS Unlock's (fps-unlock/src/dsr/footik.h): FootIkPlayers
 #include "settingsmenu.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -384,11 +384,6 @@ void before_rest() {
 }
 
 // ---------------------------------------------------------------- per frame
-// The PTDE FPS Unlock places the other players' feet (footik.h, FootIkPlayers); the Remastered FPS Unlock places only
-// the NPCs' (FootIkNpcs) and has no switch for players yet. Until it has, FootIkPlayers does nothing on Remastered and
-// its row is left off the Co-op page.
-void footik_set_players(bool) {}
-
 bool game_has_focus() {
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -506,6 +501,7 @@ void menu_rate(const char* v) {
     g_menu_cfg.net_rate = std::atoi(v);
     menu_apply();
 }
+void menu_foot_ik(const char* v) { footik_set_players(on(v)); }
 void menu_player_lights(const char* v) { coop::world::set_player_lights(on(v)); }
 void menu_phantom_lights(const char* v) { coop::world::set_phantom_lights(on(v)); }
 void menu_share(const char* v) {
@@ -545,6 +541,8 @@ const SettingsMenuRow kMenuRows[] = {
      L"this long.", kMenuCooldown, _countof(kMenuCooldown), menu_cooldown, false, kMenuHost},
     {"OverheadPlayerDisplay", L"Health bars over players", L"What the floating health bar over another co-op player "
      L"shows besides the name.", kMenuOverhead, _countof(kMenuOverhead), menu_overhead, false, L"Applies at once"},
+    {"FootIkPlayers", L"Players' feet on the ground", L"The other players' characters place their feet on stairs and "
+     L"slopes, as yours does.", kMenuOnOff, _countof(kMenuOnOff), menu_foot_ik, false, L"Applies at once"},
     {"PlayerLights", L"Players' light", L"The other players' characters, human or hollow, carry the light around them "
      L"that the game gives only yours.", kMenuOnOff, _countof(kMenuOnOff), menu_player_lights, false,
      L"Applies at once"},

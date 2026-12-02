@@ -56,9 +56,8 @@ constexpr uintptr_t kGaitSite = 0x395E64;  // PTDE 0x00E1E935: movss xmm0, dword
 static const uint8_t kGaitCode[8] = {0xF3, 0x0F, 0x10, 0x83, 0xE0, 0x02, 0x00, 0x00};
 constexpr uintptr_t kSampleClass = 0x18;   // [manipulator+0x270]: the sender's reported class
 constexpr uintptr_t kNetworkManipulatorVtable = 0x132ECB0;  // PTDE 0x0118DDEC
-// A character's own manipulator: ChrCtrl+0x88 (PTDE +0x54; the ChrCtrl update 0x37C2AB takes +0x298, else +0x88, as
-// PTDE 0xE36940 takes +0x244, else +0x54), a NetworkManipulator for another player's character.
-constexpr uintptr_t kCtrlManipulator = 0x88;
+// A character's own manipulator (game::manipulator): ChrCtrl+0x88 (PTDE +0x54; the ChrCtrl update 0x37C2AB takes
+// +0x298, else +0x88, as PTDE 0xE36940 takes +0x244, else +0x54), a NetworkManipulator for another player's character.
 
 struct GaitEntry {
     uintptr_t manipulator = 0;
@@ -351,11 +350,11 @@ Gait local_gait() {
     g_have_prev = true;
     uint8_t dash = 0;
     g_stick = 0;
-    // Remastered: the PadManipulator's dash flag (PTDE +0x1E4) and move vector (PTDE +0x10) are not mapped (lead:
-    // 0x39AC31 writes +0x284 = 1 after the time at +0x288), and game::manipulator is 0 until it is found: no stick and
-    // no dash button; the speed and the walk controller decide.
-    constexpr uintptr_t kPadDash = 0, kPadMove = 0;
-    if (const uintptr_t pad = kPadDash && kPadMove ? game::manipulator(me) : 0) {
+    // Remastered: the PadManipulator ([ChrCtrl+0x88], game::manipulator) keeps PTDE's offsets, read 2026-12-02 while
+    // keys were held: the dash flag +0x1E4 is 1 only while the dash button is held (0 standing, running and after),
+    // and the move vector +0x10 (x, y, z) has length 1 at a run (W: -0.50, 0, 0.87; S: 0.58, 0, -0.81), 0 standing.
+    constexpr uintptr_t kPadDash = 0x1E4, kPadMove = 0x10;
+    if (const uintptr_t pad = game::manipulator(me)) {
         read8(pad + kPadDash, &dash);
         float v[3] = {};
         if (read32(pad + kPadMove, reinterpret_cast<uint32_t*>(&v[0])) &&
@@ -423,12 +422,9 @@ uint8_t local_walk_stick() {
 }
 
 void set_remote_gait(uintptr_t chr, Gait gait, int walk_stick) {
-    // Remastered: the manipulator from ChrCtrl+0x88 (game::manipulator is not mapped yet).
-    uintptr_t ctrl = 0, m = 0, vt = 0;
-    if (!chr || !read_ptr(chr + 0x68, &ctrl) || !ctrl || !read_ptr(ctrl + kCtrlManipulator, &m) || !m ||
-        !read_ptr(m, &vt) || vt != va(kNetworkManipulatorVtable)) {
-        return;
-    }
+    const uintptr_t m = game::manipulator(chr);
+    uintptr_t vt = 0;
+    if (!m || !read_ptr(m, &vt) || vt != va(kNetworkManipulatorVtable)) return;
     // 255 (or unknown): the full walk's 0.5; else the sender's own tilt.
     const float stick = walk_stick > 0 && walk_stick < 255 ? static_cast<float>(walk_stick / kWalkStickScale) : 0.5f;
     int free_slot = -1;

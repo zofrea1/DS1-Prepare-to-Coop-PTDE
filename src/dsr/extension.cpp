@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+//
+// Prepare to Co-op Edition inside the Remastered FPS Unlock's dinput8.dll: the FPS Unlock calls these at fixed points of
+// its own start-up (fps-unlock/src/dsr/extension.h). This file takes the place of its extension_none.cpp. The Remastered
+// twin of src/extension.cpp.
+//
+// Order (Remastered's Arxan rules it):
+//   DllMain (attach): the INI. PrepareToCoop = false: nothing else, and the DLL is the plain FPS Unlock (no dearxan, no
+//     cut-off). true: the FromSoftware server cut-off's first part (cutoff.h: Steam app 480, FromSoftware's names
+//     refused, the login code checked); only when all of it is in, dearxan is started. When it is not, Arxan stays
+//     on, the co-op stays off, and the log and a message box say why.
+//   dearxan's callback (the game's entry point): the login blocked in the game's code first, then the co-op's early
+//     hooks (coop_install_early), then the FPS Unlock's own DllMain work (`early`); then the FPS Unlock's start-up
+//     thread may patch (wait_patching).
+//   The start-up thread (start): the log lines kept until now, then the co-op's hooks (coop_install).
+#include "extension.h"
+
+#include "config.h"
+#include "coop/arxan.h"
+#include "coop/coop.h"
+#include "coop/cutoff.h"
+#include "coop/logupload.h"
+#include "coop/overlay.h"
+#include "coop/startlog.h"
+#include "log.h"
+#include "title.h"
+#include "version.h"
+
+#include <string>
+
+namespace {
+
+CoopConfig g_config;
+bool g_loaded = false;
+bool g_coop_mode = false;          // attach started dearxan (PrepareToCoop on and the cut-off's first part in)
+volatile bool g_coop_on = false;   // the co-op may run: Arxan neutered and the cut-off complete
+std::string g_refusal;             // why the co-op is off although PrepareToCoop is on (for the message box)
+HANDLE g_patch_ok = nullptr;       // set once the FPS Unlock may patch (dearxan's callback has finished)
+void (*g_early)() = nullptr;
+
+void load(HMODULE dll) {
+    if (g_loaded) return;
+    g_loaded = true;
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(dll, path, MAX_PATH);
+    g_config = coop_config_load(path);
+}
+
+void refuse(const std::string& why) {
+    g_refusal = why;
+    coop::startlog::error("[coop] Prepare to Co-op is OFF: %s", why.c_str());
+}
+
+// dearxan's callback: the game's entry point, before its C runtime and WinMain.
+void on_neutered(const coop::arxan::Status& s) {
+    coop::startlog::info("[coop] Arxan: %s", coop::arxan::describe(s).c_str());
+    if (!s.success) {
+        refuse("dearxan could not neuter Arxan (" + coop::arxan::describe(s) +
+               "). The co-op stays off; FromSoftware's servers stay cut off for this run.");
+    } else if (!s.detected) {
+        refuse("dearxan found no Arxan in this executable: it is not the 1.03.1 Steam build the co-op is made for.");
+    } else if (!coop::cutoff::install_after_neuter()) {
+        refuse(std::string("the FromSoftware server cut-off is incomplete: ") + coop::cutoff::why() +
+               ". The co-op stays off; the name lookups of FromSoftware's servers stay refused.");
+    } else {
+        g_coop_on = true;
+        coop_install_early(g_config);
+    }
+    if (g_early) g_early();
+    SetEvent(g_patch_ok);
+}
+
+bool attach(HMODULE dll, void (*early)()) {
+    load(dll);
+    if (!g_config.enabled) return false;  // the plain FPS Unlock: it runs `early` itself
+    g_early = early;
+    if (!coop::cutoff::install_before_neuter(static_cast<uint32_t>(g_config.app_id))) {
+        refuse(std::string("the FromSoftware server cut-off could not be put in place: ") + coop::cutoff::why() +
+               ". Arxan is left as it is.");
+        return false;  // Arxan stays on; the FPS Unlock works around it as on its own
+    }
+    g_patch_ok = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_patch_ok) {
+        refuse("no event for the start-up order. Arxan is left as it is.");
+        return false;
+    }
+    g_coop_mode = true;
+    coop::startlog::info("[coop] Arxan: starting dearxan 0.5.8 (it calls back at the game's entry point)");
+    coop::arxan::neuter(&on_neutered);
+    return true;
+}
+
+bool wait_patching() {
+    if (!g_coop_mode) return false;
+    // The callback comes at the game's entry point, right after this DLL's DllMain; a minute is far more than it takes.
+    if (WaitForSingleObject(g_patch_ok, 60000) != WAIT_OBJECT_0) {
+        LOG_ERROR("[coop] dearxan's callback has not come after a minute: the FPS Unlock patches as with Arxan on");
+        return false;
+    }
+    return coop::arxan::neutered();
+}
+
+DWORD WINAPI refusal_box(void*) {
+    std::string text = "Prepare to Co-op is off for this run:\n\n" + g_refusal +
+                       "\n\nThe game runs as with the FPS Unlock alone. See DSR-FPS-Unlock.log next to the game.";
+    MessageBoxA(nullptr, text.c_str(), "Prepare to Co-op Edition", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    return 0;
+}
+
+void start(HMODULE dll) {
+    load(dll);
+    coop::startlog::flush();
+    if (g_config.enabled && !g_coop_on) {
+        // The box on a thread of its own: the FPS Unlock's start-up goes on.
+        if (HANDLE t = CreateThread(nullptr, 0, refusal_box, nullptr, 0, nullptr)) CloseHandle(t);
+    }
+    CoopConfig run = g_config;
+    run.enabled = g_coop_on;
+    coop_install(run);
+    title_install(g_coop_on);
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(dll, path, MAX_PATH);
+    coop::logupload::install(path, g_config.upload_logs, g_config.upload_logs_to, g_config.upload_logs_name);
+}
+
+bool wants_present() { return g_config.enabled; }
+
+// The player panel draws in the game's frame (coop/overlay.h).
+void swap_chain_created(IDXGISwapChain* swap_chain) {
+    if (!g_coop_on) return;
+    coop::overlay::attach(swap_chain);
+}
+
+void present(IDXGISwapChain* swap_chain) {
+    if (g_coop_on) coop::overlay::present(swap_chain);
+}
+
+// The co-op hooks the game's Steam imports itself only while it is on (coop_install_early).
+bool hooks_steam_imports() { return g_coop_on; }
+
+bool arxan_neutered() { return coop::arxan::neutered(); }
+
+// The co-op plays online through its own sessions, with FromSoftware's servers cut off: the FPS Unlock's StartOffline
+// leaves the launch setting alone.
+bool runs_networking() { return g_coop_on; }
+
+const DsrExtension kExtension = {"Prepare to Co-op Edition v" PREPARE_TO_COOP_VERSION " (Remastered)",
+                                 &attach,
+                                 &wait_patching,
+                                 &start,
+                                 &wants_present,
+                                 &swap_chain_created,
+                                 &present,
+                                 &hooks_steam_imports,
+                                 &arxan_neutered,
+                                 &runs_networking};
+
+}  // namespace
+
+const DsrExtension* dsr_extension() { return &kExtension; }

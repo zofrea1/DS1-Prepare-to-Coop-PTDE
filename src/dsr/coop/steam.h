@@ -32,6 +32,15 @@ bool ready();
 // Remastered (D1): the game's session frames go through our channel, so the game's CloseP2PSessionWithUser (which
 // closes every channel with that player, ours too) does nothing while `on`.
 void block_game_session_close(bool on);
+// Remastered (D1): the game's session frames through our channel. Once on (for the rest of the run), every frame the
+// game sends on its Steam channel 0 goes to `router` (to, the DLNR packet as Steam would carry it, reliable) instead of
+// Steam, from whichever thread the game sends on; the game's reads on channel 0 get the frames given to game_frame_in
+// (from session.cpp, only admitted players'), and Steam's own channel-0 packets are dropped. Also blocks the game's
+// CloseP2PSessionWithUser.
+using FrameRouter = std::function<bool(uint64_t to, const uint8_t* data, uint32_t size, bool reliable)>;
+void tunnel_game_frames(FrameRouter router);
+// A frame for the game, as if Steam had it from `from` on channel 0. Any thread. False when the tunnel is off or full.
+bool game_frame_in(uint64_t from, const uint8_t* data, uint32_t size);
 uint32_t app_id();
 uint64_t self();
 std::string persona(uint64_t id);
@@ -70,6 +79,8 @@ void on_lobby_member(std::function<void(uint64_t lobby, uint64_t user, bool ente
 
 // Peer to peer on kChannel.
 bool send(uint64_t to, const void* data, uint32_t size, bool reliable);
+// Remastered: send() for the game's frame router, from any thread (no accept bookkeeping: the peer is a member).
+bool send_from_any_thread(uint64_t to, const void* data, uint32_t size, bool reliable);
 void poll(const std::function<void(uint64_t from, const uint8_t* data, uint32_t size)>& fn);
 void accept(uint64_t peer);  // let `peer` open a P2P session with us
 // Asked for a session request from a player not accepted yet: true lets them in at once (a lobby member whose entry

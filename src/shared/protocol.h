@@ -634,8 +634,8 @@ struct GameFrameMsg {
     uint32_t size;  // bytes of data behind this struct
 };
 constexpr uint8_t kFrameReliable = 0x01;
-constexpr uint32_t kGameFrameMax = 0x1000;  // a frame's data at most (Steam's unreliable limit is 1200 bytes; the
-                                            // game's reliable frames stay well below this)
+constexpr uint32_t kGameFrameMax = 0x10000;  // a frame's data at most: what Remastered's session pump reads
+                                             // (0x10B9F10); unreliable ones stay under Steam's 1200 bytes
 
 // kNetExtra (online-extras-design.md section 4). `data` follows the struct, in canonical PTDE layout (D2).
 struct NetExtraMsg {

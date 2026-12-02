@@ -203,12 +203,12 @@ void* hk_server_address(void* /*login*/, void* out) {
 // login (0x2E). The login's failure paths (0x8046C0, 0x80482E, 0x8048E4: the dialog's Cancel) make the same three
 // writes, so the game the co-op has always run in after Cancel is this offline state. Here the launch setting is put
 // at Start Offline before the game's step 45 runs, as the FPS Unlock's StartOffline does: the game takes its own
-// offline path, with no login task and nothing sent. (Making the three writes with the setting left at Start Online
-// shows "Game will start in offline mode." at the title.) The setting lives in the co-op's own save (.ptc), and the
+// offline path, with no login task and nothing sent. The setting lives in the co-op's own save (.ptc), and the
 // Network settings menu shows it.
-// The offline path then shows "Game will start in offline mode." (step 0x3F, 0x804C60: message 0xC545, one button;
-// step 0x40 waits for the title menu (0x681EA0) and the dialog, then sets flow+0xC0 = 1 and goes to the title, 0xA).
-// PTDE shows nothing: step 0x3F is replaced by step 0x40's outcome without the dialog.
+// Every offline start then shows "Game will start in offline mode." (step 0x3C sends it to step 0x3F, 0x804C60:
+// message 0xC545, one button; step 0x40 waits for the title menu (0x681EA0) and the dialog, then sets flow+0xC0 = 1
+// and goes to the title, 0xA). The FPS Unlock's StartOffline shows it too. PTDE shows nothing: here step 0x3F is
+// replaced by step 0x40's outcome without the dialog.
 // The login's success path (0x8049A0: 1, 1, 0x3B) answered locally was tried (2026-12-01) and rejected: the game
 // then finds it has no server connection once in the world ("The connection to the DARK SOULS: REMASTERED game
 // server was lost. Returning to Title Menu.").

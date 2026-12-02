@@ -510,6 +510,11 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     }
     case 6: {  // player data: 0x110 -> 0x120 (section 3.2)
         if (d.size() != 0x110) return drop(why, "type 6 size");
+        // +0 is the sender's player number (its PlayerGameData +8, = PlayerIns +0x410): the slot its type 34 names
+        // for its own player. 0 before its game has one; a joiner's may still be its save's until its game takes the
+        // host's (the type 5 we saw then wins).
+        const uint32_t number = rd32(d, 0);
+        if (number > 0 && number <= 0xFFFF && !peer.number_given) peer.number = static_cast<int>(number);
         f = make(6, 0x120);
         std::memcpy(f.data.data(), d.data(), 0x50);
         // D38: PTDE's +0x111/+0x112 (carried by PTC), else ours; +0x54/+0x58/+0x5C what our game has.
@@ -545,9 +550,12 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
         if (d.size() != 12) return drop(why, "type 34 size");
         const uint32_t d0 = rd32(d, 0), id = rd32(d, 4) & 0x1FFFF, time = rd32(d, 8) & 0x3FFFFFFF;
         if (d0 & 0x10000) {
-            if (peer.number < 0 || static_cast<int>(d0 & 0xFFFF) != peer.number) {
-                return drop(why, "type 34 on another member's player");
-            }
+            // The sender's number: from its type 6 or the type 5 our host gave it; a host's is 1 (the session's
+            // start sets it, party.cpp keep_number), which its type 6 may not have told us yet (run xplay6: every
+            // flag-1 entry of the PTDE host was dropped, the number never having been set).
+            const int sender = peer.number >= 0 ? peer.number : peer.host ? 1 : -1;
+            if (sender < 0) return drop(why, "type 34 on a player before the sender's number is known");
+            if (static_cast<int>(d0 & 0xFFFF) != sender) return drop(why, "type 34 on another member's player");
             f = make(76, 8);
             wr32(f.data, 0, id);
             wr32(f.data, 4, time);
@@ -666,6 +674,12 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     case 18:
         if (d.size() != kHit18Dsr) return drop(why, "type 18 size");
         f = hit18_to_ptde(d);
+        break;
+    case 5:  // our host gives this PTDE joiner its player number (section 6.4): the one its type 34 will name
+        if (d.size() == 4 && rd32(d, 0) > 0 && rd32(d, 0) <= 0xFFFF) {
+            peer.number = static_cast<int>(rd32(d, 0));
+            peer.number_given = true;
+        }
         break;
     case 34: {  // 8 -> 12
         if (d.size() != 8) return drop(why, "type 34 size");

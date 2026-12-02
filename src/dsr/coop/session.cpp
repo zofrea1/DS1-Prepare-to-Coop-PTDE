@@ -6970,7 +6970,8 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
     if (kind == 0) {
         uint8_t none = 0xFF;
         if (g_ptde_sub.compare_exchange_strong(none, sub)) {
-            LOG_INFO("[coop] The game's session data goes on DLNR sub-channel %u (PTDE players' frames go in there)", sub);
+            LOG_INFO("[coop] The game's session data goes on DLNR sub-channel %u (PTDE players' frames go in there)",
+                     sub);
         }
     }
     if (game == 0xFF) {
@@ -7472,7 +7473,8 @@ void hk_relay_queue(uintptr_t queue, RelayRequest* req) {
 }
 
 bool install_extras() {
-    void* orig = detour(kRelayQueue, kRelayQueueCode, sizeof(kRelayQueueCode), reinterpret_cast<void*>(&hk_relay_queue));
+    void* orig =
+        detour(kRelayQueue, kRelayQueueCode, sizeof(kRelayQueueCode), reinterpret_cast<void*>(&hk_relay_queue));
     if (!orig) {
         LOG_ERROR("[coop] Online extras: the game's relay queue (0x%llX) does not match this build (%s); events, "
                   "vagrants, bonfires and resonance rings stay in this game",
@@ -7480,8 +7482,8 @@ bool install_extras() {
         return false;
     }
     g_relay_queue_orig = reinterpret_cast<RelayQueueFn>(orig);
-    LOG_INFO("[coop] Online extras: the game's relayed items (multiplayer events, vagrants, bonfire kindling, resonance "
-             "rings) go to the Prepare to Co-op games we are linked with");
+    LOG_INFO("[coop] Online extras: the game's relayed items (multiplayer events, vagrants, bonfire kindling, "
+             "resonance rings) go to the Prepare to Co-op games we are linked with");
     return true;
 }
 
@@ -7614,7 +7616,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         const std::vector<uint8_t> bytes(body, body + m.size);
         const bool bonfire = m.db == kDbBonfire;
         if (!push_raw(bonfire ? kBonfirePush : kResonancePush, bonfire ? kBonfireDb : kResonanceDb, bytes)) {
-            LOG_ERROR("[coop] Online extras: could not give the game a %s", bonfire ? "bonfire kindling" : "resonance ring");
+            LOG_ERROR("[coop] Online extras: could not give the game a %s",
+                      bonfire ? "bonfire kindling" : "resonance ring");
         }
         if (m.hops > 0) {
             spread_raw(m.db, static_cast<uint8_t>(m.kind & ~kExtraRaw), bytes, m.origin, m.seq,
@@ -7756,7 +7759,8 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             const uint8_t* body = data + sizeof(m);
             if (g_role == Role::Guest && from != g_host && g_joined.insert(from).second) {
-                LOG_INFO("[coop] %s's game is in our host's world (its first frame came)", steam::persona(from).c_str());
+                LOG_INFO("[coop] %s's game is in our host's world (its first frame came)",
+                         steam::persona(from).c_str());
             }
             if (game == kGameRemastered) {
                 // A fellow guest under a PTDE host is a synthetic member of our game's session (13.6): until it is

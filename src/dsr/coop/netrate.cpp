@@ -5,6 +5,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "netsample.h"  // the FPS Unlock's (fps-unlock/src/dsr/netsample.h): the send reload's one writer (D6)
 #include "state.h"  // the Remastered FPS Unlock's (fps-unlock/src/dsr/state.h): the frame step it hands the game
 
 #include <windows.h>
@@ -29,12 +30,13 @@ namespace {
 // counts 60 FPS frames: the game's reload is `mov dword ptr [rsi+238h], 0Ah` (10 frames, a sixth of a second, as
 // PTDE's 5 at 30). The FPS Unlock's ghost fix (fps-unlock src/dsr/patches.cpp, kGhostNetReload) makes it `add dword
 // ptr [rsi+238h], 10 << 16` and counts 1/65536 of a 60 FPS frame, so the rate holds at any frame rate (its countdown,
-// kGhostNetDec 0x3976FE, is a call to its own stub). Only the immediate is written here, as on PTDE.
+// kGhostNetDec 0x3976FE, is a call to its own stub). D6: this is the one patch both share, and the FPS Unlock is its
+// one writer (netsample.h): only the immediate is written, as on PTDE, through netsample_set_rate, in whichever form
+// the reload is; a rate written before FixGhosts' patch goes in is carried over into its units.
 constexpr uintptr_t kSendReload = 0x397AB9;  // PTDE 0x00E1DF7F
 constexpr uint8_t kReloadMov = 0xC7, kReloadAdd = 0x81;
 static const uint8_t kReloadOperand[5] = {0x86, 0x38, 0x02, 0x00, 0x00};  // [rsi+238h]
 constexpr uintptr_t kSendCounter = 0x238;                          // PTDE 0x234
-constexpr int32_t kUnit = 65536;
 constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames (PTDE 30)
 
 // The send test before it (`cmp dword ptr [rsi+238h], r13d` with r13d 0, then `jg` past the update; PTDE 0xE1DDE4).
@@ -42,8 +44,9 @@ constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames
 // sends every frame and, with the FPS Unlock's reload added on, the counter sinks further below zero each time (on
 // PTDE, at 30 a second and 25 FPS it wrapped round after about two hours, and then no update went for a quarter of an
 // hour). A game that sped up again sent every frame until it had made up the debt. The hook holds the counter at
-// minus one reload, so a slow game simply sends every frame; a game as fast as the rate or faster never reaches it,
-// and its leftover part of a frame carries on as before. (The game's own `mov` reload never goes below zero.)
+// minus one reload (netsample_floor, in the units the reload holds at the time), so a slow game simply sends every
+// frame; a game as fast as the rate or faster never reaches it, and its leftover part of a frame carries on as before.
+// (The game's own `mov` reload never goes below zero.)
 constexpr uintptr_t kSendTest = 0x3978D8;  // PTDE 0x00E1DDE4
 static const uint8_t kSendTestCode[7] = {0x44, 0x39, 0xAE, 0x38, 0x02, 0x00, 0x00};
 
@@ -142,7 +145,6 @@ double g_enemy_slack = 1.1;
 uint8_t g_drain = 0;
 using PopFn = bool (*)(uintptr_t sample);
 PopFn g_pop = nullptr;
-int32_t g_send_floor = INT32_MIN;  // minus the send reload, once written (INT32_MIN: no floor)
 double g_player_snap_floor = 0.0;
 double g_enemy_snap_floor = 0.0;
 bool g_receiving = false;  // above the game's own rate: the patches below are in use
@@ -389,11 +391,12 @@ void note_send() {
     }
 }
 
-// The send test: the counter is held at g_send_floor or above; a send that goes (the counter at 0 or below) is noted.
-// The game's own `cmp` and `jg` run after (PTDE send_test).
+// The send test: the counter is held at minus one reload or above; a send that goes (the counter at 0 or below) is
+// noted. The game's own `cmp` and `jg` run after (PTDE send_test).
 void hk_send_test(Regs& r) {
     int32_t* counter = ptr<int32_t>(r.rsi + kSendCounter);
-    if (*counter < g_send_floor) *counter = g_send_floor;
+    const int32_t floor = netsample_floor();
+    if (*counter < floor) *counter = floor;
     if (*counter <= 0) note_send();
 }
 
@@ -477,27 +480,9 @@ int g_smooth_ms = 32;
 int g_applied = 0;  // the rate the send reload holds (0: not yet written)
 bool g_reload_bad = false;
 
-// The send reload for `rate`; false when the instruction is neither the game's nor the FPS Unlock's.
-bool write_reload(int rate) {
-    uint8_t op = 0;
-    if (!read8(va(kSendReload), &op) || !bytes_match(kSendReload + 1, kReloadOperand, sizeof(kReloadOperand))) {
-        return false;
-    }
-    int32_t value = 0;
-    if (op == kReloadAdd) {
-        value = static_cast<int32_t>(std::lround(kFrames * kUnit / rate));
-    } else if (op == kReloadMov) {
-        value = static_cast<int32_t>(std::lround(kFrames / rate));
-        if (value < 1) value = 1;
-    } else {
-        return false;
-    }
-    int32_t old = 0;
-    if (!read(va(kSendReload + 6), &old)) return false;
-    if (old != value && !patch(kSendReload + 6, &old, &value, sizeof(value))) return false;
-    g_send_floor = -value;
-    return true;
-}
+// The send reload for `rate` (the FPS Unlock writes it, D6); false when the instruction is neither the game's nor the
+// FPS Unlock's.
+bool write_reload(int rate) { return netsample_set_rate(rate); }
 
 uintptr_t chr_table() {
     uintptr_t wcm = 0, table = 0;

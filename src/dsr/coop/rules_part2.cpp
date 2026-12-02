@@ -239,6 +239,18 @@ volatile long g_ground_forgotten = 0;
 using ChrAskFn = uintptr_t (*)(uintptr_t chr, uintptr_t rdx, uintptr_t r8, uintptr_t r9);
 ChrAskFn g_ground_ask = nullptr;
 
+// Every ground object's vtable is in the game's image. A destroyed one's first word can be anything else: 0 once its
+// memory was cleared (a Remastered host, 2026-12-02 cross-play test 10: the vtable read as 0, and reading its slot
+// faulted at 0x10). Such a word is not read as a vtable: the object was destroyed.
+bool in_game_image(uintptr_t p) {
+    static const uintptr_t size = [] {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image());
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image() + dos->e_lfanew);
+        return static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+    }();
+    return p >= image() && p - image() < size;
+}
+
 void ground_guard(uintptr_t chr) {
     uintptr_t mods = 0, ctrl = 0, obj = 0, vt = 0, fn = 0;
     uint32_t n = 0;
@@ -257,7 +269,7 @@ void ground_guard(uintptr_t chr) {
             block_state(wr, static_cast<int8_t>(block)) != static_cast<int>(kBlockInUse)) {
             why = "its block is not loaded here";
         }
-    } else if (!read_ptr(vt + kGroundAskSlot, &fn) || fn == va(kPureCall)) {
+    } else if (!in_game_image(vt) || !read_ptr(vt + kGroundAskSlot, &fn) || fn == va(kPureCall)) {
         why = "it was destroyed";
     }
     if (!why) return;

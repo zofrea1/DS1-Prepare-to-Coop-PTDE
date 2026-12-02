@@ -42,9 +42,13 @@
 // All of it is widened here before the game makes these objects (coop_install_early, from dearxan's callback), each
 // patch checked against the bytes it replaces; nothing changes at six. The inline bytes cap this build at kWideMax.
 // TODO(step 2, the rest): the floating health bars and the HUD's gauges for players past the game's own (PTDE: the
-// filler 0x1012C30, records MenuMan+0x8F4, FrpgMenuDlgFloatingPCGauge RTTI 0x13C8928's update); a bound `cmp ecx,6`
-// at 0x120A44 (a member's number mapped through a vector, in a packet handler at 0x1209D7) is not matched to PTDE yet
-// and is left alone (map-feat.md section 5).
+// filler 0x1012C30, records MenuMan+0x8F4, FrpgMenuDlgFloatingPCGauge RTTI 0x13C8928's update).
+// Left alone: the bound `cmp ecx,6` at 0x120A44 (and 0x1209CB) belongs to the Battle of Stoicism arena's scoring
+// (no PTDE twin): 0x120980 checks a score packet (type 64, two bytes: the scorer's and the victim's member numbers)
+// against the arena's own slots, a vector at +0x70 mapping a member to one of the arena's six; the object (0x150
+// bytes, 0x11F640, "SCORING" / "--- Score ---" / "---- MVP ----") is made by the arena's match manager (0x11B990,
+// beside its Host/ClientController) and read from 0x12076F only. A packet outside the six is skipped (al = 0, the
+// loop's next record). Co-op sessions never run it: the arena's matchmaking is the FromSoftware server's (Asterids).
 
 namespace coop::players {
 
@@ -302,6 +306,14 @@ bool install_early(int max_players) {
     if (g_asked > kWideMax) {
         LOG_INFO("[coop] More players: MaxPlayers %d is held at %d on Remastered (GameDataMan's inline bytes hold "
                  "eight players)", g_asked, kWideMax);
+    }
+    // Every player needs a party entry (the party's own bookkeeping, the floating bars): more than the game's six
+    // only with the list widened (partylist.cpp, D5).
+    if (g_max > kGameMax && (!partylist::widened() || partylist::entries() < g_max)) {
+        LOG_INFO("[coop] More players: MaxPlayers %d is held at %d (%d waits for the party list)", g_asked, kGameMax,
+                 g_max);
+        g_max = kGameMax;
+        g_remote = kGameRemote;
     }
     if (g_max == kGameMax) return true;
     const int failed = install_all();

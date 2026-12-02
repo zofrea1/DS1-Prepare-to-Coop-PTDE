@@ -6,7 +6,10 @@ The White Sign Soapstone's icon (EquIcon_2000, its iconId) is the 80 x 90 cell (
 (menu/menu_0.tpf, 1024 x 1024 DXT5); this tool reads it from the game's own archives.
 
 usage: paint_vigil_soapstone.py <PTDE DATA folder> [preview.png]
-Writes assets/VigilSoapstone.png; then run build_icons.py and rebuild. Needs numpy and Pillow.
+       paint_vigil_soapstone.py --remastered <Remastered's menu/menu_0.tpf.dcx> [preview.png]
+Writes assets/VigilSoapstone.png; then run build_icons.py and rebuild. --remastered: from Remastered's own White Sign
+Soapstone (Icon20 at twice the size, the cell (2, 2)-(162, 182)), everything drawn at twice the size, written to
+assets/VigilSoapstone-2x.png for tools/build_icons_dsr.py. Needs numpy and Pillow.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
 import io
@@ -22,6 +25,7 @@ from build_team_died import read_archived, tpf_texture, undcx  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'assets', 'VigilSoapstone.png')
+OUT_2X = os.path.join(ROOT, 'assets', 'VigilSoapstone-2x.png')
 CELL = (1, 1, 81, 91)  # EquIcon_2000 in Icon20
 S = 4  # the feathers are painted at 4x and scaled down
 HEMP = np.array([87, 72, 57]) / 255.0  # the Death Knell's cord
@@ -43,8 +47,9 @@ def over(dst, src):
     return out
 
 
-def recolour(src):
-    """The cord from gold to hemp (its light and shade kept), the stone a little cooler and paler."""
+def recolour(src, k=1):
+    """The cord from gold to hemp (its light and shade kept), the stone a little cooler and paler. K: the icon's size
+    over PTDE's 80 x 90."""
     h, w = src.shape[:2]
     rgb = src[..., :3]
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
@@ -55,7 +60,8 @@ def recolour(src):
     golden = smooth(0.18, 0.38, sat) * smooth(8, 18, hue) * (1 - smooth(55, 70, hue))
     # The cord binds the stone's head and hangs loose to the left; lower down the same hue is the stone's speckle.
     yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    region = np.maximum(1 - smooth(42, 48, yy), (1 - smooth(28, 33, xx)) * (1 - smooth(64, 68, yy)))
+    region = np.maximum(1 - smooth(42 * k, 48 * k, yy),
+                        (1 - smooth(28 * k, 33 * k, xx)) * (1 - smooth(64 * k, 68 * k, yy)))
     cord_w = golden * region
     speck_w = golden * (1 - region)
     cord = HEMP[None, None, :] * np.clip(lum[..., None] / 0.40, 0, 3) ** 1.15 * 0.856
@@ -72,8 +78,8 @@ def bez(p0, p1, p2, t):
     return (a * p0[0] + b * p1[0] + c * p2[0], a * p0[1] + b * p1[1] + c * p2[1])
 
 
-def feather(img, p0, p1, p2, width, seed, light=1.0):
-    """A barred feather along a quadratic curve, as the Death Knell's (fewer bars: it is shorter)."""
+def feather(img, p0, p1, p2, width, seed, light=1.0, k=1):
+    """A barred feather along a quadratic curve, as the Death Knell's (fewer bars: it is shorter). K: line widths."""
     r = np.random.default_rng(seed)
     d = ImageDraw.Draw(img)
     n = 160
@@ -102,44 +108,51 @@ def feather(img, p0, p1, p2, width, seed, light=1.0):
             else:
                 c = (32 + r.random() * 26) * light
                 col = (int(c * 1.05), int(c * 0.95), int(c * 0.86), 240)
-            d.line([(px, py), (mx, my), (ex, ey)], fill=col, width=2)
-    d.line(pts, fill=(int(210 * light), int(204 * light), int(190 * light), 255), width=3)
+            d.line([(px, py), (mx, my), (ex, ey)], fill=col, width=2 * k)
+    d.line(pts, fill=(int(210 * light), int(204 * light), int(190 * light), 255), width=3 * k)
 
 
-def feathers(w, h):
-    """The two feathers and the knot at the cord's end (8, 61), with their shadow, at 1x."""
+def feathers(w, h, k=1):
+    """The two feathers and the knot at the cord's end (8, 61), with their shadow, at 1x (K: the icon's size over
+    PTDE's, every length times K)."""
     big = Image.new('RGBA', (w * S, h * S), (0, 0, 0, 0))
-    root = (8 * S, 61 * S)
-    feather(big, root, (-2 * S, 74 * S), (10 * S, 88 * S), 22, 5, 0.95)
-    feather(big, root, (6 * S, 76 * S), (20 * S, 86 * S), 17, 9, 0.8)
+    u = S * k
+    root = (8 * u, 61 * u)
+    feather(big, root, (-2 * u, 74 * u), (10 * u, 88 * u), 22 * k, 5, 0.95, k)
+    feather(big, root, (6 * u, 76 * u), (20 * u, 86 * u), 17 * k, 9, 0.8, k)
     d = ImageDraw.Draw(big)
-    d.ellipse([root[0] - 9, root[1] - 9, root[0] + 9, root[1] + 9], fill=(48, 38, 28, 255))
-    d.ellipse([root[0] - 6, root[1] - 7, root[0] + 5, root[1] + 4], fill=(96, 80, 62, 255))
-    big = big.filter(ImageFilter.GaussianBlur(0.8))
+    d.ellipse([root[0] - 9 * k, root[1] - 9 * k, root[0] + 9 * k, root[1] + 9 * k], fill=(48, 38, 28, 255))
+    d.ellipse([root[0] - 6 * k, root[1] - 7 * k, root[0] + 5 * k, root[1] + 4 * k], fill=(96, 80, 62, 255))
+    big = big.filter(ImageFilter.GaussianBlur(0.8 * k))
     fe = np.asarray(big.resize((w, h), Image.LANCZOS)).astype(np.float64) / 255.0
     sh = Image.new('L', (w, h), 0)
-    ImageDraw.Draw(sh).ellipse([2, 84, 24, 89], fill=120)
+    ImageDraw.Draw(sh).ellipse([2 * k, 84 * k, 24 * k, 89 * k], fill=120)
     shadow = np.zeros((h, w, 4))
-    shadow[..., 3] = np.asarray(sh.filter(ImageFilter.GaussianBlur(1.5))).astype(np.float64) / 255.0 * 0.6
+    shadow[..., 3] = np.asarray(sh.filter(ImageFilter.GaussianBlur(1.5 * k))).astype(np.float64) / 255.0 * 0.6
     return over(shadow, fe)
 
 
 def main():
-    if len(sys.argv) < 2:
+    args = sys.argv[1:]
+    k, out, cell = 1, OUT, CELL
+    if args[:1] == ['--remastered']:
+        args = args[1:]
+        k, out, cell = 2, OUT_2X, tuple(2 * v for v in CELL)
+    if not args:
         raise SystemExit(__doc__)
-    tpf = undcx(read_archived(sys.argv[1], '/menu/menu_0.tpf.dcx'))
+    tpf = undcx(open(args[0], 'rb').read()) if k == 2 else undcx(read_archived(args[0], '/menu/menu_0.tpf.dcx'))
     atlas = Image.open(io.BytesIO(tpf_texture(tpf, 'Icon20'))).convert('RGBA')
-    soap = np.asarray(atlas.crop(CELL)).astype(np.float64) / 255.0
+    soap = np.asarray(atlas.crop(cell)).astype(np.float64) / 255.0
     h, w = soap.shape[:2]
-    icon = over(feathers(w, h), recolour(soap))
+    icon = over(feathers(w, h, k), recolour(soap, k))
     img = Image.fromarray((np.clip(icon, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGBA')
-    img.save(OUT)
-    print('wrote', OUT)
-    if len(sys.argv) > 2:
+    img.save(out)
+    print('wrote', out)
+    if len(args) > 1:
         sheet = Image.new('RGBA', (w * 2 + 10, h), (40, 40, 40, 255))
         sheet.alpha_composite(Image.fromarray((soap * 255 + 0.5).astype(np.uint8), 'RGBA'), (0, 0))
         sheet.alpha_composite(img, (w + 10, 0))
-        sheet.resize((sheet.width * 4, sheet.height * 4), Image.NEAREST).save(sys.argv[2])
+        sheet.resize((sheet.width * 4 // k, sheet.height * 4 // k), Image.NEAREST).save(args[1])
 
 
 if __name__ == '__main__':

@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The drops a PTDE world gives once (see drops.cpp), generated from the game's map scripts, maps and params
-// by an RE tool (drops_table.py). Each row: {the flag that is on once it is gone for good, the enemy's entity
-// (0: a common event's), its own drop lot (NpcParam), the lots its scripts award, the common event's slot (-1
-// none), the common event (970 a boss's rewards; 911, 890, 910 an NPC's gift; 0 none)}
+// The drops a Remastered world gives once (see drops.cpp), generated from the game's map scripts, maps and params
+// by an RE tool (drops_table.py, run on Remastered's data, D17). Each row: {the flag that is on once it is gone for
+// good, the enemy's entity (0: a common event's), its own drop lot (NpcParam), the lots its scripts award, the common
+// event's slot (-1 none), the common event (970 a boss's rewards; 911, 890, 910 an NPC's gift; 0 none)}
+// PTDE's 195 rows are all here, the same and in the same order (the PTDE table's "?" names are the DLC's: its item
+// names had none). Remastered's data differs in two places:
+// - The Depths' barrel rats (m10_00 event 11005150, slots 0-2: entities 1000150-1000152, Humanity lots 12010200 and
+//   12010000). Remastered's script keeps a rat that is dead at a load out of that load (flags 11009000-11009012,
+//   cleared again once a rest brings it back), and the generator took the barrel's own flag (11005150 + slot, on
+//   once the barrel breaks) for a "gone for good" flag: such a row would roll the rat's Humanity for every game
+//   seconds after the barrel breaks, while the rat lives. The rats come back at a rest in both games: no rows, as in
+//   PTDE.
+// - Remastered's covenant items (EquipParamGoods 131-139, unnamed, used with "Join Covenant?"): nine more gifts of
+//   common event 911 (slots 49-57), each on the flag the talk script sets when its covenant is joined. They follow
+//   PTDE's rule for gifts (below); whether those flags are shared in a session is the rules' choice (D17).
 {11000800, 1000500, 12020000, {0, 0, 0}, -1, 0},  // m10_00 c1202: Humanity
 {11000851, 1000099, 26600000, {0, 0, 0}, -1, 0},  // m10_00 c2660: Sack
 {11000852, 1000090, 26600000, {0, 0, 0}, -1, 0},  // m10_00 c2660: Sack
@@ -35,7 +46,7 @@
 {11210352, 1210202, 0, {33007100, 0, 0}, -1, 0},  // m12_01 c3300: Twinkling Titanite, Green Titanite Shard, Blue Titanite Chunk
 {11210353, 1210203, 0, {33007300, 0, 0}, -1, 0},  // m12_01 c3300: Twinkling Titanite, Green Titanite Shard, White Titanite Chunk
 {11210354, 1210204, 0, {33007100, 0, 0}, -1, 0},  // m12_01 c3300: Twinkling Titanite, Green Titanite Shard, Blue Titanite Chunk
-{11210355, 1210260, 0, {41601000, 0, 0}, -1, 0},  // m12_01 c4160: ?
+{11210355, 1210260, 0, {41601000, 0, 0}, -1, 0},  // m12_01 c4160: I'm sorry Carving
 {6, 1300800, 33200000, {0, 0, 0}, -1, 0},  // m13_00 c3320: Mask of the Father, Mask of the Mother, Mask of the Child
 {11300850, 1300100, 26500000, {0, 0, 0}, -1, 0},  // m13_00 c2650: Skull Lantern
 {11300851, 1300120, 26500000, {0, 0, 0}, -1, 0},  // m13_00 c2650: Skull Lantern
@@ -140,10 +151,10 @@
 {15, 0, 0, {2650, 0, 0}, 20, 970},  // boss rewards: Soul of Gwyn, Lord of Cinder
 {16, 0, 0, {2660, 9000, 0}, 21, 970},  // boss rewards: Big Pilgrim's Key, Demon's Great Hammer, Humanity
 {11810900, 0, 0, {9000, 9030, 0}, 22, 970},  // boss rewards: Humanity, Homeward Bone
-{11210000, 0, 0, {2680, 9000, 0}, 23, 970},  // boss rewards: ?, Humanity
-{11210001, 0, 0, {2690, 0, 0}, 24, 970},  // boss rewards: ?
-{17, 0, 0, {2700, 9040, 0}, 25, 970},  // boss rewards: ?, Humanity
-{11210004, 0, 0, {2710, 0, 0}, 26, 970},  // boss rewards: ?
+{11210000, 0, 0, {2680, 9000, 0}, 23, 970},  // boss rewards: Guardian Soul, Humanity
+{11210001, 0, 0, {2690, 0, 0}, 24, 970},  // boss rewards: Soul of Artorias
+{17, 0, 0, {2700, 9040, 0}, 25, 970},  // boss rewards: Soul of Manus, Humanity
+{11210004, 0, 0, {2710, 0, 0}, 26, 970},  // boss rewards: Calamity Ring
 {11400591, 0, 0, {1280, 0, 0}, 0, 910},  // NPC gift: Egg Vermifuge
 {11010591, 0, 0, {1000, 0, 0}, 0, 911},  // NPC gift: White Sign Soapstone
 {11510590, 0, 0, {1010, 0, 0}, 1, 911},  // NPC gift: Tiny Being's Ring
@@ -187,13 +198,22 @@
 {11600595, 0, 0, {1390, 0, 0}, 39, 911},  // NPC gift: Red Eye Orb
 {11600596, 0, 0, {1400, 0, 0}, 40, 911},  // NPC gift: Darksword, Dark Mask, Dark Armor, Dark Gauntlets, Dark Leggings
 {11010598, 0, 0, {1410, 0, 0}, 41, 911},  // NPC gift: Miracle: Sunlight Spear
-{11210590, 0, 0, {1500, 0, 0}, 42, 911},  // NPC gift: ?
-{11210593, 0, 0, {1510, 0, 0}, 43, 911},  // NPC gift: ?
-{11210594, 0, 0, {1520, 0, 0}, 44, 911},  // NPC gift: ?
+{11210590, 0, 0, {1500, 0, 0}, 42, 911},  // NPC gift: Dark Silver Tracer, Gold Tracer
+{11210593, 0, 0, {1510, 0, 0}, 43, 911},  // NPC gift: Gough's Greatbow
+{11210594, 0, 0, {1520, 0, 0}, 44, 911},  // NPC gift: Elizabeth's Mushroom
 {11600580, 0, 0, {1401, 0, 0}, 45, 911},  // NPC gift: Dark Mask, Dark Armor, Dark Gauntlets, Dark Leggings
 {11600581, 0, 0, {1402, 0, 0}, 46, 911},  // NPC gift: Dark Armor, Dark Gauntlets, Dark Leggings
 {11600582, 0, 0, {1403, 0, 0}, 47, 911},  // NPC gift: Dark Gauntlets, Dark Leggings
 {11600583, 0, 0, {1404, 0, 0}, 48, 911},  // NPC gift: Dark Leggings
+{11020905, 0, 0, {1800, 0, 0}, 49, 911},  // Remastered only: covenant item (goods 131) on joining (flag 11020905)
+{11510905, 0, 0, {1810, 0, 0}, 50, 911},  // Remastered only: covenant item (goods 132) on joining (flag 11510905)
+{11010905, 0, 0, {1820, 0, 0}, 51, 911},  // Remastered only: covenant item (goods 133) on joining (flag 11010905)
+{11600905, 0, 0, {1830, 0, 0}, 52, 911},  // Remastered only: covenant item (goods 134) on joining (flag 11600905)
+{11320905, 0, 0, {1840, 0, 0}, 53, 911},  // Remastered only: covenant item (goods 135) on joining (flag 11320905)
+{11300906, 0, 0, {1850, 0, 0}, 54, 911},  // Remastered only: covenant item (goods 136) on joining (flag 11300906)
+{11200905, 0, 0, {1860, 0, 0}, 55, 911},  // Remastered only: covenant item (goods 137) on joining (flag 11200905)
+{11510906, 0, 0, {1870, 0, 0}, 56, 911},  // Remastered only: covenant item (goods 138) on joining (flag 11510906)
+{11400905, 0, 0, {1880, 0, 0}, 57, 911},  // Remastered only: covenant item (goods 139) on joining (flag 11400905)
 {11310580, 0, 0, {1221, 0, 0}, 0, 890},  // NPC gift: Miracle: Gravelord Sword Dance
 {11510580, 0, 0, {1361, 0, 0}, 1, 890},  // NPC gift: Darkmoon Blade Covenant Ring
 {11510581, 0, 0, {1371, 0, 0}, 2, 890},  // NPC gift: Darkmoon Talisman

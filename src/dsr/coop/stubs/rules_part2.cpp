@@ -8,6 +8,7 @@
 // the two into one rules.cpp when both are done. build_dsr.bat compiles this file only while
 // src/dsr/coop/rules_part2.cpp does not exist.
 #include "../rules.h"
+#include "../rules_internal.h"
 
 #include "log.h"
 
@@ -19,6 +20,21 @@ void stub_note() {
     if (said.exchange(1) == 0) LOG_INFO("[coop] rules (part 2, the public functions): not ported to Remastered yet (stub)");
 }
 }  // namespace
+
+namespace coop::rules::detail {
+
+// The second-half helpers and listener pointers the first half takes from rules_part2.cpp (rules_internal.h, block
+// "second half"), doing nothing.
+void clear_guest_item_handles() {}
+int clear_visited_temporary_flags() { return 0; }
+bool gauge_boss(int) { return false; }
+void (*g_flag_listener)(int id, bool on) = nullptr;
+void (*g_bonfire_warp_fn)(int bonfire) = nullptr;
+void (*g_bonfire_lit_fn)(int bonfire) = nullptr;
+void (*g_bonfire_kindle_fn)(int bonfire) = nullptr;
+void (*g_lever_listener)(int objact) = nullptr;
+
+}  // namespace coop::rules::detail
 
 namespace coop::rules {
 

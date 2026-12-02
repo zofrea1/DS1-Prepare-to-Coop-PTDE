@@ -3,7 +3,7 @@
 #pragma once
 
 // Steam for the seamless co-op module, through PTDE's own steam_api.dll (SteamMatchMaking009,
-// SteamNetworking005). The module keeps its own invisible lobby for finding the session and talks to the
+// SteamNetworking005). Remastered: through the game's steam_api64.dll, same interface versions (steam.cpp's top). The module keeps its own invisible lobby for finding the session and talks to the
 // other players on a private peer-to-peer channel; the game's session uses its own lobby and channels 0/1.
 
 #include <cstdint>
@@ -29,6 +29,9 @@ bool link_unmodded();
 void set_flooding_games(const std::vector<std::string>& low_halves);
 // After SteamAPI_Init: interfaces and callbacks. Safe to call every frame; true once ready.
 bool ready();
+// Remastered (D1): the game's session frames go through our channel, so the game's CloseP2PSessionWithUser (which
+// closes every channel with that player, ours too) does nothing while `on`.
+void block_game_session_close(bool on);
 uint32_t app_id();
 uint64_t self();
 std::string persona(uint64_t id);

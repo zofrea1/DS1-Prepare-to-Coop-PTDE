@@ -112,7 +112,9 @@ uint32_t pending_send_bytes() { return field<uint32_t>(sess_man(), 0x188, 0); }
 
 bool own_world() { return field<uint8_t>(game_man(), kGmOwnWorld, 1) != 0; }
 int chr_type() { return field<int>(player(), kChrType, -1); }
-int map_id() { return -1; }  // PTDE PlayerIns+0x444: not found on Remastered yet
+// PTDE PlayerIns+0x444. Found in the running game (2026-12-01): the player's +0x5D0 held 0x12010000 in the Asylum and
+// 0x0E000000 after a warp to Blighttown (m14_00), nothing else in the first 0x1000 bytes did.
+int map_id() { return field<int>(player(), 0x5D0, -1); }
 
 bool position(Vec3* pos, float* angle) {
     const uintptr_t p = player();

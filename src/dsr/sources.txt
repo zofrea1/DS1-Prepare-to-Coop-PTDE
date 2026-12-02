@@ -16,6 +16,7 @@ src\dsr\coop\startlog.cpp
 src\dsr\coop\coop.cpp
 src\dsr\coop\game.cpp
 src\dsr\coop\steam.cpp
+src\dsr\coop\steamguard.cpp
 src\dsr\coop\session.cpp
 src\dsr\coop\rules.cpp
 src\dsr\coop\rules_part2.cpp

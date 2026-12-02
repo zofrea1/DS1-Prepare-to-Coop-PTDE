@@ -16,8 +16,13 @@ namespace coop::bells {
 
 // Our game set a flag (not one another player's game sent us): Quelaag's bell's lever sends the toll.
 void flag_set_here(int id, bool on);
-// A multiplayer event arrived from a linked player's game (netlog.cpp's event meddle hook).
+// A multiplayer event arrived from a linked player's game (netlog.cpp's event meddle hook; on Remastered the online
+// extras' carrier, D4).
 void received(int id);
+// Remastered (D30): the id a ring our game sent goes to a Prepare to Die Edition player with: 10020 for Quelaag's
+// bell (Remastered's own event sends the Parish's 10010 for it), every other id unchanged. Remastered peers get the id
+// unchanged.
+int canonical_id(int id);
 // Every frame (the game thread): the toll to send, and the tolls to play.
 void tick();
 // Diagnostics (RemoteControl `bellsound ENTITY SOUND`): plays a sound on an object (from the tick), as the event

@@ -513,6 +513,9 @@ int g_separation = 0;
 bool g_anim_log = false;  // animation sync diagnostic lines in the log (session only)
 // Which player each other character in our world belongs to (kept while both exist, see update_remote_players).
 std::map<uint32_t, uint64_t> g_chr_peer;
+// When the states of the enemies we move go out again (netrate::resend_enemy_states), 0 none due: a second after
+// another player's character is new here (they are back in the world after their load, or joined).
+double g_resend_states_at = 0;
 // The session member record's name (the Steam name, cut to 16 characters) of each player whose character is matched
 // above: what the game writes on their floating health bar (nameplate_for), whatever Steam tells us of the name.
 std::vector<std::pair<std::wstring, uint64_t>> g_member_names;
@@ -9209,6 +9212,15 @@ void update_remote_players() {
         std::snprintf(line, sizeof(line), "%08X=%s;", m.chr, m.peer ? m.peer->name.c_str() : "?");
         key += line;
     }
+    // A character new here (party.cpp makes another player's only once they stand in the world after their load, so
+    // their game has made its enemy copies again): those copies sit in their map's starting animations until the
+    // enemies' states change, unless the states of those we move go to them again.
+    for (const auto& [chr, id] : matched) {
+        if (!g_chr_peer.count(chr)) {
+            g_resend_states_at = now() + 1.0;
+            break;
+        }
+    }
     g_chr_peer = matched;
     g_member_names.clear();
     for (const auto& r : members) {
@@ -9921,6 +9933,10 @@ void tick() {
     if (g_step == Step::Hosting || g_step == Step::InWorld) cutscene_tick();
     update_remote_players();
     drop_freed_matches();
+    if (g_resend_states_at > 0 && now() >= g_resend_states_at) {
+        g_resend_states_at = 0;
+        netrate::resend_enemy_states();
+    }
     {
         std::vector<rules::PeerSpot> spots;
         if (g_step == Step::Hosting || g_step == Step::InWorld) {

@@ -679,7 +679,104 @@ void set_receiving(bool on) {
     for (Track& t : g_tracks) t = Track{};
 }
 
+// ---------------------------------------------------------------- enemy states sent again
+// An enemy's actions go to the other games as the states its two animation layers' machines are in (packet type 0x21:
+// per enemy a record of two words, 0xE2C030 for layer 1 and layer 0), sent by the game that moves it only when they
+// change: its AI's update (ComManipulator vt+0x24, 0xE240A0) compares them with the enemy's record at 0xE241A8 and, if
+// they differ, writes the record and marks it (0xE562D0) for the next packet (0xE56AB0). A copy's update
+// (NetAIManipulator, 0xE21E66) takes the record whenever it differs from what the copy plays. A game that made its
+// copies again (a load: its player's death or a join) has each in the starting animation its map gives it until the
+// enemy's state next changes. In xplay10 (2026-12-02) a hollow the Remastered guest's hit had woken (c2500_0039 in the
+// Undead Burg, starting animation 9008) stood idle there for five minutes, and the PTDE host's copy, made by the
+// reload after its death, sat in 9008 the whole time; the same between two PTDE games. The game's own co-op never met
+// this: a host's death ended the session. So when another player's character is made here again (session.cpp: they
+// are back in the world after their load), the records of the enemies we move are marked once more. Only a record that
+// holds the states the enemy is in now is marked (any other one its next update marks itself), at most kResendBatch a
+// frame: a packet carries 64 records at most (the receiver, 0xE555E0, takes 0x300 bytes).
+constexpr uint32_t kMarkState = 0x00E562D0;  // edx = the table, stdcall(net handle): flags |= 8, onto the list +0x5E8
+constexpr uint32_t kPageChrs = 4;            // {count, entries of 0x20: +0 the character}
+constexpr uint32_t kPageCount = 8;
+constexpr uint32_t kPageRecords = 0x14;      // 8 bytes each: layer 1's state, layer 0's
+constexpr uint32_t kChrOwnAi = 0x410;        // the character's own AI (ComManipulator); +0x2C the one moving it
+constexpr int kResendBatch = 32;
+bool g_resend = false;
+uint32_t g_resend_table = 0;  // the table the walk began in (a load makes another)
+uint32_t g_resend_page = 0, g_resend_index = 0;
+int g_resent = 0;
+
+bool mark_state(uint32_t table, uint32_t handle) {
+    __try {
+        __asm {
+            mov edx, table
+            push handle
+            mov eax, 0x00E562D0
+            call eax
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// One frame of the walk: true when it is through (or cannot go on).
+bool resend_walk(uint32_t table) {
+    int marked = 0;
+    __try {
+        const uint32_t pages = *ptr<uint32_t>(table + 4);
+        for (; g_resend_page < pages && g_resend_page < 0x20; ++g_resend_page, g_resend_index = 0) {
+            const uint32_t page = *ptr<uint32_t>(table + 8 + g_resend_page * 4);
+            if (!page) continue;
+            const uint32_t n = *ptr<uint32_t>(page + kPageCount), chrs = *ptr<uint32_t>(page + kPageChrs);
+            const uint32_t records = *ptr<uint32_t>(page + kPageRecords);
+            if (!chrs || !records || n > 0x800) continue;
+            const uint32_t chr_count = *ptr<uint32_t>(chrs), chr_entries = *ptr<uint32_t>(chrs + 4);
+            if (!chr_entries) continue;
+            for (; g_resend_index < n && g_resend_index < chr_count; ++g_resend_index) {
+                if (marked >= kResendBatch) return false;  // the rest in the next frames
+                const uint32_t chr = *ptr<uint32_t>(chr_entries + g_resend_index * 0x20);
+                if (!chr) continue;
+                const uint32_t moving = *ptr<uint32_t>(chr + 0x2C);
+                if (!moving || moving != *ptr<uint32_t>(chr + kChrOwnAi)) continue;
+                const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
+                if (rec[0] != game::anim_state(chr, 1) || rec[1] != game::anim_state(chr, 0)) continue;
+                if (mark_state(table, g_resend_page << 11 | g_resend_index)) {
+                    ++marked;
+                    ++g_resent;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return true;
+}
+
+void resend_tick() {
+    if (!g_resend) return;
+    uint32_t wcm = 0, table = 0;
+    if (game::loading() || !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + kChrTable, &table) ||
+        table != g_resend_table) {
+        g_resend = false;
+        LOG_INFO("[coop] Enemy states sent again: stopped by a load after %d", g_resent);
+        return;
+    }
+    if (!resend_walk(table)) return;
+    g_resend = false;
+    static int lines = 0;
+    if (++lines <= 100) LOG_INFO("[coop] Enemy states sent again: %d enemies we move", g_resent);
+}
+
 }  // namespace
+
+void resend_enemy_states() {
+    uint32_t wcm = 0, table = 0;
+    if (game::loading() || !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + kChrTable, &table) || !table) {
+        return;
+    }
+    g_resend = true;
+    g_resend_table = table;
+    g_resend_page = g_resend_index = 0;
+    g_resent = 0;
+}
 
 bool install() {
     g_turn = bytes_match(kTurnLoadW, kTurnLoadWCode, sizeof(kTurnLoadWCode)) &&
@@ -802,6 +899,7 @@ void send_report(int rate) {
 }
 
 void tick(int rate) {
+    resend_tick();
     // Our frames, for the jitter estimate (note_update): the length of the last one and a mean of the usual ones.
     const double c = clock_now();
     const double dt = g_frame_clock > 0 ? c - g_frame_clock : 0.0;

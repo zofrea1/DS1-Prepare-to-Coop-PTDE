@@ -8178,6 +8178,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             // made here in game::build_invitation's layout, [i32 join type][i32 flag][u64 lobby].
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
+            // The translator's host (a PTDE host's number is 1 before its type 6 says so; the empty type 68 after its
+            // type 5). Never set until 2026-12-02: every PTDE host's own-player SpEffects (type 34) before its first
+            // type 6 were dropped, 73 in xplay7's three joins, one in xplay8's.
+            crossplay::set_ptde_host(host_game != kGameRemastered ? from : 0);
             crossplay::peer_game(from, host_game);
             g_peer_game[from] = host_game;
             if (host_game != kGameRemastered && as(&m) && m.w.status == kOk) {

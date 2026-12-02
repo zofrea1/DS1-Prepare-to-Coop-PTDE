@@ -79,6 +79,7 @@ constexpr float kVanillaHandout = 3.0f, kVanillaReport = 5.0f, kSessionHandout =
 // facing, both animation layers with their time, HP), so nothing else is lost.
 constexpr uint32_t kPopCall = 0x00E1F989;
 constexpr uint32_t kPop = 0x00D30140;
+constexpr uint32_t kSample = 0x254;  // the manipulator's sample, which the pop fills ([edi+0x254] at 0xE1F983)
 
 // The decode moves the character toward the update at the speed that covers it in the gap x 1.2 (the double at
 // 0x11E84F8), an enemy's (0xE21270, esi = NetAIManipulator; gap +0x288) in the gap x 1.1 (0x11E8500); xmm0 holds the
@@ -543,7 +544,41 @@ __declspec(naked) void snap_enemy() {
     }
 }
 
+// Every update the pop gave a player's sample, standing or moving (taken_updates). The decode reaches the jump test,
+// where note_update counts, only for an update the character has to move to (when it stands there already, 0xE1F341
+// falls through to 0xE1F5D1), so a player standing still read "0.0 updates a second" while 60 came (2026-12-02,
+// xplay10; the same on Remastered). Kept by sample address; a slot is freed when a read finds it empty, or taken over
+// when all are in use.
+struct Taken {
+    uint32_t sample = 0;
+    uint32_t count = 0;
+};
+constexpr int kTakenSlots = 128;
+Taken g_taken[kTakenSlots];
+
+Taken* taken_slot(uint32_t sample, bool make) {
+    const uint32_t h = (sample >> 4) * 2654435761u;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == sample) return &t;
+    }
+    if (!make) return nullptr;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == 0) return &t;
+    }
+    return &g_taken[h % kTakenSlots];
+}
+
+void __stdcall note_taken(uint32_t sample) {
+    if (!sample) return;
+    Taken* t = taken_slot(sample, true);
+    if (t->sample != sample) *t = Taken{sample, 0};
+    ++t->count;
+}
+
 // esi = the sample; al = an update was taken. With g_drain, every waiting update is taken and the last one stays.
+// The pop needs esi only; note_taken keeps esi, edi, ebx and ebp.
 __declspec(naked) void pop_newest() {
     __asm {
         push ebx
@@ -553,6 +588,8 @@ __declspec(naked) void pop_newest() {
         test al, al
         jz done
         mov bl, 1
+        push esi
+        call note_taken
         cmp byte ptr [g_drain], 0
         jne again
     done:
@@ -722,6 +759,20 @@ double since_update(uint32_t manip) {
     const Track* t = manip ? track(manip, false) : nullptr;
     if (!t || t->last <= 0) return -1;
     return clock_now() - t->last;
+}
+
+int taken_updates(uint32_t manip) {
+    uint32_t sample = 0;
+    if (!manip || !read32(manip + kSample, &sample) || !sample) return -1;
+    Taken* t = taken_slot(sample, false);
+    if (!t) return 0;
+    const int n = static_cast<int>(t->count);
+    if (n == 0) {
+        t->sample = 0;  // nothing since the last read: the slot goes back (a freed character's sample stays otherwise)
+    } else {
+        t->count = 0;
+    }
+    return n;
 }
 
 // Every 15 s in a session, when any of our sends came late: how many, the longest gap, and how many after a slow frame.

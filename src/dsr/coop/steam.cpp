@@ -601,10 +601,11 @@ namespace {
 
 // ------------------------------------------------------------------ the game's own network log (diagnostics)
 // PTDE: the game's network layer (DLNRD) writes its decisions through 0x707470 (cdecl: category, wide format,
-// va_list), formatted only when a log sink ([0x136304C]) is set; GameNetLog put our log there. Remastered's twin is not
-// found yet (its DLNR keeps wide-string formats such as the SteamSessionLight ones), so the key only says so.
+// va_list), formatted only when a log sink ([0x136304C]) is set; GameNetLog put our log there. Remastered was built
+// without that log: neither the function nor any of its format strings is in the image (map-sess.md), so the key only
+// says so.
 void install_game_net_log() {
-    coop::startlog::info("[coop] GameNetLog: the game's own network log is not hooked on Remastered yet");
+    coop::startlog::info("[coop] GameNetLog: Remastered was built without the game's own network log; nothing to show");
 }
 
 // ------------------------------------------------------------------ the game's networking object (Remastered)

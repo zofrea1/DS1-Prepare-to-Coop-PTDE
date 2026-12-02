@@ -25,19 +25,18 @@ namespace coop::updates {
 namespace {
 
 // GitHub's REST API: the newest release that is not a draft or a pre-release. Its tag is "v" and the version.
-// Remastered: the same releases as PTDE's (one version for both games, D74), each release carrying a zip per game.
-// A newer release counts only when it carries Remastered's zip (kAssetPrefix, its version, kAssetSuffix): one made
-// for PTDE alone announces nothing here. The request names the game (kGame, in its User-Agent).
+// Remastered: the same releases as PTDE's (D76); the request names the game (kGame, in its User-Agent).
 constexpr wchar_t kHost[] = L"api.github.com";
 constexpr wchar_t kPath[] = L"/repos/zofrea1/DS1-Prepare-to-Coop-PTDE/releases/latest";
 constexpr wchar_t kReleasesPage[] = L"github.com/zofrea1/DS1-Prepare-to-Coop-PTDE/releases";
-// PTDE: nexusmods.com/darksouls/mods/1980. Remastered's Nexus page does not exist yet: the notice names GitHub alone
-// until it is set here.
+// PTDE: nexusmods.com/darksouls/mods/1980. Remastered's Nexus page is not set (D76: the user's call at release): the
+// notice names GitHub alone until it is set here.
 constexpr wchar_t kNexusPage[] = L"";
-constexpr char kGame[] = "Remastered";
-// Remastered's release zip, after the version (PTDE's: Prepare-to-Coop-v<version>-PTDE.zip, package_release.bat).
+// This game's zip, after the version (package_release.bat). From v2.9.0 one release holds both games' zips (D76): a
+// newer release counts only when it carries this game's, so one made for PTDE alone announces nothing here.
 constexpr char kAssetPrefix[] = "Prepare-to-Coop-v";
-constexpr char kAssetSuffix[] = "-REMASTERED.zip";
+constexpr char kAssetSuffix[] = "-REMASTERED.zip";  // PTDE -PTDE.zip
+constexpr char kGame[] = "Remastered";
 constexpr DWORD kTimeoutMs = 5000;
 constexpr size_t kMaxBody = 512 * 1024;
 
@@ -45,7 +44,8 @@ enum State : int { kPending, kCurrent, kNewer, kFailed };
 std::atomic<int> g_state{kPending};
 std::string g_latest;  // the release's version (no "v"); written by the thread before g_state
 std::string g_why;     // why the check failed (for the log)
-bool g_no_asset = false;  // Remastered: a newer release without a Remastered zip (written before g_state)
+std::string g_asset;   // this game's zip in the latest release; written by the thread before g_state
+bool g_no_asset = false;  // the latest release is newer but has no zip for this game (written before g_state)
 std::string g_ours = PREPARE_TO_COOP_VERSION;  // what it is compared with (set before the thread starts)
 
 // "1.10.2" -> {1, 10, 2}; anything after the numbers ("-beta") is ignored.
@@ -146,9 +146,9 @@ DWORD WINAPI check_thread(void*) {
         return 0;
     }
     g_latest = tag[0] == 'v' || tag[0] == 'V' ? tag.substr(1) : tag;
-    // Remastered: its zip among the release's assets (their names, and their download addresses, are in the answer).
-    std::string lower = body;
-    std::string asset = std::string(kAssetPrefix) + g_latest + kAssetSuffix;
+    // This game's zip among the release's assets (their names, and their download addresses, are in the answer).
+    g_asset = std::string(kAssetPrefix) + g_latest + kAssetSuffix;
+    std::string lower = body, asset = g_asset;
     for (char& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     for (char& c : asset) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     const bool is_newer = newer(latest, parse_version(g_ours));
@@ -190,11 +190,12 @@ void tick() {
         g_reported = true;
         if (state == kFailed) {
             LOG_INFO("[coop] Update check: no answer from GitHub (%s)", g_why.c_str());
+        } else if (g_no_asset) {
+            LOG_INFO("[coop] Update check: the latest release is %s, this is %s: it has no %s, nothing to announce",
+                     g_latest.c_str(), g_ours.c_str(), g_asset.c_str());
         } else {
             LOG_INFO("[coop] Update check: the latest release is %s, this is %s%s", g_latest.c_str(), g_ours.c_str(),
-                     state == kNewer ? ": a newer one is out"
-                     : g_no_asset    ? " (newer, but with no Remastered zip: nothing to announce)"
-                                     : "");
+                     state == kNewer ? ": a newer one is out" : "");
         }
     }
     if (state != kNewer) {

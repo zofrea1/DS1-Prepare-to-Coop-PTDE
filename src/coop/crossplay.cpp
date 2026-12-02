@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -112,6 +113,7 @@ struct In {
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::map<uint64_t, Peer> g_peers;
 std::deque<In> g_in;
+std::set<std::pair<uint64_t, uint32_t>> g_join_seen;  // (peer, type): the join's types logged on arrival, once each
 FrameSender g_sender = nullptr;
 volatile LONG g_any_remastered = 0;  // set once: from then on the hooks are in (or failed)
 
@@ -1120,7 +1122,17 @@ void peer_gone(uint64_t peer) {
         if (it->second.present) it->second.gone_at = GetTickCount();
         it->second.present = false;
     }
-    for (auto f = g_in.begin(); f != g_in.end();) f = f->from == peer ? g_in.erase(f) : f + 1;
+    for (auto it = g_join_seen.begin(); it != g_join_seen.end();) it = it->first == peer ? g_join_seen.erase(it) : ++it;
+    // Frames still held for it (its member never came into the game's session) count as held too long: run xplay6
+    // could not tell whether the Remastered host's join frames ever came.
+    for (auto f = g_in.begin(); f != g_in.end();) {
+        if (f->from == peer) {
+            f = g_in.erase(f);
+            bump(kHeldDropped);
+        } else {
+            ++f;
+        }
+    }
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -1141,12 +1153,20 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
     }
     In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size)};
     AcquireSRWLockExclusive(&g_lock);
+    // The join's own types (5 player number, 14 INFE block, 23 warp target, 51), once per peer: run xplay6 could not
+    // tell whether the Remastered host's ever came.
+    const bool first =
+        (type == 5 || type == 14 || type == 23 || type == 51) && g_join_seen.insert({from, type}).second;
     if (g_in.size() >= kInMax) {
         g_in.pop_front();
         bump(kHeldDropped);
     }
     g_in.push_back(std::move(f));
     ReleaseSRWLockExclusive(&g_lock);
+    if (first) {
+        LOG_INFO("[coop] Cross-play: type %u (%u bytes) came from Remastered %016llx (held until its member is in our "
+                 "game's session)", type, body, static_cast<unsigned long long>(from));
+    }
 }
 
 void tick() {

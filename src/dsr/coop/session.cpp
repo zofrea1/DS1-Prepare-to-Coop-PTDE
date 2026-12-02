@@ -6969,7 +6969,9 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
     const uint8_t sub = (data[0] >> 3) & 7;
     if (kind == 0) {
         uint8_t none = 0xFF;
-        g_ptde_sub.compare_exchange_strong(none, sub);
+        if (g_ptde_sub.compare_exchange_strong(none, sub)) {
+            LOG_INFO("[coop] The game's session data goes on DLNR sub-channel %u (PTDE players' frames go in there)", sub);
+        }
     }
     if (game == 0xFF) {
         // Not a player we let in: dropped, and the game sees the send as done (as Steam would take it).

@@ -398,6 +398,7 @@ bool lobby_log_once(const std::string& kind) { return g_lobby_log_counts.size() 
 // (one held 46 of Steam's 50 results on 2026-11-26), while the game is linked with fewer than 15.
 // The neighbour searches keep the tag. Co-op and invasions do not use these links (they have their own lobbies).
 bool g_link_unmodded = false;
+bool g_cross_play = true;  // CrossPlay (D72)
 int (*g_link_count)() = nullptr;
 std::vector<std::string> g_flooding;  // 2000000f values
 int g_open_searches = 0;
@@ -988,6 +989,8 @@ void set_link_unmodded(bool on, int (*links)()) {
 
 bool link_unmodded() { return g_link_unmodded; }
 
+void set_cross_play(bool on) { g_cross_play = on; }
+
 void set_flooding_games(const std::vector<std::string>& low_halves) { g_flooding = low_halves; }
 
 void find_lobbies(const std::vector<std::pair<std::string, std::string>>& equal, int max_results,
@@ -1004,6 +1007,10 @@ void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>&
     // players of the other game, ptdesc_xproto); PTDE-only lobbies share app 480 and are left out.
     g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyCrossProtocol,
                                           std::to_string(protocol::kProtocolCrossPlay).c_str(), k_ELobbyComparisonEqual);
+    if (!g_cross_play) {  // CrossPlay off (D72): PTDE hosts' lobbies are left out too
+        g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
+                                              k_ELobbyComparisonEqual);
+    }
     for (const auto& kv : equal) {
         g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
     }

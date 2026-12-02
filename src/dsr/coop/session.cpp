@@ -7457,13 +7457,16 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 game = more2.game;
                 xplay = more2.xplay;
             }
-            if (game != kGameRemastered && xplay != crossplay::kXplay) {
+            if (game != kGameRemastered && (!g_cfg.cross_play || xplay != crossplay::kXplay)) {
                 Welcome w{};
                 fill_header(&w, kWelcome);
                 w.status = kVersion;
                 send_to(from, w);
                 static int told = 0;
-                if (++told <= 20) {
+                if (++told <= 20 && !g_cfg.cross_play) {
+                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition: refused (CrossPlay is off)",
+                             steam::persona(from).c_str());
+                } else if (told <= 20) {
                     LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition with translation tables %u (ours "
                              "%u): refused", steam::persona(from).c_str(), xplay, crossplay::kXplay);
                 }

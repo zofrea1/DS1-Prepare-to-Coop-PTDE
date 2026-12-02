@@ -2438,7 +2438,9 @@ void host_open_lobby() {
         // Cross-play (D3): which game this host runs, and the protocol it speaks with a Remastered player (PTDE
         // players still see ptdesc_proto, so older PTDE games find and join this world as before).
         steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionPtde);
-        steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
+        if (g_cfg.cross_play) {  // CrossPlay off: Remastered searches never find this world (D72)
+            steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
+        }
         // 2.8.0: the host's Steam id (Steam tells a lobby's owner only to its members): the cursed find the Gravelord
         // Servant's world by it.
         steam::set_lobby_data(lobby, "ptdesc_host", std::to_string(steam::self()).c_str());
@@ -3728,7 +3730,7 @@ void guest_send_hello() {
     steam::accept(g_host);
     // A Remastered host (its lobby's edition) hears protocol 10 and our game, with its own translation tables'
     // version echoed (it refuses another); a PTDE host gets the hello it always had.
-    if (g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+    if (g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
         h.protocol = kProtocolCrossPlay;
         more2.game = kGamePtde;
         more2.xplay = static_cast<uint16_t>(
@@ -7094,6 +7096,18 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 game = more2.game;
             }
             const bool cross = game == kGameRemastered;
+            if (cross && !g_cfg.cross_play) {
+                Welcome w{};
+                fill_header(&w, kWelcome);
+                w.status = kVersion;
+                send_to(from, w);
+                static int told = 0;
+                if (++told <= 20) {
+                    LOG_INFO("[coop] %s knocked from Dark Souls Remastered: refused (CrossPlay is off)",
+                             steam::persona(from).c_str());
+                }
+                return;
+            }
             if (cross ? them.protocol != kProtocolCrossPlay : !same_version(them)) {
                 Welcome w{};
                 fill_header(&w, kWelcome);

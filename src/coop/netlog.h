@@ -29,5 +29,8 @@ int link_count();
 // Diagnostics (RemoteControl "msgtrace N"): the next N new messages and bloodstains from linked games in the log, each
 // with its first 64 bytes and the game that sent it (do games pass on what others wrote?).
 void trace_messages(int lines);
+// D77: an online extra from a Remastered game (session.cpp; `type` its database's name here, "EventMeddle" or
+// "ItemVagrant"), counted with the game's own for the five-minute summary.
+void extra_arrived(const char* type);
 
 }  // namespace coop::netlog

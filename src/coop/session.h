@@ -125,6 +125,9 @@ void gravelord_invitation();
 // games the game could pass it to): true when it goes to a Remastered game instead (one in as many as they are among
 // all; never without Remastered games), and the game's own send is skipped.
 bool take_vagrant(uint32_t data, int linked);
+// Whether `id` is a Remastered Prepare to Co-op game: a player of our session's, a game linked with ours for the online
+// extras, or one their search found, now or in the last 15 minutes (netlog.cpp names the game's links; any thread).
+bool remastered_ptc(uint64_t id);
 // Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);

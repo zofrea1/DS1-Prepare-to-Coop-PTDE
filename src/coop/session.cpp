@@ -7114,6 +7114,7 @@ std::vector<uint64_t> g_links_out;             // under g_link_lock: the Remaste
 std::set<uint64_t> g_links_in;                 // under g_link_lock: those that chose us (accepted)
 std::map<uint64_t, std::string> g_link_names;  // under g_link_lock: owner -> its lobby's links, last search
 std::set<uint64_t> g_extra_targets;            // under g_link_lock: the Remastered games our items go to now
+std::map<uint64_t, ULONGLONG> g_remastered_seen;  // under g_link_lock: Remastered games known lately (remastered_ptc)
 double g_link_picked = -1e9;
 int g_link_gen = 0;
 size_t g_vagrant_next = 0;
@@ -7312,6 +7313,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         int32_t id = 0;
         std::memcpy(&id, body, 4);
         const bool ok = add_event(id);
+        netlog::extra_arrived("EventMeddle");
         LOG_INFO("[net] A shared event %d from a Remastered game (%016llx, through %s): %s", id,
                  static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(),
                  ok ? "in our game's list" : "could not be put into our game's list");
@@ -7328,6 +7330,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
     } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= kVagrantBytes) {
         const bool ok = vagrants::received(body);
+        netlog::extra_arrived("ItemVagrant");
         LOG_INFO("[net] Vagrants: one came from a Remastered game (%s): %s", steam::persona(from).c_str(),
                  ok ? "in our game's list" : "our game turned it down");
     }
@@ -7352,6 +7355,14 @@ void pump_extras() {
     for (uint64_t id : g_links_in) targets.insert(id);
     targets.erase(steam::self());
     g_extra_targets = targets;
+    const ULONGLONG t = GetTickCount64();
+    for (uint64_t id : targets) g_remastered_seen[id] = t;
+    for (const auto& n : g_link_names) g_remastered_seen[n.first] = t;
+    if (g_remastered_seen.size() > 256) {
+        for (auto it = g_remastered_seen.begin(); it != g_remastered_seen.end();) {
+            it = t - it->second > 15 * 60000 ? g_remastered_seen.erase(it) : std::next(it);
+        }
+    }
     ReleaseSRWLockExclusive(&g_link_lock);
     std::vector<int32_t> events;
     std::vector<std::vector<uint8_t>> vagrants_out;
@@ -10672,6 +10683,15 @@ void curse_knock_tick() {
 }
 
 void gravelord_invitation() { g_nito_seen.fetch_add(1); }
+
+bool remastered_ptc(uint64_t id) {
+    AcquireSRWLockShared(&g_link_lock);
+    bool known = g_extra_targets.count(id) > 0;
+    const auto it = g_remastered_seen.find(id);
+    if (!known && it != g_remastered_seen.end()) known = GetTickCount64() - it->second < 15 * 60000;
+    ReleaseSRWLockShared(&g_link_lock);
+    return known;
+}
 
 bool take_vagrant(uint32_t data, int linked) {
     if (!data) return false;

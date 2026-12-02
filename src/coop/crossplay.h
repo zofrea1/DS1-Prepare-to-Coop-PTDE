@@ -12,6 +12,7 @@
 // PTDE<->PTDE play is the same as without this file.
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace coop::crossplay {
@@ -54,5 +55,12 @@ bool make_invitation(uint64_t lobby, int32_t join_type, int32_t flag, std::vecto
 // by the game's own join; the host's (a Remastered player) connects without a handshake. False: hooks not in.
 // host 0 cancels.
 bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<uint64_t>& members);
+// Game thread, every frame while we are a guest of a Remastered host (else once with none): the other PTDE players of
+// our PTC lobby (not the host, not one dropped), `arrived` for one the host told us arrived whose Info said PTDE.
+// While our game is in the synthetic lobby's session, an arrived one is made a member as a lobby's entry event would
+// (its record sends our connect info), a record the game's packet path made for any of them gets that entry event,
+// and one no longer listed leaves the game's session as a lobby's leave event would (two PTDE guests of a Remastered
+// host see each other).
+void set_ptde_fellows(const std::vector<std::pair<uint64_t, bool>>& fellows);
 
 }  // namespace coop::crossplay

@@ -6959,6 +6959,7 @@ std::vector<CrossOut> g_cross_out;     // frames the game sent off the game thre
 DWORD g_game_thread = 0;
 std::set<uint64_t> g_cross_peers;      // the Remastered players crossplay was told of (peer_game), game thread
 std::set<uint64_t> g_cross_joined;     // guest: other guests whose game joined (its frames came, or it arrived)
+std::set<uint64_t> g_cross_arrived;    // guest of a Remastered host: the PTDE players it told us arrived
 
 bool remastered_peer(uint64_t id) {
     const auto it = g_peer_game.find(id);
@@ -7030,6 +7031,36 @@ void sync_cross_play_peers() {
     g_cross_peers = next;
 }
 
+// A guest of a Remastered host (10.3): the other PTDE players of our lobby, for crossplay to make each a member of our
+// game's session as a real lobby's events would (crossplay::set_ptde_fellows). Anyone else: nothing.
+void sync_ptde_fellows() {
+    static bool told = false;
+    if (g_role != Role::Guest || !g_host || !g_lobby || !remastered_peer(g_host)) {
+        g_cross_arrived.clear();
+        if (told) crossplay::set_ptde_fellows({});
+        told = false;
+        return;
+    }
+    const uint64_t me = steam::self();
+    const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
+    std::vector<std::pair<uint64_t, bool>> fellows;
+    for (uint64_t id : members) {
+        if (id == me || id == g_host || is_lost(id) || remastered_peer(id)) continue;
+        const auto game = g_peer_game.find(id);
+        const bool ptde = game != g_peer_game.end() && game->second == kGamePtde;  // its Info said so
+        fellows.emplace_back(id, ptde && g_cross_arrived.count(id) > 0);
+    }
+    for (auto it = g_cross_arrived.begin(); it != g_cross_arrived.end();) {
+        if (std::find(members.begin(), members.end(), *it) == members.end()) {
+            it = g_cross_arrived.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    crossplay::set_ptde_fellows(fellows);
+    told = true;
+}
+
 // The game thread, every frame (after the messages): the sender, who is in, the frames sent off the game thread, and
 // crossplay's own tick.
 void pump_cross_play() {
@@ -7043,6 +7074,7 @@ void pump_cross_play() {
     ReleaseSRWLockExclusive(&g_cross_lock);
     for (const CrossOut& f : out) steam::send(f.to, f.msg.data(), static_cast<uint32_t>(f.msg.size()), f.reliable);
     sync_cross_play_peers();
+    sync_ptde_fellows();
     crossplay::tick();
 }
 
@@ -7376,8 +7408,12 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
             // Protocol 10: a Remastered player's game says so (every older game sends 0, PTDE). Never taken back
-            // here: a player's game does not change within a session.
-            if (as(&more6) && more6.game == kGameRemastered) g_peer_game[from] = kGameRemastered;
+            // here: a player's game does not change within a session. PTDE is noted only where nothing was.
+            if (as(&more6) && more6.game == kGameRemastered) {
+                g_peer_game[from] = kGameRemastered;
+            } else if (as(&more6)) {
+                g_peer_game.emplace(from, kGamePtde);
+            }
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;
@@ -7453,7 +7489,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             if (m.who == steam::self()) return;
             unmark_lost(m.who);
-            if (g_role == Role::Guest && remastered_peer(m.who)) g_cross_joined.insert(m.who);
+            if (g_role == Role::Guest && remastered_peer(m.who)) {
+                g_cross_joined.insert(m.who);
+            } else if (g_role == Role::Guest && remastered_peer(g_host)) {
+                g_cross_arrived.insert(m.who);  // a PTDE player in a Remastered host's world (sync_ptde_fellows)
+            }
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the
                 // host's role byte): a blade comes to the co-op side's aid and hunts the invaders; a Forest Hunter

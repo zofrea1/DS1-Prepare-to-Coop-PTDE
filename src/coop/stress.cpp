@@ -57,6 +57,7 @@ volatile LONG g_want = -1;       // npcs N (-1: no request)
 volatile LONG g_perf_req = 0;    // perf S
 volatile LONG g_spread = 0;
 volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
+volatile LONG g_barlist_req = 0;  // barlist
 // Covenant tests (2.8.0), done on the game thread: 1 deed (a = which, b = units, c = forest), 2 curse (a = seconds),
 // 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's session use), 5 join, 6 invade.
 volatile LONG g_cov_req = 0;
@@ -250,6 +251,60 @@ std::vector<Candidate> candidates(uint32_t me, const float* at) {
     }
     std::sort(out.begin(), out.end(), [](const Candidate& a, const Candidate& b) { return a.d2 < b.d2; });
     return out;
+}
+
+// barlist: every floating bar that has a character or is shown, into the log: its character (handle, kind, chr type),
+// where its body stands and how far that is from ours, where its model stands (the filler places the bar from the
+// model's matrix, [chr+0x24]+0x20 as 3x4 rows, else the control's; Remastered [chr+0x60]+0x30), and
+// where its record puts it on screen (+0 x, +4 y, +8 depth, +0xC shown). For telling which character a bar on screen
+// belongs to (2026-12-02: with `bars 1` one bar stayed over our own character's head).
+constexpr uint32_t kPlayerVtable = 0x0118A5D4;  // PlayerIns
+constexpr uint32_t kChrModel = 0x24;
+constexpr uint32_t kModelMatrix = 0x20;
+
+void log_bars() {
+    const uint32_t me = game::player();
+    float at[3] = {};
+    const bool have_me = me && position(me, at);
+    int listed = 0;
+    for (int slot = 0; slot < players::kMaxBars; ++slot) {
+        const uint32_t rec = players::bar_record(slot);
+        if (!rec) break;
+        const uint32_t chr = players::bar_chr(slot);
+        uint8_t shown = 0;
+        float sx = 0, sy = 0, depth = 0;
+        read8(rec + 0xC, &shown);
+        read32(rec, reinterpret_cast<uint32_t*>(&sx));
+        read32(rec + 4, reinterpret_cast<uint32_t*>(&sy));
+        read32(rec + 8, reinterpret_cast<uint32_t*>(&depth));
+        if (!chr && !shown) continue;
+        ++listed;
+        uint32_t handle = 0xFFFFFFFF;
+        read32(chr + 4, &handle);
+        const uint32_t vt = rd(chr);
+        const char* kind = !chr ? "none" : vt == kEnemyVtable ? "EnemyIns" : vt == kPlayerVtable ? "PlayerIns"
+                                                                                                    : "other";
+        float p[3] = {}, m[3] = {};
+        const bool placed = chr && position(chr, p);
+        const uint32_t model = chr ? rd(chr + kChrModel) : 0;
+        bool modelled = model != 0;
+        for (int i = 0; modelled && i < 3; ++i) {
+            modelled = read32(model + kModelMatrix + i * 0x10 + 0xC, reinterpret_cast<uint32_t*>(&m[i]));
+        }
+        float d = -1, dm = -1;
+        if (have_me && placed) d = std::sqrt((p[0] - at[0]) * (p[0] - at[0]) + (p[1] - at[1]) * (p[1] - at[1]) +
+                                             (p[2] - at[2]) * (p[2] - at[2]));
+        if (have_me && modelled) dm = std::sqrt((m[0] - at[0]) * (m[0] - at[0]) + (m[1] - at[1]) * (m[1] - at[1]) +
+                                                (m[2] - at[2]) * (m[2] - at[2]));
+        LOG_INFO("[coop] Bar %d: character %llX (handle %08X, %s, chr type %d%s) body at (%.1f, %.1f, %.1f) %.1f m "
+                 "from ours, model %llX at (%.1f, %.1f, %.1f) %.1f m from ours; record: screen (%.0f, %.0f) depth "
+                 "%.3f, %s", slot, static_cast<unsigned long long>(chr), handle, kind,
+                 chr ? static_cast<int>(rd(chr + 0x70)) : -1, chr == me && chr ? ", OURS" : "", p[0], p[1], p[2],
+                 d, static_cast<unsigned long long>(model), m[0], m[1], m[2], dm, sx, sy, depth,
+                 shown ? "shown" : "hidden");
+    }
+    LOG_INFO("[coop] Bars listed: %d (our character %llX at (%.1f, %.1f, %.1f))", listed,
+             static_cast<unsigned long long>(me), at[0], at[1], at[2]);
 }
 
 void dismiss_all() {
@@ -815,6 +870,11 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "bars %d", on != 0);
         return true;
     }
+    if (std::strcmp(cmd, "barlist") == 0) {
+        InterlockedExchange(&g_barlist_req, 1);
+        std::snprintf(reply, size, "barlist: in the log");
+        return true;
+    }
     if (std::strcmp(cmd, "handout") == 0) {
         handout::describe(reply, size);
         return true;
@@ -951,6 +1011,7 @@ void tick() {
             perf_report();
         }
     }
+    if (InterlockedExchange(&g_barlist_req, 0)) log_bars();
     if (const LONG r = InterlockedExchange(&g_indict_req, 0)) {
         if (r == 1) {
             indict::test_request();

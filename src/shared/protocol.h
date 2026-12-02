@@ -660,7 +660,9 @@ struct NetExtraMsg {
     uint64_t origin; // the Steam id of the game the item came from
     uint32_t seq;    // the origin's counter: (origin, seq) names the item everywhere
     uint8_t hops;    // passed on this many more times (0: not passed on; vagrants always 0)
-    uint8_t pad[3];
+    uint8_t game;    // the origin's Game (D77): a PTDE game's items already went over PTDE's own node network, so
+                     // they are never passed on to a PTDE game
+    uint8_t pad[2];
 };
 constexpr uint16_t kNetExtraMax = 0x400;
 // NetExtraMsg.db: PTDE's network databases in its FrpgNetManImp order (online-extras-design.md table 1).

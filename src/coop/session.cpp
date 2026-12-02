@@ -28,6 +28,7 @@
 #include "summons.h"
 #include "talk.h"
 #include "vagrants.h"
+#include "bells.h"
 #include "aimsync.h"
 #include "text.h"
 #include "world.h"
@@ -46,6 +47,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <deque>
 #include <map>
 #include <set>
 #include <random>
@@ -7062,6 +7064,309 @@ void sync_ptde_fellows() {
     told = true;
 }
 
+// ---------------------------------------------------------------- the online extras with Remastered games (D77)
+// PTDE games pass the multiplayer events and the vagrants to each other over the game's own node network, which a
+// Remastered game is not on (its own went through FromSoftware's server; Prepare to Co-op carries them as NetExtra,
+// online-extras-design.md). This build carries them between our game and the Remastered games only: those in our
+// session, and, while we host with CrossPlay on, up to kLinksOut Remastered hosts found by our own lobby search (with
+// their ptdesc_links key) and up to kLinksIn whose lobby names us. Between PTDE games nothing changes: no NetExtra goes
+// to a PTDE game, and a PTDE game's own items reach Remastered games only from that game itself (its NetExtra's
+// `game`), so no PTDE game gets one twice.
+//  * Our game's events: the trigger 0xFA0D50 (eax the id; EMEVD's Trigger Multiplayer Event at 0xBC1F77, bells.cpp's
+//    toll) is detoured; each id goes to every Remastered target, hops 2.
+//  * Our game's vagrants: the network tick hands its first to one linked game (vagrants.cpp hk_send); with Remastered
+//    targets, one in as many as they are among all of them goes to one of those instead (take_vagrant), so it is
+//    still handed off, never copied.
+//  * Arrivals from a Remastered game, once each (origin, seq): an event goes into the event database's list as one
+//    from a linked game (stdcall 0xFA0E60(db, id), as its packet handler 0xFA10A0 does; then the bells, as netlog's
+//    hook does for the game's own arrivals), a vagrant into the vagrant list (vagrants::received). An event is passed
+//    on to our other Remastered targets with hops - 1.
+constexpr uint32_t kTriggerSend = 0x00FA0D50;  // eax = id
+constexpr uint32_t kEventAdd = 0x00FA0E60;     // stdcall(db, id)
+constexpr uint32_t kNetManVar = 0x0137E204;
+constexpr uint32_t kEventDbOffset = 0xB50;
+constexpr uint8_t kPtdeKindEvent = 0, kPtdeKindVagrant = 2;
+constexpr size_t kVagrantBytes = 32;
+constexpr double kLinkPick = 60.0;
+constexpr size_t kLinksOut = 3, kLinksIn = 8;
+constexpr size_t kExtraSeen = 1024;
+
+void* g_trigger_send = nullptr;
+SRWLOCK g_extra_lock = SRWLOCK_INIT;
+std::vector<int32_t> g_events_out;                  // under g_extra_lock: our game's events
+std::vector<std::vector<uint8_t>> g_vagrants_out;   // under g_extra_lock: vagrants handed to a Remastered game
+uint32_t g_extra_seq = 0;
+std::set<std::pair<uint64_t, uint32_t>> g_extra_seen;
+std::deque<std::pair<uint64_t, uint32_t>> g_extra_order;
+SRWLOCK g_link_lock = SRWLOCK_INIT;
+std::vector<uint64_t> g_links_out;             // under g_link_lock: the Remastered hosts we chose
+std::set<uint64_t> g_links_in;                 // under g_link_lock: those that chose us (accepted)
+std::map<uint64_t, std::string> g_link_names;  // under g_link_lock: owner -> its lobby's links, last search
+std::set<uint64_t> g_extra_targets;            // under g_link_lock: the Remastered games our items go to now
+double g_link_picked = -1e9;
+int g_link_gen = 0;
+size_t g_vagrant_next = 0;
+
+void __cdecl capture_event(int id) {
+    AcquireSRWLockExclusive(&g_extra_lock);
+    if (g_events_out.size() < 64) g_events_out.push_back(id);
+    ReleaseSRWLockExclusive(&g_extra_lock);
+}
+
+__declspec(naked) void hk_trigger_send() {
+    __asm {
+        pushad
+        push eax
+        call capture_event
+        add esp, 4
+        popad
+        jmp dword ptr [g_trigger_send]
+    }
+}
+
+bool names_us(const std::string& links) {
+    const std::string me = std::to_string(steam::self());
+    size_t at = 0;
+    while (at <= links.size()) {
+        const size_t end = (std::min)(links.find(',', at), links.size());
+        if (links.compare(at, end - at, me) == 0) return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+// Any thread (Steam's session request): a Remastered host linked with ours is let in.
+bool link_accepts(uint64_t peer) {
+    AcquireSRWLockExclusive(&g_link_lock);
+    bool ok = std::find(g_links_out.begin(), g_links_out.end(), peer) != g_links_out.end() || g_links_in.count(peer);
+    if (!ok) {
+        const auto it = g_link_names.find(peer);
+        if (it != g_link_names.end() && g_links_in.size() < kLinksIn && names_us(it->second)) {
+            g_links_in.insert(peer);
+            ok = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_link_lock);
+    return ok;
+}
+
+bool is_link(uint64_t peer) {
+    AcquireSRWLockShared(&g_link_lock);
+    const bool ok =
+        std::find(g_links_out.begin(), g_links_out.end(), peer) != g_links_out.end() || g_links_in.count(peer);
+    ReleaseSRWLockShared(&g_link_lock);
+    return ok;
+}
+
+bool is_extra_target(uint64_t peer) {
+    AcquireSRWLockShared(&g_link_lock);
+    const bool ok = g_extra_targets.count(peer) > 0;
+    ReleaseSRWLockShared(&g_link_lock);
+    return ok;
+}
+
+void drop_link(uint64_t peer) {
+    AcquireSRWLockExclusive(&g_link_lock);
+    const auto it = std::find(g_links_out.begin(), g_links_out.end(), peer);
+    const bool out = it != g_links_out.end();
+    if (out) g_links_out.erase(it);
+    const bool in = g_links_in.erase(peer) > 0;
+    ReleaseSRWLockExclusive(&g_link_lock);
+    if (out || in) {
+        LOG_INFO("[coop] Online extras: the link with %s (Remastered) is gone", steam::persona(peer).c_str());
+    }
+}
+
+bool lobby_member(uint64_t id) {
+    if (!g_lobby) return false;
+    const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
+    return std::find(members.begin(), members.end(), id) != members.end();
+}
+
+void publish_links() {
+    std::string text;
+    AcquireSRWLockShared(&g_link_lock);
+    for (uint64_t id : g_links_out) text += (text.empty() ? "" : ",") + std::to_string(id);
+    ReleaseSRWLockShared(&g_link_lock);
+    steam::set_lobby_data(g_lobby, kLobbyKeyLinks, text.empty() ? "0" : text.c_str());  // "0": takes links, chose none
+}
+
+// Game thread, every frame: while we host with CrossPlay on, our Remastered links are chosen again every kLinkPick s.
+void pick_links() {
+    if (!hosting() || !g_cfg.cross_play) {
+        AcquireSRWLockExclusive(&g_link_lock);
+        const bool had = !g_links_out.empty() || !g_links_in.empty();
+        g_links_out.clear();
+        g_links_in.clear();
+        g_link_names.clear();
+        ReleaseSRWLockExclusive(&g_link_lock);
+        if (had) LOG_INFO("[coop] Online extras: our links with Remastered worlds end (we no longer host)");
+        g_link_picked = -1e9;
+        return;
+    }
+    if (now() - g_link_picked < kLinkPick) return;
+    if (g_link_picked < 0) publish_links();  // our lobby says it takes links from the start
+    g_link_picked = now();
+    const int gen = ++g_link_gen;
+    steam::find_lobbies({{"ptdesc", "1"}, {kLobbyKeyEdition, kEditionRemastered}}, 50,
+                        [gen](std::vector<uint64_t> found) {
+        if (gen != g_link_gen || !hosting()) return;
+        const uint64_t me = steam::self();
+        std::map<uint64_t, std::string> names;
+        std::vector<uint64_t> candidates;
+        for (uint64_t l : found) {
+            const uint64_t owner = steam::lobby_owner(l);
+            if (l == g_lobby || !owner || owner == me || !same_version(lobby_version(l))) continue;
+            const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
+            if (links.empty()) continue;  // a build that takes no links
+            names[owner] = links;
+            if (!admitted(owner) && !g_cross_peers.count(owner)) candidates.push_back(owner);
+        }
+        static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() ^ me));
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        AcquireSRWLockExclusive(&g_link_lock);
+        std::vector<uint64_t> out;
+        for (uint64_t id : g_links_out) {
+            if (std::find(candidates.begin(), candidates.end(), id) != candidates.end()) out.push_back(id);
+        }
+        for (uint64_t id : candidates) {
+            if (out.size() >= kLinksOut) break;
+            if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+        }
+        const bool changed = out != g_links_out;
+        g_links_out = out;
+        for (auto it = g_links_in.begin(); it != g_links_in.end();) {
+            const auto n = names.find(*it);
+            it = n != names.end() && names_us(n->second) ? std::next(it) : g_links_in.erase(it);
+        }
+        g_link_names = std::move(names);
+        const size_t in = g_links_in.size();
+        ReleaseSRWLockExclusive(&g_link_lock);
+        if (changed) {
+            publish_links();
+            LOG_INFO("[coop] Online extras: linked with %u Remastered world(s) we chose, %u that chose us (%u found)",
+                     static_cast<unsigned>(out.size()), static_cast<unsigned>(in), static_cast<unsigned>(found.size()));
+        }
+    });
+}
+
+void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint8_t game, uint32_t seq, uint8_t hops,
+                const uint8_t* data, size_t size) {
+    std::vector<uint8_t> buf(sizeof(NetExtraMsg) + size);
+    NetExtraMsg m{};
+    fill_header(&m, static_cast<MsgType>(kNetExtra));
+    m.db = db;
+    m.kind = kind;
+    m.size = static_cast<uint16_t>(size);
+    m.origin = origin;
+    m.seq = seq;
+    m.hops = hops;
+    m.game = game;
+    std::memcpy(buf.data(), &m, sizeof(m));
+    if (size) std::memcpy(buf.data() + sizeof(m), data, size);
+    steam::send(to, buf.data(), static_cast<uint32_t>(buf.size()), true);
+}
+
+bool extra_seen(uint64_t origin, uint32_t seq) {
+    if (!g_extra_seen.insert({origin, seq}).second) return true;
+    g_extra_order.push_back({origin, seq});
+    if (g_extra_order.size() > kExtraSeen) {
+        g_extra_seen.erase(g_extra_order.front());
+        g_extra_order.pop_front();
+    }
+    return false;
+}
+
+bool add_event(int32_t id) {
+    uint32_t nm = 0, db = 0;
+    if (!read32(kNetManVar, &nm) || !nm || !read32(nm + kEventDbOffset, &db) || !db) return false;
+    __try {
+        reinterpret_cast<void*(__stdcall*)(uint32_t, int32_t)>(kEventAdd)(db, id);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// A NetExtra from a Remastered game (game thread).
+void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
+    NetExtraMsg m{};
+    if (size < sizeof(m)) return;
+    std::memcpy(&m, data, sizeof(m));
+    if (!is_extra_target(from)) return;  // not a Remastered game we are linked with
+    if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
+    if (extra_seen(m.origin, m.seq)) return;
+    const uint8_t* body = data + sizeof(m);
+    if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
+        int32_t id = 0;
+        std::memcpy(&id, body, 4);
+        const bool ok = add_event(id);
+        LOG_INFO("[net] A shared event %d from a Remastered game (%016llx, through %s): %s", id,
+                 static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(),
+                 ok ? "in our game's list" : "could not be put into our game's list");
+        bells::received(id);
+        if (m.hops > 0) {
+            AcquireSRWLockShared(&g_link_lock);
+            const std::set<uint64_t> targets = g_extra_targets;
+            ReleaseSRWLockShared(&g_link_lock);
+            for (uint64_t to : targets) {
+                if (to == from || to == m.origin) continue;
+                send_extra(to, kDbEventMeddle, kPtdeKindEvent, m.origin, m.game, m.seq,
+                           static_cast<uint8_t>(m.hops - 1), body, 4);
+            }
+        }
+    } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= kVagrantBytes) {
+        const bool ok = vagrants::received(body);
+        LOG_INFO("[net] Vagrants: one came from a Remastered game (%s): %s", steam::persona(from).c_str(),
+                 ok ? "in our game's list" : "our game turned it down");
+    }
+}
+
+// Game thread, every frame: the targets, the links, our game's items out.
+void pump_extras() {
+    static bool installed = false;
+    if (!installed) {
+        installed = true;
+        static const uint8_t kCode[7] = {0x51, 0x8B, 0x0D, 0x04, 0xE2, 0x37, 0x01};  // push ecx ; mov ecx, [0137E204h]
+        g_trigger_send = detour(kTriggerSend, kCode, sizeof(kCode), reinterpret_cast<void*>(&hk_trigger_send));
+        if (!g_trigger_send) {
+            LOG_ERROR("[coop] Online extras: the game's multiplayer event send (0x%08X) does not match this build; "
+                      "our events stay off Remastered games", kTriggerSend);
+        }
+    }
+    pick_links();
+    std::set<uint64_t> targets = g_cross_peers;
+    AcquireSRWLockExclusive(&g_link_lock);
+    for (uint64_t id : g_links_out) targets.insert(id);
+    for (uint64_t id : g_links_in) targets.insert(id);
+    targets.erase(steam::self());
+    g_extra_targets = targets;
+    ReleaseSRWLockExclusive(&g_link_lock);
+    std::vector<int32_t> events;
+    std::vector<std::vector<uint8_t>> vagrants_out;
+    AcquireSRWLockExclusive(&g_extra_lock);
+    events.swap(g_events_out);
+    vagrants_out.swap(g_vagrants_out);
+    ReleaseSRWLockExclusive(&g_extra_lock);
+    if (targets.empty()) return;  // PTDE players only: nothing leaves (and nothing was handed to us to send)
+    const uint64_t me = steam::self();
+    for (int32_t id : events) {
+        const uint32_t seq = ++g_extra_seq;
+        for (uint64_t to : targets) {
+            send_extra(to, kDbEventMeddle, kPtdeKindEvent, me, kGamePtde, seq, 2, reinterpret_cast<const uint8_t*>(&id),
+                       4);
+        }
+        LOG_INFO("[net] This game's shared event %d went to %u Remastered game(s) too", id,
+                 static_cast<unsigned>(targets.size()));
+    }
+    const std::vector<uint64_t> list(targets.begin(), targets.end());
+    for (const auto& v : vagrants_out) {
+        const uint64_t to = list[g_vagrant_next++ % list.size()];
+        send_extra(to, kDbItemVagrant, kPtdeKindVagrant, me, kGamePtde, ++g_extra_seq, 0, v.data(), v.size());
+        LOG_INFO("[net] Vagrants: one passed on to a Remastered game (%s)", steam::persona(to).c_str());
+    }
+}
+
 // The game thread, every frame (after the messages): the sender, who is in, the frames sent off the game thread, and
 // crossplay's own tick.
 void pump_cross_play() {
@@ -7089,6 +7394,8 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         std::memcpy(out, data, sizeof(*out));
         return true;
     };
+    // A Remastered world linked with ours only for the online extras (D77) is heard only for them.
+    if (h.type != kNetExtra && is_link(from) && !admitted(from) && !lobby_member(from)) return;
     // A kPong only shows the host's game is running, not that it still has us in its session.
     if (g_role == Role::Guest && from == g_host && h.type != kPong) g_host_heard = now();
     // A player we dropped for silence is still playing in our world as far as they know (a machine woken from
@@ -7110,7 +7417,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     // the host of another world, and a player of our group still out says so while not in our session (each checks who
     // it is from).
     if (g_role == Role::Host && h.type != kHello && h.type != kBye && h.type != kPing && h.type != kGroupAsk &&
-        h.type != kGroupAnswer && h.type != kGroupHere && h.type != kCurse && !admitted(from)) {
+        h.type != kGroupAnswer && h.type != kGroupHere && h.type != kCurse && h.type != kNetExtra && !admitted(from)) {
         static int lines = 0;
         // a joiner's status, gait and animations are sent before the answer comes
         if (h.type != kInfo && h.type != kGait && h.type != kAnim && ++lines <= 50) {
@@ -7120,6 +7427,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         return;
     }
     switch (h.type) {
+        case kNetExtra:
+            on_extra(from, data, size);
+            break;
         case kHello: {
             Hello m{};
             if (size < kHelloV1Size || g_role != Role::Host || g_step != Step::Hosting) return;
@@ -9272,12 +9582,14 @@ void set_callbacks() {
     // also before Steam's word that they entered (on_lobby_member, which accepts them too).
     steam::set_accept_check([](uint64_t peer) {
         if (g_role == Role::Host && holds_place(peer)) return true;
+        if (link_accepts(peer)) return true;  // D77: a Remastered world linked with ours for the online extras
         if (!g_lobby) return false;
         const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
         return std::find(members.begin(), members.end(), peer) != members.end();
     });
     steam::on_p2p_failed([](uint64_t peer_id, int error) {
         LOG_INFO("[coop] P2P with %016llx failed (%d)", static_cast<unsigned long long>(peer_id), error);
+        drop_link(peer_id);
         steam::close(peer_id);
         g_p2p_failed[peer_id] = now();
         // A player in the session stays until drop_quiet_players finds them quiet: the link often comes back.
@@ -9485,6 +9797,7 @@ void tick() {
     set_callbacks();
     steam::poll(on_message);
     pump_cross_play();
+    pump_extras();
     if (g_separation) {
         const int what = g_separation;
         g_separation = 0;
@@ -10319,6 +10632,29 @@ void curse_knock_tick() {
 }
 
 void gravelord_invitation() { g_nito_seen.fetch_add(1); }
+
+bool take_vagrant(uint32_t data, int linked) {
+    if (!data) return false;
+    AcquireSRWLockShared(&g_link_lock);
+    const size_t remastered = g_extra_targets.size();
+    ReleaseSRWLockShared(&g_link_lock);
+    if (!remastered) return false;  // PTDE players only: the game's own hand-off, as ever
+    // One in as many as the Remastered targets are among all the games it could go to.
+    static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64()));
+    const uint32_t all = static_cast<uint32_t>(remastered) + static_cast<uint32_t>(linked > 0 ? linked : 0);
+    if (std::uniform_int_distribution<uint32_t>(0, all - 1)(rng) >= remastered) return false;
+    std::vector<uint8_t> v(kVagrantBytes);
+    for (size_t i = 0; i < kVagrantBytes; i += 4) {
+        uint32_t w = 0;
+        if (!read32(data + static_cast<uint32_t>(i), &w)) return false;
+        std::memcpy(v.data() + i, &w, 4);
+    }
+    AcquireSRWLockExclusive(&g_extra_lock);
+    const bool room = g_vagrants_out.size() < 16;
+    if (room) g_vagrants_out.push_back(std::move(v));
+    ReleaseSRWLockExclusive(&g_extra_lock);
+    return room;
+}
 
 void test_deed(int deed, int units, bool forest) {
     if (units < 1) units = 1;

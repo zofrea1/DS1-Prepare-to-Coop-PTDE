@@ -32,6 +32,9 @@ void tick();
 // How many vagrants this game holds (-1 when its list is not there), and how many linked games it can pass them to.
 int held();
 int targets();
+// D77: a vagrant a Remastered game handed to ours (32 bytes, the game's layout), added to the list as one from a
+// linked game (0xBD2CC0); false when the list is not there or the game turned it down.
+bool received(const uint8_t* data);
 // Test (RemoteControl "vagrant"): on the next frame, a vagrant at our feet as if another game had passed it on, for
 // map index `map_index` (the number the map load's check is given; -1: the last one checked), with wander count
 // `wanders`; `humanity`: the game's humanity vagrant (goods 350) instead of an item (Prism Stone, or `item` when not 0:

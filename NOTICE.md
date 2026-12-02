@@ -30,6 +30,17 @@ works.
 - **DXVK** 3.1.1 (`dxvk_d3d9.dll` in a release, unmodified): zlib/libpng License, Copyright (c) 2017 Philip
   Rebohle, (c) 2019 Joshua Ashton, (c) 2019 Robin Kertels. See `fps-unlock/third_party/dxvk/LICENSE` (in a
   release, `DXVK-LICENSE.txt`).
+- **dearxan** 0.5.8 (the Remastered build's `dinput8.dll` links its release library, `dearxan.lib`, fetched and
+  SHA-256 checked by `tools/fetch_dearxan.ps1`; its header is `third_party/dearxan/include/dearxan.h`): MIT
+  License or Apache License 2.0, at your option, Copyright (c) 2025 William Tremblay (tremwil). See
+  `third_party/dearxan/LICENSE-MIT` and `third_party/dearxan/LICENSE-APACHE`.
+- **SafetyHook** 0.7.0 (`third_party/safetyhook`, the amalgamated `safetyhook.hpp`/`safetyhook.cpp` of commit
+  19223663, unmodified; built into the Remastered build's `dinput8.dll`): Boost Software License 1.0 (the license
+  file names no copyright holder; the project is cursey's). See `third_party/safetyhook/LICENSE`.
+- **Zydis** 4.1.0 with **Zycore** (`third_party/zydis`, the official amalgamated `Zydis.c`/`Zydis.h` of commit
+  569320ad, unmodified; built into the Remastered build's `dinput8.dll`): MIT License, Copyright (c) 2014-2024
+  Florian Bernd, Joel Höner (Zycore: 2018-2024). See `third_party/zydis/LICENSE` and
+  `third_party/zydis/LICENSE-zycore`.
 - **Title logo and movie** (`assets/PrepareToCoop-Title.png`, `assets/PrepareToCoop-Title.wmv`, and
   `src/title_art.inc` made from the logo):
   derived from Dark Souls: Prepare to Die Edition's own title screen, © Bandai Namco Entertainment Inc. and

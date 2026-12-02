@@ -7,11 +7,14 @@
 #include "rules.h"
 #include "rules_internal.h"
 
+#include "bells.h"
 #include "deadlist.h"
+#include "drops.h"
 #include "game.h"
 #include "hook.h"
 #include "log.h"
 #include "session.h"
+#include "world.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -1048,25 +1051,576 @@ bool install_arrival() {
     return hooked(g_arrival_orig != nullptr, kArrivalType);
 }
 
-// ================================================================ not ported yet
-// PTDE rules.cpp lines 945-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
-// initial values. Each moves up as its section is ported.
+// ---------------------------------------------------------------- the phantom colours by role (2.8.0)
+// A character's update (0x5749D0, r13 = its model's update: [r13+0x140] the character, [r13+0xB8] its draw record;
+// PTDE 0xE4F380, ebx = the character) asks whether it is drawn as a phantom (into its draw record +0x90: 1 for chr
+// types 1-4 and 10-13, and for a living or hollow one only in its "iron" state; 0x20BA40 -> 0x1C9800, PTDE 0xF65F10)
+// and which ghost shader (+0x91: 2 White, 3 Black (the red), 7 Iron_White, 0x12 Blue, 0x13 Iron_Blue, 0x14
+// Black_White (dark with a white rim), 0x15 Iron_Black_White ...; 0x20BB00 -> 0x1C9890, PTDE 0xF65E00, from the iron
+// state, the chr type, the covenant, the way a dark spirit came and, on Remastered, the team table): white phantoms
+// White (Sunlight's gold for covenant 3), dark spirits Black, or Blue, Black_White or White by the way they came, type
+// 12 Black_White. Both are wrapped: a character with a look of its own (session.cpp own_look and the others' InfoMore6)
+// is drawn so, the rest as the game chooses. Only the drawing changes.
+//
+// Remastered: neither call has the character as an argument. The first is answered at its call with the chr type of a
+// white phantom (1, which 0x1C9800 always draws as one; the wrapper uses the type for nothing else). For the second,
+// the call into the wrapper notes the character, and the wrapper's call of the slot choice (0x20BB38: 0x57570E is the
+// wrapper's only caller) is redirected.
+namespace {
+constexpr uintptr_t kGhostOnCall = 0x57562C;    // PTDE 0x00E4F5E0 call 0x20BA40 (rcx record, edx chr type, r8d, r9b iron)
+constexpr uintptr_t kGhostOn = 0x20BA40;        // PTDE 0x00F65F10 (here the wrapper; its test is 0x1C9800)
+constexpr uintptr_t kGhostSlotCall = 0x57570E;  // PTDE 0x00E4F65E call 0x20BB00
+constexpr uintptr_t kGhostSlotTest = 0x20BB38;  // call 0x1C9890 in that wrapper
+constexpr uintptr_t kGhostSlot = 0x1C9890;      // PTDE 0x00F65E00 (ecx type, edx, r8d, r9d, 5th, 6th byte = iron)
+constexpr uintptr_t kModelChr = 0x140;          // the model update's character (r13 + 0x140)
+constexpr int kMaxLooks = 72;
+ChrLook g_looks[kMaxLooks];
+volatile LONG g_look_count = 0;
+thread_local uintptr_t t_ghost_chr = 0;
+using GhostSlotFn = uint32_t (*)(uint32_t type, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint8_t iron);
+uintptr_t g_ghost_slot_orig = 0;
+}  // namespace
 
-uint8_t look_of(uintptr_t) { return 0; }
-void set_looks_impl(const std::vector<ChrLook>&) {}
-uint8_t g_hold_runs = 0;
+uint8_t look_of(uintptr_t chr) {
+    const LONG n = g_look_count;
+    for (LONG i = 0; i < n; ++i) {
+        if (g_looks[i].chr == chr) return g_looks[i].look;
+    }
+    return kLookGame;
+}
+
+namespace {
+uint32_t ghost_slot_for(uintptr_t chr, uint32_t iron, uint32_t slot) {
+    const bool i = (iron & 0xFF) != 0;
+    switch (look_of(chr)) {
+        case kLookBlue: return i ? 0x13 : 0x12;
+        case kLookWhite: return i ? 0x07 : 0x02;
+        case kLookDark: return i ? 0x15 : 0x14;
+        default: return slot;
+    }
+}
+
+void hk_ghost_on(Regs& r) {
+    if (look_of(*ptr<uintptr_t>(r.r13 + kModelChr)) != kLookGame) r.rdx = kChrTypeWhitePhantom;
+}
+
+void hk_ghost_slot_call(Regs& r) { t_ghost_chr = *ptr<uintptr_t>(r.r13 + kModelChr); }
+
+uint32_t hk_ghost_slot(uint32_t type, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint8_t iron) {
+    const uint32_t slot = reinterpret_cast<GhostSlotFn>(g_ghost_slot_orig)(type, a, b, c, d, iron);
+    const uintptr_t chr = t_ghost_chr;
+    t_ghost_chr = 0;
+    return chr ? ghost_slot_for(chr, iron, slot) : slot;
+}
+}  // namespace
+
+void set_looks_impl(const std::vector<ChrLook>& looks) {
+    const LONG n = static_cast<LONG>((std::min)(looks.size(), static_cast<size_t>(kMaxLooks)));
+    InterlockedExchange(&g_look_count, 0);
+    for (LONG i = 0; i < n; ++i) g_looks[i] = looks[i];
+    InterlockedExchange(&g_look_count, n);
+}
+
+bool install_ghost_on() {
+    static const uint8_t k[5] = {0xE8, 0x0F, 0x64, 0xC9, 0xFF};  // call 0x20BA40 (kGhostOn)
+    return hooked(mid_hook(kGhostOnCall, k, sizeof(k), &hk_ghost_on), kGhostOnCall);
+}
+
+bool install_ghost_slot() {
+    static const uint8_t k[5] = {0xE8, 0xED, 0x63, 0xC9, 0xFF};  // call 0x20BB00
+    const bool ok = hooked(mid_hook(kGhostSlotCall, k, sizeof(k), &hk_ghost_slot_call), kGhostSlotCall);
+    return hooked(redirect_call(kGhostSlotTest, kGhostSlot, reinterpret_cast<const void*>(&hk_ghost_slot),
+                                &g_ghost_slot_orig), kGhostSlotTest) && ok;
+}
+
+// ---------------------------------------------------------------- the host's death does not end the session
+// The host's death script broadcasts LuaCallStart(4000, 1), which runs HostDead on every guest (send home).
+namespace {
+constexpr uintptr_t kLuaCallStart = 0x4AB400;  // PTDE 0x00D66290 (proxy, id, param) -> bool
+using LuaCallStartFn = bool (*)(uintptr_t proxy, int id, int param);
+void* g_lua_call_start = nullptr;
+
+bool hk_lua_call_start(uintptr_t self, int id, int param) {
+    if (seamless_rules() && g_state.host && id == 4000 && param == 1) {
+        LOG_INFO("[coop] Host death: guests stay (event 4000/1 not sent)");
+        return true;
+    }
+    return reinterpret_cast<LuaCallStartFn>(g_lua_call_start)(self, id, param);
+}
+
+// LockSession (boss fights lock the room) is a no-op in seamless co-op, so players can join any time.
+constexpr uintptr_t kLuaLockSession = 0x4B0980;  // PTDE 0x00D5EE60 (Lua native: -> 0x490710 -> 0x50E770(SessMan))
+using VoidFn = uintptr_t (*)();
+void* g_lock_orig = nullptr;
+
+uintptr_t hk_lock_session() {
+    if (seamless_rules()) return 0;
+    return reinterpret_cast<VoidFn>(g_lock_orig)();
+}
+}  // namespace
+
+bool install_lua_call_start() {
+    // sub rsp,38h ; mov r9d,r8d ; mov dword ptr [rsp+20h],0
+    static const uint8_t k[15] = {0x48, 0x83, 0xEC, 0x38, 0x45, 0x8B, 0xC8, 0xC7,
+                                  0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00};
+    g_lua_call_start = detour(kLuaCallStart, k, sizeof(k), reinterpret_cast<void*>(&hk_lua_call_start));
+    return hooked(g_lua_call_start != nullptr, kLuaCallStart);
+}
+
+bool install_lock_session() {
+    // mov rcx,[Lua events] ; jmp 0x490710 (the native is only these two instructions)
+    static const uint8_t k[12] = {0x48, 0x8B, 0x0D, 0x29, 0xA8, 0x7C, 0x01, 0xE9, 0x84, 0xFD, 0xFD, 0xFF};
+    g_lock_orig = detour(kLuaLockSession, k, sizeof(k), reinterpret_cast<void*>(&hk_lock_session));
+    return hooked(g_lock_orig != nullptr, kLuaLockSession);
+}
+
+// ---------------------------------------------------------------- progress carries home
+// The event flag setter (0x4F22B0: rcx = EventFlagMan, edx id, r8b value, r9b create; PTDE 0xD38CB0: eax =
+// EventFlagMan, cl, push value, push id). While a co-op guest is in the host's world (active store = the other-world
+// store at +0x120; PTDE +0x90), every flag it sets is written to the guest's own world store (+0x28; PTDE +0x14) too,
+// except the flags of the host's world's disasters (see kDisasterFlags) and 4047 (D57, below).
+//
+// Remastered keeps the active store's index (+0x220: 0 own, 1 visited) beside its pointer (+0x218; PTDE +0x10C) and
+// switches the two together (0x4F2D63-0x4F2E24); so does the switch below.
+namespace {
+constexpr uintptr_t kSetFlag = 0x4F22B0;       // PTDE 0x00D38CB0
+constexpr uintptr_t kEfmOwnStore = 0x28;       // PTDE 0x14
+constexpr uintptr_t kEfmVisitedStore = 0x120;  // PTDE 0x90
+constexpr uintptr_t kEfmActive = 0x218;        // PTDE 0x10C
+constexpr uintptr_t kEfmActiveIndex = 0x220;   // Remastered only
+using SetFlagFn = uintptr_t (*)(uintptr_t efm, int id, uint8_t value, uint8_t create);
+void* g_set_flag_orig = nullptr;
+
+void call_set_flag(uintptr_t efm, int id, uint32_t value) {
+    reinterpret_cast<SetFlagFn>(g_set_flag_orig)(efm, id, static_cast<uint8_t>(value), 0);
+}
+
+// Our own world's store as the active one while this lives, switched as the game switches it (pointer and index).
+struct OwnStoreActive {
+    uintptr_t efm, active;
+    int32_t index;
+    explicit OwnStoreActive(uintptr_t e)
+        : efm(e), active(*ptr<uintptr_t>(e + kEfmActive)), index(*ptr<int32_t>(e + kEfmActiveIndex)) {
+        *ptr<uintptr_t>(efm + kEfmActive) = efm + kEfmOwnStore;
+        *ptr<int32_t>(efm + kEfmActiveIndex) = 0;
+    }
+    ~OwnStoreActive() {
+        *ptr<uintptr_t>(efm + kEfmActive) = active;
+        *ptr<int32_t>(efm + kEfmActiveIndex) = index;
+    }
+    OwnStoreActive(const OwnStoreActive&) = delete;
+    OwnStoreActive& operator=(const OwnStoreActive&) = delete;
+};
+
+void set_home_needs(uintptr_t efm, int id);  // a world event taken home: what it needs there (below)
+}  // namespace
+
+bool host_disaster_flag(int id);  // a flag of the host's world's disaster (see kDisasterFlags)
+uint8_t g_hold_runs = 0;          // a co-op guest's copy of the host's world is not the host's yet (hold_event_runs)
+
+// Shared progress: flags changed in the host's world travel to the other players (guest -> host -> guests).
+// (g_flag_listener is rules_part2.cpp's, beside its setter.)
 bool g_applying_remote = false;
 DWORD g_main_thread = 0;
-bool personal_flag(int) { return false; }
-bool talk_flag(int) { return false; }
+
+namespace {
+int g_old_value = -1;
+}  // namespace
+
+// Flags that describe one player rather than the world. Common events set them in each game from that
+// game's own player, and the bonfire talk uses some of them as signals:
+//   250-258 owned items the bonfire menu asks for (smithboxes, Repair Box, Rite of Kindling, Bottomless Box)
+//   702, 706, 710, 715, 717, 719, 740 derived from the local player: where they stand, the Lordvessel
+//     (bonfire warp), covenant items, anything that can be attuned, the Pyromancer class
+//   750-755, 757-765 the local player's curse and parasite, Oswald's absolution (755: event 770 resets the
+//     player's sin), curse removal (754), status messages, and the bonfire ceremonies in progress: kindling
+//     (760) and Reverse Hollowing (762, 764). Common event 763 plays the Reverse Hollowing ceremony and then the
+//     sitting loop on the local player whenever 762 is set, so a guest's 762 made the host sit down wherever
+//     they stood.
+// Shared, a guest's Lordvessel gave the host bonfire warp, a host's Bottomless Box was written into a guest's
+// own world, and the status flags were sent back and forth as each game put its own player's value back.
+//
+// The rest of common.emevd's flags that each game works out from its own player (the game runs that script
+// on the host only; seamless co-op runs it in every game):
+//   259, 711-714, 720 (and 11020102), 722, 780-793: items the player holds; 716, 810: lots the player got
+//   280-290 the starting class; 830, 831, 11510150 where the player is; 840-849 gesture triggers
+//   850-859 the player's covenant (event 870): a guest in Way of White and a host with none sent 851 back
+//     and forth dozens of times a second from the moment the guest arrived (2026-10-12 test)
+//   600-603 a counter each game raises itself from the boss flags; 721, 723-728, 730-735 worked out from
+//     other flags in each game
+//   5000, 5001 the notices of a disaster starting and ending: each game's own disaster events set them and its
+//     own notice clears them (see kDisasterEndFlags). Shared, a guest's 5001 arrived after the host's game had
+//     shown and cleared its own and showed the host the notice again.
+//   6000-8999: the visited world's store has no block of its own for these; the engine points it at the
+//     player's own world (PTDE 0xD384E7), so another player's value would be written into this player's save.
+bool personal_flag(int id) {
+    if (id >= 250 && id <= 259) return true;
+    switch (id) {
+        case 702: case 706: case 710: case 715: case 716: case 717: case 719: case 740: case 810:
+        case 830: case 831: case 11020102: case 11510150:
+            return true;
+        default:
+            break;
+    }
+    return (id >= 280 && id <= 290) || (id >= 600 && id <= 603) || (id >= 711 && id <= 714) ||
+           (id >= 720 && id <= 735) || (id >= 750 && id <= 755) || (id >= 757 && id <= 765) ||
+           (id >= 780 && id <= 793) || (id >= 840 && id <= 859) || id == 5000 || id == 5001 ||
+           (id >= 6000 && id <= 8999);
+}
+
+namespace {
+// Item flags (5xxxxxxx: item lots and treasure taken) and conversation flags (7xxxxxxx) belong to each player:
+// a co-op guest keeps them in their own world (see hk_flag_store).
+bool player_flag_group(int id) { return (id >= 50000000 && id < 60000000) || (id >= 70000000 && id < 80000000); }
+
+// The talk scripts' own map flags: each NPC's memory of a talk kept in its map's flags (a merchant's "greeted on this
+// visit", most in a map's 6100s, a few in its 5000 block), set and read by the talk scripts and used by no map event
+// (every flag a talk script sets, against every map's and the common events, 2026-11-15: Remastered's scripts, then
+// PTDE's own from its archives, which give the same list: no PTDE event uses one, and every flag a Remastered event
+// uses is used by a PTDE event too).
+// A talk script reads them together with the conversation flags (7xxxxxxx), which are each player's own
+// (player_flag_group), and some of its states expect the two to agree. The Undead Merchant in the Burg (t101623)
+// greets a player he has not met (71010070 off) only while 11016100 (greeted this visit) is off: his greeting sets
+// both, and no state of his starts a talk with 11016100 on and 71010070 off. Shared, the host's greeting set 11016100
+// in the game of a guest who had not met him at home, and the guest could neither talk to him nor trade (a player's
+// report; reproduced 2026-11-15, host 5800X3D, guest Steam Deck). These flags belong to each player now: they are not
+// shared, and a co-op guest's talk scripts read them in its own world (guest_flag_answer), where its own talks have
+// kept them (after_set_flag), beside its own conversation flags.
+constexpr int kTalkFlags[] = {
+    11006100, 11015020, 11015021, 11016100, 11016101, 11016102, 11016103, 11016111, 11020593, 11025021, 11025022,
+    11026100, 11026102, 11026103, 11026104, 11026105, 11026106, 11026107, 11026108, 11026109, 11026110, 11026112,
+    11100590, 11200595, 11200597, 11206100, 11206101, 11206102, 11206103, 11206104, 11215200, 11215201, 11215202,
+    11216100, 11216101, 11216102, 11216103, 11305020, 11306100, 11405020, 11405021, 11406100, 11406101, 11406102,
+    11406103, 11406104, 11406106, 11505020, 11506100, 11510591, 11515020, 11516100, 11516101, 11516102, 11606100,
+    11706100, 11815020, 11816100};
+}  // namespace
+
+bool talk_flag(int id) { return std::binary_search(std::begin(kTalkFlags), std::end(kTalkFlags), id); }
+
+// A flag the games keep setting against each other is not world progress either: each game works it out from
+// its own player. 11815396 ("the player is in the Asylum Demon's arena", set and cleared by the network-sync-off
+// events 11815394/11815395 from the local player's position) went back and forth about 130 times a second
+// between a guest inside the arena and a host outside it (2026-10-13 test), as 851 did before it. Eight changes
+// of one flag within two seconds take it out of the sharing for the rest of the session.
 std::map<int, std::pair<ULONGLONG, int>> g_flag_churn;
 std::set<int> g_contested;
-void note_flag_change(int) {}
-bool shared_flag(int) { return false; }
+
+void note_flag_change(int id) {
+    const ULONGLONG t = GetTickCount64();
+    auto& c = g_flag_churn[id];
+    if (t - c.first > 2000) {
+        c.first = t;
+        c.second = 0;
+    }
+    if (++c.second >= 8 && g_contested.insert(id).second) {
+        LOG_INFO("[coop] Flag %d keeps flipping between the games: each game keeps its own from now on", id);
+    }
+}
+
+// Lua multiplayer state (4000-4999) is per player and never shared, nor are the personal flags above, nor the talk
+// scripts' own (talk_flag). (4047, which two of Remastered's boss events raise (D57), is among the first.)
+bool shared_flag(int id) {
+    return id >= 0 && !(id >= 4000 && id <= 4999) && !personal_flag(id) && !player_flag_group(id) &&
+           !talk_flag(id) && !g_contested.count(id);
+}
+
+// The map event whose instruction is running: the EMEVD dispatcher (0x7CDCE0: rcx, xmm1 dt, r8 = the event; its only
+// caller is the event update's 0x7D414A; PTDE 0xBC3AB0, called from 0xBBF3B0 with the event in eax). 0 outside map
+// events (Lua, talk, the engine).
+namespace {
+constexpr uintptr_t kEventStepCall = 0x7D414A;  // PTDE 0x00BC3AB0's call in 0x00BBF3B0
+constexpr uintptr_t kEventStep = 0x7CDCE0;      // PTDE 0x00BC3AB0
+// FrpgEventIns, Remastered [PTDE]: +0x20 the run word's pointer [+0x20], +0x30 id [+0x28], +0x34 slot [+0x2C], +0x70
+// network sync [+0x50], +0xB0 the instruction [+0x78].
+constexpr uintptr_t kEventRunWord = 0x20;
+constexpr uintptr_t kEventId = 0x30;
+constexpr uintptr_t kEventSync = 0x70;
+constexpr uintptr_t kEventInstr = 0xB0;
+using EventStepFn = uintptr_t (*)(uintptr_t self, float dt, uintptr_t ev, uintptr_t d);
+uintptr_t g_event_step_orig = 0;
+}  // namespace
+
 uintptr_t g_cur_event = 0;
+// Map events whose run mirrored a flag into a co-op guest's own world (see after_set_flag, mirror_event_done).
 std::set<uintptr_t> g_mirroring_events;
+
+// The Demon Ruins lift's look at where it stands, before each of its instructions (one game moves the lift, below).
 bool g_lift_someone = false;
-std::set<uintptr_t> g_unaligned_events;
+void lift_step(uintptr_t ev);
+
+namespace {
+uintptr_t hk_event_step(uintptr_t self, float dt, uintptr_t ev, uintptr_t d) {
+    const uintptr_t outer = g_cur_event;
+    g_cur_event = ev;
+    if (g_lift_someone) lift_step(ev);
+    const uintptr_t done = reinterpret_cast<EventStepFn>(g_event_step_orig)(self, dt, ev, d);
+    g_cur_event = outer;
+    return done;
+}
+
+// The id of the map event that is running, -1 outside map events.
+int cur_event_id() {
+    uint32_t id = 0;
+    return g_cur_event && read32(g_cur_event + kEventId, &id) ? static_cast<int>(id) : -1;
+}
+}  // namespace
+
+bool install_event_step() {
+    return hooked(redirect_call(kEventStepCall, kEventStep, reinterpret_cast<const void*>(&hk_event_step),
+                                &g_event_step_orig), kEventStepCall);
+}
+
+// The 5000 block of a map's flags (xxxx5xxx) is its working state: timers, who stands where, which attack
+// comes next. Such a flag stays in the game that set it when
+//  * the event that set it switched its network sync off (2000[02] Set Network Sync State: FrpgEmkEventIns+0x70
+//    = 0 (PTDE +0x50), checked by the sender 0x7CA5D0 (PTDE 0xBC42D0)): the game then never tells the other players
+//    about that run. The Hellkite's 20 s and 60 s timers are such flags (11015305 from event 11015304, 11015315 from
+//    11010852). Sent across, the timer of the host's game, far away at Firelink, started the guest's dragon on the
+//    bridge (2026-10-13 test);
+//  * or the event belongs to a map our player is not in: that game judged "who stands where" from afar.
+//    The host at Firelink and the guest on the bridge sent 11015306 and 11015309 (from 11015303 and 11015308)
+//    back and forth until they were taken out of the sharing (2026-10-13, both tests), and every change made the
+//    dragon's events re-plan its AI.
+// Flags outside the 5000 block are kept shared from all events: boss kills (9, 10, 11) and arrivals
+// (11020001) are set by sync-off events, and a player whose game never saw the kill still needs them.
+int event_map(int id);
+
+namespace {
+bool local_working_flag(int id) {
+    if (!g_cur_event || id < 10000000 || (id / 1000) % 10 != 5) return false;
+    uint32_t sync = 1, event_id = 0;
+    if (!read32(g_cur_event + kEventSync, &sync) || !read32(g_cur_event + kEventId, &event_id)) return false;
+    const char* why = nullptr;
+    if ((sync & 0xFF) == 0) {
+        why = "does not sync its runs";
+    } else {
+        const int map = event_map(static_cast<int>(event_id));
+        const int here = game::map_id();
+        if (map != -1 && here != -1 && (static_cast<uint32_t>(here) & 0xFFFF0000) != static_cast<uint32_t>(map)) {
+            why = "belongs to a map we are not in";
+        }
+    }
+    if (!why) return false;
+    static std::set<int> logged;
+    if (logged.size() < 40 && logged.insert(id).second) {
+        LOG_INFO("[coop] Flag %d stays in this game (event %d %s)", id, static_cast<int>(event_id), why);
+    }
+    return true;
+}
+
+// A one-time drop's flag (drops.cpp) as it was before the set in progress (-1: not one of them). Its changes reach
+// drops.cpp whoever made them: our own scripts or another player's, applied here.
+int g_drop_old = -1;
+
+// ---------------------------------------------------------------- an NPC's step goes home when it lines up
+// An NPC's story is a range of flags in 1000-1999 with one on: their state (Lautrec 1570-1599, the Firekeeper
+// 1140-1169). A step clears the range and sets the next state (Batch Set Event Flags through the setter, 0x7D0AA5;
+// PTDE 0xBC209D, then Set Event Flag), from a map event or a talk. A guest's own world takes a step its game made in
+// the host's world only when the NPC stood at the same point in both before it: the whole range alike in the two
+// stores. A step that does not line up stays in the host's world, and the guest's quest stays where it was at home;
+// one that does advances it there too, and so does the next while they stay in step. Until 1.4.0 every step went
+// home, back or forward: a veteran guest's Lautrec, long dead at home, could be back at Firelink after a newcomer's
+// Gargoyles. The ranges are those the map scripts' NPC events are started with (start, end, next state), merged where
+// they overlap; a flag in none of them is its block of ten.
+const int16_t kNpcRanges[][2] = {
+    {1000, 1029}, {1030, 1036}, {1060, 1074}, {1090, 1109}, {1110, 1119}, {1120, 1139}, {1140, 1169}, {1170, 1189},
+    {1190, 1209}, {1210, 1219}, {1220, 1229}, {1230, 1239}, {1240, 1249}, {1250, 1259}, {1270, 1279}, {1280, 1289},
+    {1290, 1309}, {1310, 1319}, {1320, 1339}, {1340, 1343}, {1360, 1363}, {1380, 1399}, {1400, 1409}, {1410, 1413},
+    {1420, 1429}, {1430, 1459}, {1460, 1489}, {1490, 1514}, {1540, 1569}, {1570, 1599}, {1600, 1619}, {1620, 1631},
+    {1640, 1649}, {1670, 1678}, {1690, 1693}, {1700, 1709}, {1760, 1769}, {1820, 1839}, {1840, 1859}, {1860, 1869},
+    {1870, 1889}};
+
+// Sub-block 1 of the general block (flags 1000-1999) in a store (+0x28 own, +0x120 visited; PTDE 0x14, 0x90), 0 if
+// unreadable; as general_block (the world state, below) reads it. Remastered's store: group 0's areas pointer at +0,
+// sub-blocks of 0x10 bytes (pointer, size; PTDE 8), as the lookup 0x4F39A0 walks them.
+uintptr_t npc_block(uintptr_t efm, uintptr_t store) {
+    uintptr_t areas = 0, block = 0;
+    uint32_t size = 0;
+    if (!read_ptr(efm + store, &areas) || !areas || !read_ptr(areas + 0x10, &block) || !read32(areas + 0x18, &size) ||
+        size != 128) {
+        return 0;
+    }
+    return block;
+}
+
+// -1: not an NPC's flag, or not a guest's game in the host's world; 1: the NPC stands at the same point at home; 0: not.
+int g_npc_aligned = -1;
+}  // namespace
+
+std::set<uintptr_t> g_unaligned_events;  // map events that made a step that did not line up (not done at home)
+
+namespace {
+int npc_alignment(int id) {
+    if (id < 1000 || id > 1999 || !g_state.guest || g_state.invader || !seamless_rules()) return -1;
+    const uintptr_t efm = game::event_flag_man();
+    uintptr_t active = 0;
+    if (!efm || !read_ptr(efm + kEfmActive, &active) || active != efm + kEfmVisitedStore) return -1;
+    int lo = id / 10 * 10, hi = lo + 9;
+    for (const auto& r : kNpcRanges) {
+        if (id >= r[0] && id <= r[1]) {
+            lo = r[0];
+            hi = r[1];
+            break;
+        }
+    }
+    const uintptr_t own = npc_block(efm, kEfmOwnStore), visited = npc_block(efm, kEfmVisitedStore);
+    if (!own || !visited || own == visited) return -1;
+    for (int f = lo; f <= hi; ++f) {
+        const int idx = f - 1000;
+        uint32_t a = 0, b = 0;
+        if (!read32(own + (idx >> 5) * 4, &a) || !read32(visited + (idx >> 5) * 4, &b)) return -1;
+        const uint32_t mask = 1u << (31 - (idx & 31));  // the getter's bit (0x4F23D0; PTDE 0xD38C40)
+        if ((a & mask) != (b & mask)) return 0;
+    }
+    return 1;
+}
+
+void before_set_flag(int id) {
+    g_old_value = -1;
+    g_drop_old = -1;
+    g_npc_aligned = -1;
+    if (g_flag_quiet) return;
+    if (GetCurrentThreadId() == g_main_thread) g_npc_aligned = npc_alignment(id);
+    if (GetCurrentThreadId() == g_main_thread && drops::watched(id)) g_drop_old = game::flag(id) ? 1 : 0;
+    if (GetCurrentThreadId() != g_main_thread || !g_flag_listener || g_applying_remote) return;
+    if (!seamless_rules() || !shared_flag(id) || local_working_flag(id)) return;
+    g_old_value = game::flag(id) ? 1 : 0;
+}
+
+void after_set_flag(uintptr_t efm, int id, uint32_t value) {
+    if (g_flag_quiet) return;
+    if (!g_applying_remote && GetCurrentThreadId() == g_main_thread) bells::flag_set_here(id, (value & 0xFF) != 0);
+    if (g_drop_old >= 0) {
+        const bool on = (value & 0xFF) != 0;
+        const bool was = g_drop_old == 1;
+        g_drop_old = -1;
+        if (on != was) drops::flag_changed(id, on);
+    }
+    if (!seamless_rules() || !efm) return;
+    const bool on = (value & 0xFF) != 0;
+    if (g_old_value >= 0 && g_old_value != (on ? 1 : 0) && GetCurrentThreadId() == g_main_thread) {
+        g_old_value = -1;
+        note_flag_change(id);
+        if (!g_contested.count(id)) g_flag_listener(id, on);
+    }
+    // D57: 4047 ("leaving in progress") is not taken home either: Remastered's Gwyndolin and Four Kings events raise it
+    // in the host's world (note_leaving_flag), and in our own world it would skip the game's leave handling.
+    if (!g_state.guest || host_disaster_flag(id) || id == kFlagLeaving) return;
+    // Home keeps what our own game did in the host's world: our map events (also on a run another player's game
+    // started in a map we were in), our talks, our pickups. A change another player's game made and only sent us
+    // (applied here, apply_remote_flag) stays in the host's world, but a boss's defeat: a boss that dies while we are
+    // in the world is dead for us too, wherever we stood (its souls and items come as well: world.cpp, drops.cpp).
+    // Until 1.4.0 every change of the session went home, and with it what our game merely heard of: angeline's own
+    // world took Lautrec's murder of the Firekeeper from damn_vix's on 2026-11-02, zofrea1's from 6700k's.
+    // Since 2026-11-25 (the user's rule) all world progress witnessed in the session goes home: bosses, the named world
+    // events and a map's world flags (world::goes_home_witnessed: not the endgame, the NPCs' questlines or event state).
+    // An invader takes none of the invaded world's progress home but a boss's defeat, as before.
+    // An NPC's step another player's game made goes home when the NPC stood on the same step at home as in the host's
+    // world (npc_alignment 1, the user's choice 2026-11-25: as a step our own game makes); one that does not line up
+    // stays in the host's world, as before.
+    if (g_applying_remote) {
+        const bool boss = world::boss_defeat_flag(id);
+        const bool npc_step = id >= 1000 && id <= 1999 && g_npc_aligned == 1;
+        if (!boss && (g_state.invader || !(world::goes_home_witnessed(id) || npc_step))) return;
+    }
+    // An NPC's step that does not line up with their state at home (npc_alignment): not an NPC's death or another
+    // named world event, which go home whatever the NPC's state there (the death clears the NPC's other states).
+    if (g_npc_aligned == 0 && !world::world_event_flag(id) && !world::npc_death_flag(id, nullptr, nullptr)) {
+        static int lines = 0;
+        if (++lines <= 40) {
+            LOG_INFO("[coop] Flag %d %s: an NPC's step in the host's world that does not line up with ours at home; "
+                     "not taken home", id, (value & 0xFF) ? "on" : "off");
+        }
+        if (g_cur_event && g_unaligned_events.size() < 4096) g_unaligned_events.insert(g_cur_event);
+        return;
+    }
+    // Nor what our game did while its copy of the host's world was not the host's yet (hold_event_runs): judged on
+    // what we brought, it is neither the host's world's progress nor ours.
+    if (g_hold_runs) return;
+    uintptr_t active = 0;
+    if (!read_ptr(efm + kEfmActive, &active) || active != efm + kEfmVisitedStore) return;
+    {
+        const OwnStoreActive own(efm);
+        int clear_lo = 0, clear_hi = 0;
+        if ((value & 0xFF) && world::world_event_clears(id, &clear_lo, &clear_hi)) {
+            ++g_flag_quiet;
+            for (int f = clear_lo; f <= clear_hi; ++f) {
+                if (f != id) call_set_flag(efm, f, 0);
+            }
+            --g_flag_quiet;
+        }
+        call_set_flag(efm, id, value & 0xFF);
+        if (value & 0xFF) set_home_needs(efm, id);
+    }
+    if (g_cur_event && g_mirroring_events.size() < 4096) g_mirroring_events.insert(g_cur_event);
+    if (const char* name = world::world_event_name(id)) {
+        LOG_INFO("[coop] World event in the host's world (flag %d %s%s): %s in our own world too", id,
+                 (value & 0xFF) ? "on" : "off", g_applying_remote ? ", from another player's game" : "", name);
+    } else if ((value & 0xFF) && world::npc_death_flag(id, nullptr, nullptr)) {
+        LOG_INFO("[coop] An NPC died in the host's world (flag %d%s): dead in our own world too, their other states "
+                 "cleared", id, g_applying_remote ? ", from another player's game" : "");
+    } else if (g_applying_remote && (world::world_progress_flag(id) || (id >= 1000 && id <= 1999))) {
+        static int lines = 0;
+        if (++lines <= 120) {
+            LOG_INFO("[coop] Witnessed in the host's world (flag %d %s, from another player's game%s): in our own world "
+                     "too", id, (value & 0xFF) ? "on" : "off", id < 2000 ? ", an NPC's step on the same step at home" : "");
+        }
+    }
+}
+
+// A world event taken home brings what it stands on there (world::world_event_needs): a flag of the guest's own world
+// it needs that is still off there is set too, and only that (the bosses on the way stay as they are). Called with our
+// own world's store active (efm+0x218 = efm+0x28).
+void set_home_needs(uintptr_t efm, int id) {
+    const world::WorldEventNeed* needs = nullptr;
+    const int n = world::world_event_needs(id, &needs);
+    for (int i = 0; i < n; ++i) {
+        const world::WorldEventNeed& need = needs[i];
+        if (game::flag(need.flag)) continue;
+        // An NPC's step as a need: never over that NPC's death at home (a dead Lautrec stays dead).
+        int dead_lo = 0, dead_hi = 0;
+        bool dead_here = false;
+        for (int f = need.clear_lo; need.clear_lo && f <= need.clear_hi && !dead_here; ++f) {
+            dead_here = world::npc_death_flag(f, &dead_lo, &dead_hi) && game::flag(f);
+        }
+        if (dead_here) {
+            LOG_INFO("[coop] Flag %d taken home would need %d there, but that NPC is dead in our own world: left as it is",
+                     id, need.flag);
+            continue;
+        }
+        ++g_flag_quiet;
+        for (int f = need.clear_lo; need.clear_lo && f <= need.clear_hi; ++f) {
+            if (f != need.flag) call_set_flag(efm, f, 0);
+        }
+        call_set_flag(efm, need.flag, 1);
+        --g_flag_quiet;
+        const char* what = world::world_event_name(id);
+        LOG_INFO("[coop] Flag %d (%s) taken home needs %d there: set in our own world too%s", id, what ? what : "world",
+                 need.flag, need.clear_lo ? " (that NPC's other states cleared)" : "");
+    }
+}
+
+uintptr_t hk_set_flag(uintptr_t efm, int id, uint8_t value, uint8_t create) {
+    before_set_flag(id);
+    const uintptr_t done = reinterpret_cast<SetFlagFn>(g_set_flag_orig)(efm, id, value, create);
+    note_leaving_flag(id, value != 0, cur_event_id());
+    after_set_flag(efm, id, value);
+    return done;
+}
+}  // namespace
+
+bool install_set_flag() {
+    // mov [rsp+8],rbx ; push rdi ; sub rsp,20h ; cmp byte ptr [rcx+224h],0
+    static const uint8_t k[17] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC,
+                                  0x20, 0x80, 0xB9, 0x24, 0x02, 0x00, 0x00, 0x00};
+    g_set_flag_orig = detour(kSetFlag, k, sizeof(k), reinterpret_cast<void*>(&hk_set_flag));
+    return hooked(g_set_flag_orig != nullptr, kSetFlag);
+}
+
+// ================================================================ not ported yet
+// PTDE rules.cpp lines 1445-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
+// initial values. Each moves up as its section is ported.
+
 uint8_t g_strict = 1;
 volatile LONG g_own_read_thread = 0;
 uint32_t g_npc_people = 0;
@@ -1099,6 +1653,23 @@ bool is_remote_player(uintptr_t) { return false; }
 void apply_teams() {}
 const int kDisasterFlags[16] = {11000050, 11010050, 11100050, 11200050, 11210080, 11300050, 11310060, 11325090,
                                 11400080, 11410050, 11500050, 11510050, 11600050, 11700050, 11800050, 11815090};
+namespace {
+bool disaster_flag(int id) {
+    return std::find(std::begin(kDisasterFlags), std::end(kDisasterFlags), id) != std::end(kDisasterFlags);
+}
+constexpr int kDisasterEndFlags[] = {11005085, 11015075, 11105075, 11205085, 11215095, 11305069, 11315045,
+                                     11405095, 11415095, 11505095, 11515045, 11605095, 11705085, 11805095};
+}  // namespace
+bool host_disaster_flag(int id) {
+    return disaster_flag(id) || id == kDisasterEnd || id == 5000 || id == 5001 ||
+           std::find(std::begin(kDisasterEndFlags), std::end(kDisasterEndFlags), id) != std::end(kDisasterEndFlags);
+}
+// The map of a map event: ids 1AABxxxx are area AA, block B (11015302: m10_01, 0A010000). -1 for common events.
+int event_map(int id) {
+    if (id < 10000000 || id >= 20000000) return -1;
+    return ((id / 100000) % 100) << 24 | ((id / 10000) % 10) << 16;
+}
+void lift_step(uintptr_t) {}
 const int kDisasterEndMaps[14] = {0x0A000000, 0x0A010000, 0x0B000000, 0x0C000000, 0x0C010000,
                                   0x0D000000, 0x0D010000, 0x0E000000, 0x0E010000, 0x0F000000,
                                   0x0F010000, 0x10000000, 0x11000000, 0x12000000};
@@ -1132,7 +1703,13 @@ int install_first_half() {
     failed += install_one("death area choice", install_choose_warp_map());
     failed += install_one("guest placement", install_place_choice());
     failed += install_one("arrival chr type", install_arrival());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 945-4078 are not ported to Remastered yet (their hooks are not in)");
+    failed += install_one("LuaCallStart filter", install_lua_call_start());
+    failed += install_one("LockSession", install_lock_session());
+    failed += install_one("event flag dual write", install_set_flag());
+    failed += install_one("map event working flags stay local", install_event_step());
+    failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
+    failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
+    LOG_INFO("[coop] Rules, first half: PTDE lines 1445-4078 are not ported to Remastered yet (their hooks are not in)");
     return failed;
 }
 

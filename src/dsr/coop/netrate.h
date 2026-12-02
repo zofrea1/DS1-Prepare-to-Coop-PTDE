@@ -51,8 +51,16 @@ struct CopyStats {
     int tail_ms = 0;     // a player's late tail now (the latest an update came lately, decaying)
 };
 bool copy_stats(uintptr_t manip, CopyStats* out);
+// Another player's character: every update its game took since the last call (which resets it), standing or moving.
+// copy_stats' updates count only those it moved to (one where it already stands skips the jump test). -1 when the
+// manipulator has no sample.
+int taken_updates(uintptr_t manip);
 // Seconds since a copy's network manipulator last took an update, -1 when it has taken none we know of.
 double since_update(uintptr_t manip);
+// Another player's character was made here again (they are back in the world after their load, or joined): the states
+// of the enemies we move go out once more over the next frames (packet type 0x21), so that their game's new copies
+// leave the starting animation their map gives them. Only what the game sends anyway when a state changes.
+void resend_enemy_states();
 // Every frame on the game thread: send `rate` updates a second (kVanilla .. kMax), and receive as that rate wants.
 void tick(int rate);
 

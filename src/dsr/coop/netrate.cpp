@@ -89,6 +89,7 @@ constexpr float kVanillaHandout = 3.0f, kVanillaReport = 5.0f, kSessionHandout =
 // facing, both animation layers with their time, HP), so nothing else is lost.
 constexpr uintptr_t kPopCall = 0x395457;  // PTDE 0x00E1F989
 constexpr uintptr_t kPop = 0x504510;      // PTDE 0x00D30140
+constexpr uintptr_t kSample = 0x270;      // the manipulator's sample, which the pop fills; PTDE 0x254
 constexpr uintptr_t kPlayerGap = 0x2DC;   // PTDE 0x2BC
 constexpr uintptr_t kEnemyGapAt = 0x288;  // as on PTDE
 
@@ -460,12 +461,45 @@ void hk_enemy_gait(Regs& r) {
     jump_rva(r, kEnemyGait + sizeof(kEnemyGaitCode));
 }
 
+// Every update the pop gave a player's sample, standing or moving (taken_updates; PTDE's note_taken). The decode reaches
+// the jump test, where note_update counts, only for an update the character has to move to, so a player standing
+// still read "0.0 updates a second" while 60 came (2026-12-02, xplay10, both games). Kept by sample address; a slot is
+// freed when a read finds it empty, or taken over when all are in use.
+struct Taken {
+    uintptr_t sample = 0;
+    uint32_t count = 0;
+};
+constexpr int kTakenSlots = 128;
+Taken g_taken[kTakenSlots];
+
+Taken* taken_slot(uintptr_t sample, bool make) {
+    const uint32_t h = static_cast<uint32_t>(sample >> 4) * 2654435761u;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == sample) return &t;
+    }
+    if (!make) return nullptr;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == 0) return &t;
+    }
+    return &g_taken[h % kTakenSlots];
+}
+
+void note_taken(uintptr_t sample) {
+    if (!sample) return;
+    Taken* t = taken_slot(sample, true);
+    if (t->sample != sample) *t = Taken{sample, 0};
+    ++t->count;
+}
+
 // The sample (rcx) takes an update; true when one was taken. With g_drain, every waiting update is taken and the last
 // one stays (PTDE pop_newest).
 bool pop_newest(uintptr_t sample) {
     bool any = false;
     while (g_pop(sample)) {
         any = true;
+        note_taken(sample);
         if (!g_drain) break;
     }
     return any;
@@ -529,7 +563,95 @@ void set_receiving(bool on) {
 // without it a faster rate makes the copies jump from update to update (PTDE's 2026-10-25 reports).
 bool receive_ready() { return g_newest && g_cover && g_snap; }
 
+// ---------------------------------------------------------------- enemy states sent again
+// PTDE's resend_enemy_states (see there for the why: xplay10, the PTDE host's copy of an enemy this game had woken sat
+// in its starting animation after the host's death reload). The same records: the AI's update (ComManipulator slot
+// 0x58, 0x3927A0; PTDE vt+0x24, 0xE240A0) compares the two layers' states (0x3853C0) with the record that 0x3724E0
+// finds and, if they differ, writes it and marks it (0x372520 -> 0x353410, PTDE 0xE562D0) for the sender (0x353010,
+// PTDE 0xE56AB0); a copy takes the record as PTDE's does. The receiver (0x3531C0) takes 0x300 bytes, 64 records.
+constexpr uintptr_t kMarkState = 0x372520;   // (WorldChrMan, net handle): flags |= 8, onto the list +0x770
+constexpr uintptr_t kPageChrs = 8;           // PTDE 4: {u32 count, +8 entries of 0x38: +0 the character}
+constexpr uintptr_t kPageCount = 0x10;       // PTDE 8
+constexpr uintptr_t kPageRecords = 0x28;     // PTDE 0x14: 8 bytes each, layer 1's state, layer 0's
+constexpr uintptr_t kChrMoving = 0x70;       // PTDE 0x2C
+constexpr uintptr_t kChrOwnAi = 0x570;       // PTDE 0x410
+constexpr int kResendBatch = 32;
+bool g_resend = false;
+uintptr_t g_resend_table = 0;  // the table the walk began in (a load makes another)
+uint32_t g_resend_page = 0, g_resend_index = 0;
+int g_resent = 0;
+
+bool mark_state(uintptr_t wcm, uint32_t handle) {
+    using MarkFn = void (*)(uintptr_t wcm, uint32_t handle);
+    __try {
+        reinterpret_cast<MarkFn>(va(kMarkState))(wcm, handle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// One frame of the walk: true when it is through (or cannot go on).
+bool resend_walk(uintptr_t wcm, uintptr_t table) {
+    int marked = 0;
+    __try {
+        const uint32_t pages = *ptr<uint32_t>(table + 8);
+        for (; g_resend_page < pages && g_resend_page < 0x20; ++g_resend_page, g_resend_index = 0) {
+            const uintptr_t page = *ptr<uintptr_t>(table + 0x10 + g_resend_page * 8);
+            if (!page) continue;
+            const uint32_t n = *ptr<uint32_t>(page + kPageCount);
+            const uintptr_t chrs = *ptr<uintptr_t>(page + kPageChrs), records = *ptr<uintptr_t>(page + kPageRecords);
+            if (!chrs || !records || n > 0x800) continue;
+            const uint32_t chr_count = *ptr<uint32_t>(chrs);
+            const uintptr_t chr_entries = *ptr<uintptr_t>(chrs + 8);
+            if (!chr_entries) continue;
+            for (; g_resend_index < n && g_resend_index < chr_count; ++g_resend_index) {
+                if (marked >= kResendBatch) return false;  // the rest in the next frames
+                const uintptr_t chr = *ptr<uintptr_t>(chr_entries + g_resend_index * 0x38);
+                if (!chr) continue;
+                const uintptr_t moving = *ptr<uintptr_t>(chr + kChrMoving);
+                if (!moving || moving != *ptr<uintptr_t>(chr + kChrOwnAi)) continue;
+                const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
+                if (rec[0] != game::anim_state(chr, 1) || rec[1] != game::anim_state(chr, 0)) continue;
+                if (mark_state(wcm, g_resend_page << 11 | g_resend_index)) {
+                    ++marked;
+                    ++g_resent;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return true;
+}
+
+void resend_tick() {
+    if (!g_resend) return;
+    uintptr_t wcm = 0, table = 0;
+    if (game::loading() || !read_ptr(va(game::kWorldChrManVar), &wcm) || !wcm || !read_ptr(wcm + kChrTable, &table) ||
+        table != g_resend_table) {
+        g_resend = false;
+        LOG_INFO("[coop] Enemy states sent again: stopped by a load after %d", g_resent);
+        return;
+    }
+    if (!resend_walk(wcm, table)) return;
+    g_resend = false;
+    static int lines = 0;
+    if (++lines <= 100) LOG_INFO("[coop] Enemy states sent again: %d enemies we move", g_resent);
+}
+
 }  // namespace
+
+void resend_enemy_states() {
+    uintptr_t wcm = 0, table = 0;
+    if (game::loading() || !read_ptr(va(game::kWorldChrManVar), &wcm) || !wcm || !read_ptr(wcm + kChrTable, &table) ||
+        !table) {
+        return;
+    }
+    g_resend = true;
+    g_resend_table = table;
+    g_resend_page = g_resend_index = 0;
+    g_resent = 0;
+}
 
 bool install() {
     g_turn = mid_hook(kTurnLoad, kTurnLoadCode, sizeof(kTurnLoadCode), &hk_turn);
@@ -606,6 +728,20 @@ double since_update(uintptr_t manip) {
     return clock_now() - t->last;
 }
 
+int taken_updates(uintptr_t manip) {
+    uintptr_t sample = 0;
+    if (!manip || !read_ptr(manip + kSample, &sample) || !sample) return -1;
+    Taken* t = taken_slot(sample, false);
+    if (!t) return 0;
+    const int n = static_cast<int>(t->count);
+    if (n == 0) {
+        t->sample = 0;  // nothing since the last read: the slot goes back (a freed character's sample stays otherwise)
+    } else {
+        t->count = 0;
+    }
+    return n;
+}
+
 // Every 15 s in a session, when any of our sends came late: how many, the longest gap, and how many after a slow frame.
 void send_report(int rate) {
     static double last = 0;
@@ -633,6 +769,7 @@ void send_report(int rate) {
 }
 
 void tick(int rate) {
+    resend_tick();
     // Our frames, for the jitter estimate (note_update): the length of the last one and a mean of the usual ones.
     const double c = clock_now();
     const double dt = g_frame_clock > 0 ? c - g_frame_clock : 0.0;

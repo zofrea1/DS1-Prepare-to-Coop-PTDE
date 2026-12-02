@@ -514,6 +514,9 @@ int g_separation = 0;
 bool g_anim_log = false;  // animation sync diagnostic lines in the log (session only)
 // Which player each other character in our world belongs to (kept while both exist, see update_remote_players).
 std::map<uintptr_t, uint64_t> g_chr_peer;
+// When the states of the enemies we move go out again (netrate::resend_enemy_states), 0 none due: a second after
+// another player's character is new here (they are back in the world after their load, or joined).
+double g_resend_states_at = 0;
 // The session member record's name (the Steam name, cut to 16 characters) of each player whose character is matched
 // above: what the game writes on their floating health bar (nameplate_for), whatever Steam tells us of the name.
 std::vector<std::pair<std::wstring, uint64_t>> g_member_names;
@@ -5419,6 +5422,10 @@ std::string describe(const CopyLook& c) {
 // The smoothing, and the two things it follows (the jitter, and the late tail: the latest an update came lately),
 // with our round trips to the player over the same 15 s: until the 2026-11-02 test the line came only above 60 ms, and
 // a minute after the Asylum Demon with the smoothing up on a guest's screen and the ping low left nothing in the log.
+// The rate is every update the game took for the character (netrate::taken_updates); the gaps, stalls and smoothing
+// are of those it moved to. Until 2026-12-02 the rate counted only those: a player standing still read "0.0 updates a
+// second" while 60 came, and the line came every 15 s for as long as they stood, with the smoothing left from their
+// last steps (xplay10, both games). A window in which the character never moved is told only when nothing came at all.
 void player_net_watch() {
     static double last = 0;
     static int lines = 0;
@@ -5428,25 +5435,30 @@ void player_net_watch() {
     if (window <= 0) return;
     for (const auto& [chr, id] : g_chr_peer) {
         uintptr_t manip = 0;
+        if (!read_ptr(chr + kChrManipulator, &manip) || !manip) continue;
+        const int taken = netrate::taken_updates(manip);
         netrate::CopyStats st;
-        if (!read_ptr(chr + kChrManipulator, &manip) || !manip || !netrate::copy_stats(manip, &st)) continue;
+        if (!netrate::copy_stats(manip, &st)) continue;
         PeerInfo* p = nullptr;
         for (auto& q : g_peers) p = q.id == id ? &q : p;
         if (!p) continue;
         const int rtt_min = p->rtt_min, rtt_max = p->rtt_max;
         p->rtt_min = p->rtt_max = -1;
         const bool gait_fresh = p->gait >= 0 && now() - p->gait_at < 1.5;
-        const double rate = st.updates / window;
-        const bool uneven = st.stalls >= 8 || st.smoothing_ms > 35 || st.jitter_ms > 15 || st.max_gap_ms > 250 ||
+        const double rate = (taken >= 0 ? taken : st.updates) / window;
+        const double moved = st.updates / window;
+        const bool uneven = (st.updates > 0 ? st.stalls >= 8 || st.smoothing_ms > 35 || st.jitter_ms > 15 ||
+                                                  st.max_gap_ms > 250
+                                            : taken == 0) ||
                             (!gait_fresh && p->gait_at > 0);
         if (!uneven) continue;
         ++lines;
         char rtt[48] = "none answered";
         if (rtt_min > 0) std::snprintf(rtt, sizeof(rtt), "%d to %d ms", rtt_min, rtt_max);
-        LOG_INFO("[coop] %s's character here, last %.0f s: %.1f updates a second (mean gap %d ms, longest %d ms), %d "
-                 "stalls (%d in a slow frame of ours), smoothing %d ms (jitter %d ms, late tail %d ms), round trip %s, "
-                 "gait %d %s", p->name.c_str(), window, rate, st.gap_ms, st.max_gap_ms, st.stalls, st.stalls_slow,
-                 st.smoothing_ms, st.jitter_ms, st.tail_ms, rtt, p->gait,
+        LOG_INFO("[coop] %s's character here, last %.0f s: %.1f updates a second (%.1f moved it: mean gap %d ms, "
+                 "longest %d ms), %d stalls (%d in a slow frame of ours), smoothing %d ms (jitter %d ms, late tail %d "
+                 "ms), round trip %s, gait %d %s", p->name.c_str(), window, rate, moved, st.gap_ms, st.max_gap_ms,
+                 st.stalls, st.stalls_slow, st.smoothing_ms, st.jitter_ms, st.tail_ms, rtt, p->gait,
                  gait_fresh ? "(fresh)" : p->gait_at > 0 ? "(stale: the game's own guess)" : "(never heard)");
     }
 }
@@ -9831,6 +9843,15 @@ void update_remote_players() {
         std::snprintf(line, sizeof(line), "%llX=%s;", static_cast<unsigned long long>(m.chr), m.peer ? m.peer->name.c_str() : "?");
         key += line;
     }
+    // A character new here (party.cpp makes another player's only once they stand in the world after their load, so
+    // their game has made its enemy copies again): those copies sit in their map's starting animations until the
+    // enemies' states change, unless the states of those we move go to them again.
+    for (const auto& [chr, id] : matched) {
+        if (!g_chr_peer.count(chr)) {
+            g_resend_states_at = now() + 1.0;
+            break;
+        }
+    }
     g_chr_peer = matched;
     g_member_names.clear();
     for (const auto& r : members) {
@@ -10542,6 +10563,10 @@ void tick() {
     if (g_step == Step::Hosting || g_step == Step::InWorld) cutscene_tick();
     update_remote_players();
     drop_freed_matches();
+    if (g_resend_states_at > 0 && now() >= g_resend_states_at) {
+        g_resend_states_at = 0;
+        netrate::resend_enemy_states();
+    }
     {
         std::vector<rules::PeerSpot> spots;
         if (g_step == Step::Hosting || g_step == Step::InWorld) {

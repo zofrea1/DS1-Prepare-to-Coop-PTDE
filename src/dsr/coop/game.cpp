@@ -141,10 +141,75 @@ bool chr_position(uintptr_t chr, Vec3* pos) {
     return true;
 }
 
-int play_region() { return -1; }  // PTDE PlayerIns+0x284: not found on Remastered yet
+// Remastered: PlayerIns+0x354 (PTDE +0x284), written by SetFloor (0x326B50, at 0x326CBC; PTDE 0xE6E580) from the
+// floor's part row (0x3E29C0: [row + [row+0x5C]] + 0x38, PTDE 0xDD6720), -2 at 0x326D47 as PTDE.
+int play_region() {
+    const uintptr_t p = player();
+    const int r = p ? field<int>(p, 0x354, -1) : -1;
+    return r >= 0 && r < 1000000 ? r : -1;
+}
 
-bool invasion_point(int, const Vec3&, int, float, float, InvasionPoint*) {
-    return false;  // PTDE WorldPointManImp 0x137D6E8 and its region tables: not found on Remastered yet
+// The loaded maps' MSB regions (WorldPointManImp, [0x137D6E8]), as 0xD6C490 looks one up by entity id: +0x24 the
+// number of id tables, then tables of 0x14 bytes from +0x28 {first id, last id, ?, count, (id, handle) pairs sorted
+// by id} (0xD9C850); a handle is block << 20 | index, and +0x20 holds the blocks (0x1C bytes each), whose map data
+// (+4) leads through +0x18 to the block's regions (+0x24: +8 count + 1, +0xC records) (0xD9C550). A record is the
+// MSB's own: +0x10 position, +0x1C rotation in degrees.
+// Remastered: WorldPointManImp is [0x1C7A4C8] (made at 0x3CE312, ctor 0x432390, PTDE 0xD9C6E0 at 0x47945B; 0x9E0
+// bytes): +0x28 the block count (PTDE +0x1C), +0x30 the blocks (0x38 bytes each, PTDE 0x1C), +0x38 the number of id
+// tables (PTDE +0x24), tables of 0x18 bytes from +0x40 {first id, last id, ?, count +0xC, the pairs' pointer +0x10}
+// (the find 0x432300 via 0x432660, PTDE 0xD9C850). The resolve (0x432670 -> 0x4312B0, PTDE 0xD9C550): the block's map
+// data [+8], its +0x28, the regions' list at +0x40 {+8 count + 1, +0xC offsets from the list, 0 for none}. A record has
+// PTDE's layout (+0x10 position, +0x1C rotation; the lookup by id 0x3CF3D0 and its callers 0x47FF75 ... read them).
+constexpr uintptr_t kWorldPointManVar = 0x1C7A4C8;  // PTDE 0x0137D6E8
+
+uintptr_t region_record(uintptr_t wpm, uint32_t handle) {
+    const uint32_t block = handle >> 20 & 0xFF, index = handle & 0xFFFFF;
+    if (static_cast<int>(handle) < 0 || static_cast<int>(block) >= field<int>(wpm, 0x28, 0)) return 0;
+    const uintptr_t blocks = field<uintptr_t>(wpm, 0x30, 0);
+    const uintptr_t data = field<uintptr_t>(field<uintptr_t>(blocks, 8 + block * 0x38, 0), 0x28, 0);
+    const uintptr_t list = field<uintptr_t>(data, 0x40, 0);
+    const int count = field<int>(list, 8, 0) - 1;
+    if (!list || static_cast<int>(index) >= count) return 0;
+    const int off = field<int>(list, 0xC + index * 4, 0);
+    return off ? list + off : 0;
+}
+
+bool invasion_point(int region, const Vec3& from, int map, float max_dist, float max_rise, InvasionPoint* out) {
+    const uintptr_t wpm = deref(kWorldPointManVar);
+    const int tables = field<int>(wpm, 0x38, 0);
+    if (!wpm || tables <= 0 || tables > 64) return false;
+    // The play region's own point: region 101010 (m10_01, play region 10) -> 1014010.
+    const int wanted = region >= 0 ? (region / 1000) * 10000 + 4000 + region % 1000 : -1;
+    const int our_map = map == -1 ? -1 : static_cast<int>(static_cast<uint32_t>(map) & 0xFFFF0000u);
+    bool found = false;
+    float best = max_dist * max_dist;
+    for (int t = 0; t < tables; ++t) {
+        const uintptr_t table = wpm + 0x40 + t * 0x18;
+        const int count = field<int>(table, 0xC, 0);
+        const uintptr_t pairs = field<uintptr_t>(table, 0x10, 0);
+        for (int i = 0; pairs && i < count && i < 8192; ++i) {
+            const int id = field<int>(pairs, i * 8, -1);
+            if (id < 0 || id % 10000 < 4000 || id % 10000 >= 5000) continue;
+            const uintptr_t rec = region_record(wpm, field<uint32_t>(pairs, i * 8 + 4, 0xFFFFFFFF));
+            if (!rec) continue;
+            const Vec3 pos = field<Vec3>(rec, 0x10, Vec3{0, 0, 0});
+            const float dx = pos.x - from.x, dy = pos.y - from.y, dz = pos.z - from.z;
+            const float d = dx * dx + dz * dz;
+            const int point_map = (id / 100000) << 24 | (id / 10000 % 10) << 16;
+            const bool exact = id == wanted;
+            if (!exact && (d >= best || std::fabs(dy) > max_rise || (our_map != -1 && point_map != our_map))) continue;
+            best = d;
+            out->id = id;
+            out->map = point_map;
+            out->pos = pos;
+            out->angle = field<float>(rec, 0x20, 0.0f) * 3.14159265f / 180.0f;
+            out->exact = exact;
+            out->dist = d + dy * dy;
+            found = true;
+            if (exact) return true;
+        }
+    }
+    return found;
 }
 
 std::vector<uintptr_t> remote_player_chrs() {

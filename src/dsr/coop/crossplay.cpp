@@ -8,6 +8,7 @@
 #include "crossplay.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -71,6 +72,35 @@ const MsbRemap* find_remap(uint32_t map, int kind) {
 // summons, 53 the enemy table message): they pass only while no map with an enemy remap is loaded.
 bool handle_layout_unknown(uint32_t type) {
     return type == 20 || type == 21 || type == 48 || type == 49 || type == 53;
+}
+
+// Type 18, a hit on another member's player (section 3.4, D36). Both games build it from the attacker's hit record
+// (PTDE 0xE519D0, Remastered 0x14035A840 behind Arxan stubs, traced in the unwrapped image) and the same fields sit at
+// the same offsets up to +0x4C: position +0x00, the four damage shorts x factors +0x10, +0x18, the attack param id
+// +0x1C, +0x20, +0x24, eight ids +0x28 (default -1), +0x48. Remastered then has one dword PTDE lacks (+0x4C, its hit
+// record +0x48; its applier 0x142C95788 never reads it), PTDE's +0x4C..+0x67 four bytes later, the flags byte
+// (+0x68 / +0x6C: bit 0, bit 1 = +0x20 holds the hit record's id) and a 16-byte vector at +0x70 that Remastered fills
+// only with flag bit 2 (a hit through a kind-3 object at hit record +0x130; zero otherwise).
+constexpr size_t kHit18Ptde = 0x6C;
+constexpr size_t kHit18Dsr = 0x80;
+constexpr size_t kHit18Same = 0x4C;   // bytes at the same offsets in both
+constexpr size_t kHit18Tail = 0x1C;   // PTDE +0x4C..+0x67 = Remastered +0x50..+0x6B
+
+Frame hit18_to_dsr(const std::vector<uint8_t>& d) {
+    Frame f = make(18, kHit18Dsr);
+    std::memcpy(f.data.data(), d.data(), kHit18Same);
+    wr32(f.data, kHit18Same, 0xFFFFFFFFu);  // unread by Remastered's applier; its default for the ids beside it
+    std::memcpy(f.data.data() + 0x50, d.data() + kHit18Same, kHit18Tail);
+    f.data[0x6C] = d[0x68] & 3;            // bit 2 clear and +0x70 zero: what Remastered sends for such a hit
+    return f;
+}
+
+Frame hit18_to_ptde(const std::vector<uint8_t>& d) {
+    Frame f = make(18, kHit18Ptde);
+    std::memcpy(f.data.data(), d.data(), kHit18Same);
+    std::memcpy(f.data.data() + kHit18Same, d.data() + 0x50, kHit18Tail);
+    f.data[0x68] = d[0x6C] & 3;  // the +0x70 vector has no PTDE field: PTDE's own direction rule applies
+    return f;
 }
 
 constexpr uint32_t kMaxCanonical = 0x7F8;  // payload: size + 8 <= 0x800 in both games
@@ -458,7 +488,9 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     case 36:
         return drop(why, "no Remastered reader (section 3.11)");
     case 18:
-        return drop(why, "type 18 layout not captured yet (D36)");
+        if (d.size() != kHit18Ptde) return drop(why, "type 18 size");
+        f = hit18_to_dsr(d);
+        break;
     case 34: {  // SpEffect on a character: 12 bytes -> 8 (section 3.5), or 76 for the sender's own player
         if (d.size() != 12) return drop(why, "type 34 size");
         const uint32_t d0 = rd32(d, 0), id = rd32(d, 4) & 0x1FFFF, time = rd32(d, 8) & 0x3FFFFFFF;
@@ -532,7 +564,9 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     }
     out.frames.push_back(std::move(f));
     // A PTDE host never sends 68; a Remastered joiner may wait for it: an empty one right after the host's 5, the
-    // native order (section 4.1).
+    // native order (section 4.1). 68 is the host's play-session id (GameDataMan+0xC0, "%04d%02d%02d%02d%02d%02d%010d",
+    // 0x1407F8600) that only Remastered's play log reads (0x140124040); empty is the value a game has before any host
+    // set one (0x1407F81E0 clears it on leaving), and 0x1401823F0 accepts it.
     if (in.type == 5 && peer.host && !peer.sent_68) {
         out.frames.push_back(make(68, 0x19));
         peer.sent_68 = true;
@@ -576,7 +610,9 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     case 36:
         return drop(why, "no Remastered sender (section 3.11)");
     case 18:
-        return drop(why, "type 18 layout not captured yet (D36)");
+        if (d.size() != kHit18Dsr) return drop(why, "type 18 size");
+        f = hit18_to_ptde(d);
+        break;
     case 34: {  // 8 -> 12
         if (d.size() != 8) return drop(why, "type 34 size");
         uint64_t v = 0;
@@ -891,6 +927,15 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
     const Local local = local_values();
     Frame in;
     if (!parse(frame, size, &in)) {
+        // Runtime check (D70): the game's kind-0 body is one [type][size][payload] frame (crossplay-design 2).
+        static int told = 0;
+        if (told < 3) {
+            ++told;
+            char hex[3 * 24 + 1] = {};
+            for (uint32_t i = 0; i < size && i < 24; ++i) std::snprintf(hex + i * 3, 4, "%02X ", frame[i]);
+            LOG_INFO("[coop] Cross-play: a game frame for %016llx is not [type][size][payload] (%u bytes): %s",
+                     static_cast<unsigned long long>(to), size, hex);
+        }
         note_drop(true, 0, "malformed game frame");
         return true;
     }

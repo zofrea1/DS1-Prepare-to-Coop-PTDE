@@ -321,6 +321,33 @@ void test_sp_list() {
               u32(o2.frames[1], 4) == ((200u << 15) | 7), "types 58/59: Remastered-only entry left out, count 2");
 }
 
+void test_type18() {
+    Run r;
+    Frame p = frame(18, 0x6C);
+    p.data[0x68] = 0xFF;
+    Out o;
+    check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x80,
+          "type 18 PTDE 0x6C -> Remastered 0x80");
+    const Frame& d = o.frames[0];
+    check(std::memcmp(d.data.data(), p.data.data(), 0x4C) == 0, "type 18 +0x00..+0x4B copied in place");
+    check(u32(d, 0x4C) == 0xFFFFFFFFu, "type 18 Remastered-only +0x4C = -1");
+    check(std::memcmp(d.data.data() + 0x50, p.data.data() + 0x4C, 0x1C) == 0, "type 18 PTDE +0x4C..+0x67 -> +0x50");
+    check(d.data[0x6C] == 3, "type 18 flags: bits 0-1 kept, bit 2 clear");
+    bool zero = true;
+    for (size_t i = 0x70; i < 0x80; ++i) zero = zero && d.data[i] == 0;
+    check(zero, "type 18 +0x70 vector zero");
+    Frame q = frame(18, 0x80);
+    q.data[0x6C] = 0x07;
+    Out b;
+    check(r.to_ptde(q, b) == Verdict::Ok && b.frames[0].data.size() == 0x6C &&
+              std::memcmp(b.frames[0].data.data(), q.data.data(), 0x4C) == 0 &&
+              std::memcmp(b.frames[0].data.data() + 0x4C, q.data.data() + 0x50, 0x1C) == 0 &&
+              b.frames[0].data[0x68] == 3,
+          "type 18 Remastered 0x80 -> PTDE 0x6C (+0x4C and the vector left out)");
+    Out c;
+    check(r.to_dsr(frame(18, 0x70), c) == Verdict::Drop, "type 18 wrong size dropped");
+}
+
 void test_misc() {
     Run r;
     r.peer.host = true;
@@ -333,10 +360,10 @@ void test_misc() {
     check(r.to_ptde(frame(75, 1), q) == Verdict::Ok && q.frames.empty() && q.replies.size() == 1 &&
               q.replies[0].type == 74 && q.replies[0].data.size() == 8 && u32(q.replies[0], 0) == 0,
           "type 75 to a PTDE member answered here with 74 {0}");
-    for (uint32_t t : {13u, 18u, 32u, 36u}) {
+    for (uint32_t t : {13u, 32u, 36u}) {
         Out a, b;
         check(r.to_dsr(frame(t, 4), a) == Verdict::Drop && r.to_ptde(frame(t, 4), b) == Verdict::Drop,
-              "types 13/18/32/36 dropped both ways");
+              "types 13/32/36 dropped both ways");
     }
     for (uint32_t t : {60u, 64u, 66u, 69u, 73u}) {
         Out a;
@@ -374,6 +401,7 @@ int main() {
     test_type40_41();
     test_type42();
     test_sp_list();
+    test_type18();
     test_misc();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

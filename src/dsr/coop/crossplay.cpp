@@ -811,6 +811,7 @@ std::vector<DropCount> drop_counts() {
 #include <windows.h>
 
 #include <deque>
+#include <set>
 
 namespace coop::crossplay {
 
@@ -829,6 +830,17 @@ constexpr size_t kMaxQueued = 4096;
 Translator g_xlate;
 ULONGLONG g_last_report = 0;
 uint64_t g_reported_total = 0;
+// The join's own types (5 player number, 14 INFE block, 23 warp target, 51, 68): logged once per peer and direction,
+// with what became of them, for the join's runs (xplay6 stalled at the guest's step 2 with nothing to show which came).
+std::set<std::pair<uint64_t, uint32_t>> g_join_told;  // (peer, type | 0x100 toward PTDE)
+
+bool join_type(uint32_t type) { return type == 5 || type == 14 || type == 23 || type == 51 || type == 68; }
+
+void tell_join(uint64_t peer, uint32_t type, bool to_ptde, size_t size, const char* what) {
+    if (!join_type(type) || !g_join_told.insert({peer, type | (to_ptde ? 0x100u : 0u)}).second) return;
+    LOG_INFO("[coop] Cross-play: type %u (%zu bytes) %s PTDE %016llx: %s", type, size, to_ptde ? "to" : "from",
+             static_cast<unsigned long long>(peer), what);
+}
 
 // PlayerGameData (GameDataMan+0x10) fields for the Remastered-only parts of type 6 and for type 76 (section 3.2).
 constexpr uintptr_t kPgdNumber = 0x10;   // PTDE 0x8
@@ -902,6 +914,7 @@ void peer_gone(uint64_t peer) {
     std::lock_guard<std::mutex> lock(g_lock);
     g_peers.erase(peer);
     if (g_ptde_host == peer) g_ptde_host = 0;
+    for (auto it = g_join_told.begin(); it != g_join_told.end();) it = it->first == peer ? g_join_told.erase(it) : ++it;
     for (auto it = g_in.begin(); it != g_in.end();) it = it->from == peer ? g_in.erase(it) : it + 1;
 }
 
@@ -985,8 +998,10 @@ void drain_to_game(const std::function<void(uint64_t from, const uint8_t* frame,
             const char* why = nullptr;
             if (g_xlate.to_dsr(in, it->second, local, out, &why) == Verdict::Drop) {
                 note_drop(false, in.type, why);
+                tell_join(p.from, in.type, false, in.data.size(), why ? why : "dropped");
                 continue;
             }
+            tell_join(p.from, in.type, false, in.data.size(), "to our game");
             for (const Frame& f : out.replies) ready.emplace_back(p.from, pack(f));
             for (const Frame& f : out.frames) ready.emplace_back(p.from, pack(f));
         }
@@ -1025,8 +1040,10 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
         const char* why = nullptr;
         if (g_xlate.to_ptde(in, it->second, local, out, &why) == Verdict::Drop) {
             note_drop(true, in.type, why);
+            tell_join(to, in.type, true, in.data.size(), why ? why : "dropped");
             return true;
         }
+        tell_join(to, in.type, true, in.data.size(), "sent");
         for (const Frame& f : out.frames) sends.push_back(pack(f));
         for (const Frame& f : out.replies) replies.push_back(pack(f));
     }

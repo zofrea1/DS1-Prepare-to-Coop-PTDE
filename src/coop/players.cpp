@@ -1137,6 +1137,11 @@ void want_bars(int extra) {
 }
 
 void tick() {
+    // The bars' characters (bar_list, kept for bar_chr between the filler's runs) are freed by a load: none is handed
+    // out until the filler lists them again. After a death reload the filler had not run for 1.5 s, and the floating
+    // bar's Chameleon check (session.cpp bar_answer) read the freed characters' effects: first-chance faults in
+    // world.cpp find_effect, caught (2026-12-02 Remastered test, host and guest; the same code on both games).
+    if (game::loading()) g_bar_count = 0;
     if (g_ok && game::session_state() != 0) {
         const uint32_t free_bytes = net_heap_free();
         if (free_bytes && free_bytes < g_net_free_min) g_net_free_min = free_bytes;

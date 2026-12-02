@@ -7488,8 +7488,8 @@ bool install_extras() {
 }
 
 // One NetExtra for `to`.
-void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint32_t seq, uint8_t hops, const uint8_t* data,
-                size_t size) {
+void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint8_t game, uint32_t seq, uint8_t hops,
+                const uint8_t* data, size_t size) {
     std::vector<uint8_t> buf(sizeof(NetExtraMsg) + size);
     NetExtraMsg m{};
     fill_header(&m, static_cast<MsgType>(kNetExtra));
@@ -7499,6 +7499,7 @@ void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint32_t
     m.origin = origin;
     m.seq = seq;
     m.hops = hops;
+    m.game = game;
     std::memcpy(buf.data(), &m, sizeof(m));
     if (size) std::memcpy(buf.data() + sizeof(m), data, size);
     steam::send(to, buf.data(), static_cast<uint32_t>(buf.size()), true);
@@ -7517,6 +7518,7 @@ SRWLOCK g_link_lock = SRWLOCK_INIT;
 std::vector<uint64_t> g_links_out;             // under g_link_lock: the hosts we chose
 std::set<uint64_t> g_links_in;                 // under g_link_lock: the hosts that chose us (accepted)
 std::map<uint64_t, std::string> g_link_names;  // under g_link_lock: owner -> its lobby's links, last search
+std::map<uint64_t, uint8_t> g_link_game;       // under g_link_lock: owner -> its Game (its lobby's edition)
 double g_link_picked = -1e9;
 int g_link_gen = 0;
 
@@ -7593,6 +7595,7 @@ void pick_links() {
         g_links_out.clear();
         g_links_in.clear();
         g_link_names.clear();
+        g_link_game.clear();
         ReleaseSRWLockExclusive(&g_link_lock);
         if (had) LOG_INFO("[coop] Online extras: our links with other worlds end (we no longer host)");
         g_link_picked = -1e9;
@@ -7606,13 +7609,16 @@ void pick_links() {
         if (gen != g_link_gen || !hosting()) return;
         const uint64_t me = steam::self();
         std::map<uint64_t, std::string> names;
+        std::map<uint64_t, uint8_t> games;
         std::vector<uint64_t> candidates;
         for (uint64_t l : found) {
             const uint64_t owner = steam::lobby_owner(l);
             if (l == g_lobby || !owner || owner == me || !same_version(lobby_version(l))) continue;
             const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
-            if (links.empty()) continue;  // a build that takes no links
+            if (links.empty()) continue;  // a build that takes no links (a PTDE one: no carrier for them, D77)
             names[owner] = links;
+            const bool ptde = steam::lobby_data(l, kLobbyKeyEdition) == kEditionPtde;
+            games[owner] = static_cast<uint8_t>(ptde ? kGamePtde : kGameRemastered);
             if (!in_route(owner)) candidates.push_back(owner);
         }
         static std::mt19937_64 rng(static_cast<uint64_t>(GetTickCount64()) ^ me);
@@ -7637,6 +7643,7 @@ void pick_links() {
             it = n != names.end() && names_us(n->second) ? std::next(it) : g_links_in.erase(it);
         }
         g_link_names = std::move(names);
+        g_link_game = std::move(games);
         const size_t in = g_links_in.size();
         ReleaseSRWLockExclusive(&g_link_lock);
         if (changed) {
@@ -7649,7 +7656,12 @@ void pick_links() {
 
 uint8_t game_of_peer(uint64_t id) {
     const auto it = g_peer_game.find(id);
-    return it == g_peer_game.end() ? static_cast<uint8_t>(kGameRemastered) : it->second;
+    if (it != g_peer_game.end()) return it->second;
+    AcquireSRWLockShared(&g_link_lock);
+    const auto l = g_link_game.find(id);
+    const uint8_t game = l == g_link_game.end() ? static_cast<uint8_t>(kGameRemastered) : l->second;
+    ReleaseSRWLockShared(&g_link_lock);
+    return game;
 }
 
 bool extra_seen(uint64_t origin, uint32_t seq) {
@@ -7662,12 +7674,16 @@ bool extra_seen(uint64_t origin, uint32_t seq) {
     return false;
 }
 
-// An event to every linked game but `except`, its id in each game's numbering.
-void spread_event(int32_t id, uint64_t origin, uint32_t seq, uint8_t hops, uint64_t except) {
+// An event to every linked game but `except`, its id in each game's numbering. A PTDE game's own event already went
+// over PTDE's node network: it goes to Remastered games only (D77).
+void spread_event(int32_t id, uint64_t origin, uint8_t game, uint32_t seq, uint8_t hops, uint64_t except) {
     for (uint64_t to : linked_nodes()) {
         if (to == except || to == origin) continue;
-        const int32_t sent = game_of_peer(to) == kGameRemastered ? id : bells::canonical_id(id);
-        send_extra(to, kDbEventMeddle, kPtdeKindEvent, origin, seq, hops, reinterpret_cast<const uint8_t*>(&sent), 4);
+        const bool ptde = game_of_peer(to) != kGameRemastered;
+        if (ptde && game != kGameRemastered) continue;
+        const int32_t sent = ptde ? bells::canonical_id(id) : id;
+        send_extra(to, kDbEventMeddle, kPtdeKindEvent, origin, game, seq, hops, reinterpret_cast<const uint8_t*>(&sent),
+                   4);
     }
 }
 
@@ -7675,7 +7691,8 @@ void spread_raw(uint8_t db, uint8_t relay_kind, const std::vector<uint8_t>& byte
                 uint8_t hops, uint64_t except) {
     for (uint64_t to : linked_nodes()) {
         if (to == except || to == origin || game_of_peer(to) != kGameRemastered) continue;
-        send_extra(to, db, static_cast<uint8_t>(relay_kind | kExtraRaw), origin, seq, hops, bytes.data(), bytes.size());
+        send_extra(to, db, static_cast<uint8_t>(relay_kind | kExtraRaw), origin, kGameRemastered, seq, hops,
+                   bytes.data(), bytes.size());
     }
 }
 
@@ -7697,7 +7714,7 @@ void carry_extras() {
             int32_t id = 0;
             std::memcpy(&id, payload, 4);
             netlog::extra(true, kDbEventMeddle, kPtdeKindEvent, reinterpret_cast<const uint8_t*>(&id), 4, 0);
-            spread_event(id, me, seq, 2, 0);
+            spread_event(id, me, kGameRemastered, seq, 2, 0);
         } else if (kind == kRelayVagrant && size >= vagrants::kDataSize) {
             std::vector<uint8_t> ptde(vagrants::kPtdeDataSize);
             vagrants::to_ptde(payload, ptde.data());
@@ -7720,8 +7737,8 @@ void carry_extras() {
     if (links.empty()) return;
     while (!g_vagrants_held.empty()) {
         const uint64_t to = links[g_vagrant_next++ % links.size()];
-        send_extra(to, kDbItemVagrant, kPtdeKindVagrant, me, ++g_extra_seq, 0, g_vagrants_held.front().data(),
-                   g_vagrants_held.front().size());
+        send_extra(to, kDbItemVagrant, kPtdeKindVagrant, me, kGameRemastered, ++g_extra_seq, 0,
+                   g_vagrants_held.front().data(), g_vagrants_held.front().size());
         LOG_INFO("[coop] Online extras: a vagrant went to %s", steam::persona(to).c_str());
         g_vagrants_held.pop_front();
     }
@@ -7752,7 +7769,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
         int32_t id = 0;
         std::memcpy(&id, body, 4);  // netlog::extra rang the bells (bells::received)
-        if (m.hops > 0) spread_event(id, m.origin, m.seq, static_cast<uint8_t>(m.hops - 1), from);
+        if (m.hops > 0) spread_event(id, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
     } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= vagrants::kPtdeDataSize) {
         if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
                                                 steam::persona(from).c_str());

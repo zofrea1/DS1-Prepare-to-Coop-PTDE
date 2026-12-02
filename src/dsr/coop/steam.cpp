@@ -13,7 +13,8 @@
 //   the game's SteamAPI_Init (install_early runs in dearxan's callback, before the game's CRT init).
 // - x64: one calling convention; the vtable hooks take `this` first (no PTDE `__fastcall` edx slot).
 // - SteamPauseGuard is the co-op's own on Remastered (steamguard.h, D52), started here once Steam is ready.
-// - GameNetLog: the DLNR log function (PTDE 0x707470) is not found on Remastered yet: the key only logs that.
+// - GameNetLog: Remastered was built without the game's own network log (PTDE 0x707470; neither the function nor
+//   its format strings are in the image): the key only logs that.
 // - Remastered has no node network (its ghosts, messages and bloodstains came from FromSoftware's server), so the
 //   game makes no lobby search of its own; the search hooks and LinkUnmoddedGames are kept for the PTDE shape and
 //   act only if it ever does. The game's session lobby (SteamSessionLight's CreateLobby/JoinLobby) still goes through

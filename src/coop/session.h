@@ -121,6 +121,10 @@ void set_test_look(int look);
 bool alone_in_open_world();
 // A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).
 void gravelord_invitation();
+// D77: a vagrant the game's network tick hands to a linked game (vagrants.cpp; `data` its 32 bytes, `linked` the
+// games the game could pass it to): true when it goes to a Remastered game instead (one in as many as they are among
+// all; never without Remastered games), and the game's own send is skipped.
+bool take_vagrant(uint32_t data, int linked);
 // Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);

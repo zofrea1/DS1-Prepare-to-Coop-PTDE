@@ -5,6 +5,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "session.h"
 
 #include <windows.h>
 
@@ -93,6 +94,8 @@ int g_sent_lines = 0;
 
 void __stdcall hk_send(uint32_t target, uint32_t data) {
     InterlockedIncrement(&g_sent);
+    // D77: with Remastered games about, one in as many as they are goes to one of them instead (session.cpp).
+    if (session::take_vagrant(data, targets())) return;
     uint32_t map = 0, bits = 0;
     if (g_s.log && g_sent_lines < 200 && data && read32(data + 0x10, &map) && read32(data + 0x1C, &bits)) {
         ++g_sent_lines;
@@ -948,6 +951,14 @@ int held() {
 }
 
 int targets() { return (std::max)(each(db(), 0x10, [](uint32_t) {}), 0); }
+
+bool received(const uint8_t* data) {
+    const uint32_t d = db();
+    if (!d || !data) return false;
+    uint32_t copy[8];
+    std::memcpy(copy, data, sizeof(copy));
+    return call_add(d, copy) != 0;
+}
 
 void install(const Settings& s) {
     g_s = s;

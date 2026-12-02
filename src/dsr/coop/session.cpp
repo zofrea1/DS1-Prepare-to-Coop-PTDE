@@ -1256,6 +1256,9 @@ constexpr uintptr_t kChrFlags2 = 0x524;       // PTDE 0x3C4
 constexpr uintptr_t kPgdChrType = 0xA4;       // PTDE 0x9C
 constexpr uintptr_t kPgdSin = 0xF4;           // PTDE 0xEC (bounty / sin)
 constexpr uintptr_t kGdmNextChrType = 0x9C;   // PTDE GameDataMan +0x60
+// The join step a guest's game holds in the host's world (game.h kSessJoinStep: Remastered numbers from 3 on one
+// higher than PTDE, whose 4 this is).
+constexpr int kJoinInWorld = 5;
 
 // ---------------------------------------------------------------- the game's frames (D1, Remastered)
 // Every frame of the game's own session (Remastered's DLNR: SteamSessionLight) goes through our channel as a
@@ -4852,7 +4855,7 @@ void guest_tick() {
                 }
                 g_join_leave_seen = 0;
                 if (!retry_join()) guest_go_home(kMsgConnectTimeout, "the game session ended while loading");
-            } else if (game::join_step() == 4 && game::in_game() && !game::own_world()) {
+            } else if (game::join_step() == kJoinInWorld && game::in_game() && !game::own_world()) {
                 guest_arrived();
             } else if (in_step > 180.0) {
                 guest_go_home(kMsgConnectTimeout, "loading took over 3 minutes");

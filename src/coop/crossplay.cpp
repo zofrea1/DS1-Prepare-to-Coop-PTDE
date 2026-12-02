@@ -640,6 +640,9 @@ uint64_t g_dummy_host = 0;
 std::vector<uint64_t> g_dummy_members;
 bool g_enter_due = false;       // the game asked to join it: its lobby entry is handed over in tick
 DWORD g_enter_since = 0;
+DWORD g_entered_at = 0;         // our game had the lobby entry (0: not yet in this join)
+bool g_join_watched = false;    // join_watch_tick told how the join stood
+bool g_props_given = false;     // host_properties_tick answered this join's property request
 void** g_mm_copy = nullptr;
 void** g_mm_prev = nullptr;     // the vtable the game's matchmaking interface had before ours (steam.cpp's)
 
@@ -816,6 +819,8 @@ void lobby_enter_tick() {
     LOG_INFO("[coop] Cross-play: our game entered the Remastered host's session (synthetic lobby %016llx, %zu member(s) "
              "listed)",
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
+    g_entered_at = GetTickCount();
+    g_join_watched = false;
 }
 
 // The host's session properties (10.3). After every listed member connected, the join (0x727800) asks the host for
@@ -924,6 +929,51 @@ void host_properties_tick() {
     }
     LOG_INFO("[coop] Cross-play: gave our game the Remastered host's session properties (11, the most members %u)",
              most);
+    g_props_given = true;
+}
+
+// Game thread: 5 s after our game entered a Remastered host's session, if it has not joined (session state 6), how
+// its join stands, once: the join's state (SessionLight+0x98: 2 joined), the property wait (+0x120 bit 0, +0x124),
+// whether we answered it, and each record (list +0x5C..+0x60): Steam id, state (+0x50, 2 connected), +0x7C, owner
+// (+0x81), listed by the lobby (+0x82). Run xplay7 left only "Failed to connect" 12 s on.
+constexpr uint32_t kLightJoinState = 0x98;
+constexpr uint32_t kLightRecordsBegin = 0x5C;
+constexpr uint32_t kRecordListed = 0x82;
+constexpr DWORD kJoinWatchMs = 5000;
+
+void join_watch_tick() {
+    if (!g_dummy || !g_entered_at || g_join_watched || GetTickCount() - g_entered_at < kJoinWatchMs) return;
+    g_join_watched = true;
+    const uint32_t sess = deref(kSessManVar);
+    const uint32_t state = sess ? deref(sess + kSessState) : 0;
+    if (state == 6) return;
+    std::string why;
+    const uint32_t light = session_light(sess, &why);
+    if (!light) {
+        LOG_INFO("[coop] Cross-play: our game's join of the Remastered host's session, 5 s on: %s", why.c_str());
+        return;
+    }
+    const uint32_t b = deref(light + kLightRecordsBegin), e = deref(light + kLightRecordsBegin + 4);
+    std::string records;
+    for (uint32_t at = b; at < e && at - b < 16 * 4; at += 4) {
+        const uint32_t r = deref(at);
+        uint32_t lo = 0, hi = 0, rs = 0, id = 0;
+        uint8_t owner = 0, listed = 0;
+        if (!r || !read32(r + kRecordSteamId, &lo) || !read32(r + kRecordSteamId + 4, &hi) ||
+            !read32(r + kRecordState, &rs) || !read32(r + kRecordPropsId, &id) || !read8(r + kRecordHost, &owner) ||
+            !read8(r + kRecordListed, &listed)) {
+            records += " (unreadable)";
+            continue;
+        }
+        char one[96];
+        std::snprintf(one, sizeof(one), " %016llx state %u +7C %08X owner %u listed %u",
+                      static_cast<unsigned long long>(static_cast<uint64_t>(hi) << 32 | lo), rs, id, owner, listed);
+        records += one;
+    }
+    LOG_INFO("[coop] Cross-play: our game's join of the Remastered host's session, 5 s on: session state %u, join "
+             "state %u, property wait %X for %08X (%s), records:%s",
+             state, deref(light + kLightJoinState), deref(light + kLightPropsWait), deref(light + kLightPropsHost),
+             g_props_given ? "answered" : "not answered", records.empty() ? " none" : records.c_str());
 }
 
 // ---------------------------------------------------------------- an invitation of our own making (10.3)
@@ -1190,6 +1240,7 @@ void tick() {
     if (g_hooks != Hooks::In) return;
     lobby_enter_tick();
     host_properties_tick();
+    join_watch_tick();
     const uint32_t sess = deref(kSessManVar);
     if (sess) {
         manage_members(sess);
@@ -1325,6 +1376,9 @@ bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<u
     g_dummy_host = host;
     g_dummy_members = members;
     g_dummy = lobby;
+    g_entered_at = 0;
+    g_join_watched = false;
+    g_props_given = false;
     LOG_INFO("[coop] Cross-play: joining the Remastered host %016llx through synthetic lobby %016llx (%zu member(s))",
              static_cast<unsigned long long>(host), static_cast<unsigned long long>(lobby), members.size());
     return true;

@@ -121,6 +121,9 @@ void set_test_look(int look);
 bool alone_in_open_world();
 // A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).
 void gravelord_invitation();
+// Remastered (D31): the Steam ids of the Prepare to Co-op games ours is linked with now (our session's players, of
+// either game; not ourselves), for the online extras (D4) and netlog's link count. Any thread.
+std::vector<uint64_t> linked_nodes();
 // Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);

@@ -649,8 +649,9 @@ constexpr uint32_t kGameFrameMax = 0x10000;  // a frame's data at most: what Rem
 struct NetExtraMsg {
     Header h;
     uint8_t db;      // NetDb: which database
-    uint8_t kind;    // the item's kind within it (the relay kind on Remastered: 0 event, 1 bonfire, 2 resonance,
-                     // 3 vagrant)
+    uint8_t kind;    // the item's kind within it, PTDE's (FrpgNetDbPacket +4: EventMeddle 0 an event, its i32 id;
+                     // ItemVagrant 2 a vagrant, 32 bytes); 0x80 | Remastered's relay kind (1 bonfire, 2 resonance):
+                     // Remastered's own relay bytes, for Remastered games only
     uint16_t size;   // bytes of data behind this struct, at most kNetExtraMax
     uint64_t origin; // the Steam id of the game the item came from
     uint32_t seq;    // the origin's counter: (origin, seq) names the item everywhere

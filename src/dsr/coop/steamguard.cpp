@@ -32,6 +32,9 @@ constexpr double kSlowMs = 4.0;          // a pause (and for the log)
 constexpr double kInForceS = 60.0;       // the gate holds this long after the last pause seen
 
 volatile LONG g_running = 0;
+volatile LONG g_stop = 0;              // steamguard_stop: the threads below end
+HANDLE g_canary_handle = nullptr;
+HANDLE g_sender_handle = nullptr;
 bool g_started = false;  // on, on Windows (not under Proton / Wine): the networking queue may go in
 LONGLONG g_freq = 0;
 volatile LONGLONG g_last_quick = 0;  // the end of the canary's latest quick answer
@@ -104,6 +107,7 @@ DWORD WINAPI net_sender(void*) {
     std::vector<NetCall> calls;
     for (;;) {
         WaitForSingleObject(g_net_wake, 100);
+        if (g_stop) return 0;
         AcquireSRWLockExclusive(&g_net_lock);
         calls.swap(g_net_queue);
         ReleaseSRWLockExclusive(&g_net_lock);
@@ -177,7 +181,7 @@ void* utils_now() {
 DWORD WINAPI canary_thread(void*) {
     for (int i = 0; !utils_now(); ++i) {  // once the game has started the Steam API
         Sleep(500);
-        if (i > 600) return 0;
+        if (i > 600 || g_stop) return 0;
     }
     InterlockedExchange(&g_running, 1);
     double recent[32] = {};
@@ -185,6 +189,10 @@ DWORD WINAPI canary_thread(void*) {
     double worst = 0.0;
     LONGLONG next_stats = now_qpc() + g_freq * 60;
     for (;;) {
+        if (g_stop) {
+            InterlockedExchange(&g_running, 0);  // every-frame calls go as without the guard
+            return 0;
+        }
         void* u = utils_now();
         const LONGLONG t0 = now_qpc();
         if (u) {
@@ -254,7 +262,7 @@ void steamguard_start(bool enabled, bool hook_game_imports) {
     }
     if (HANDLE t = CreateThread(nullptr, 0, canary_thread, nullptr, 0, nullptr)) {
         SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
-        CloseHandle(t);
+        g_canary_handle = t;
         LOG_INFO("SteamPauseGuard: on (every-frame Steam calls go right after a quick answer from Steam; %s)",
                  "Prepare to Co-op hooks the game's Steam imports and asks");
     }
@@ -310,7 +318,7 @@ void steamguard_wrap_networking(void* networking) {
         return;
     }
     SetThreadPriority(sender, THREAD_PRIORITY_ABOVE_NORMAL);
-    CloseHandle(sender);
+    g_sender_handle = sender;
     std::memcpy(copy, vt, kNetSlots * sizeof(void*));
     std::memcpy(g_net_orig, vt, kNetSlots * sizeof(void*));
     copy[0] = reinterpret_cast<void*>(&q_send);
@@ -330,4 +338,14 @@ void steamguard_before_lobby_request(void* matchmaking) {
     if (g_distance_orig && InterlockedExchange(&g_distance_pending, 0)) {
         g_distance_orig(matchmaking, static_cast<int>(g_distance_value));
     }
+}
+
+bool steamguard_stop(unsigned long wait_ms) {
+    InterlockedExchange(&g_stop, 1);
+    if (g_net_wake) SetEvent(g_net_wake);
+    bool stopped = true;
+    for (HANDLE h : {g_canary_handle, g_sender_handle}) {
+        if (h && WaitForSingleObject(h, wait_ms) != WAIT_OBJECT_0) stopped = false;
+    }
+    return stopped;
 }

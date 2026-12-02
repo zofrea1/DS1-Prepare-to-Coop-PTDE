@@ -48,3 +48,7 @@ void steamguard_wrap_networking(void* networking);
 // An original method of the networking interface (slot 0 SendP2PPacket, 3 Accept, 4 CloseSession, 5 CloseChannel),
 // for callers already on a thread of their own; nullptr until steamguard_wrap_networking.
 void* steamguard_networking_original(int slot);
+
+// The game is shutting the Steam API down (steam.cpp's hk_steam_shutdown): the canary and the networking queue's
+// sender end, each waited for up to WAIT_MS. True when both have ended (or never ran). Queued calls are not sent.
+bool steamguard_stop(unsigned long wait_ms);

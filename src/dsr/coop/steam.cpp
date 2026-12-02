@@ -67,11 +67,13 @@ struct Api {
     CallResultFn register_result = nullptr;
     VoidFn run_callbacks = nullptr;
     ContextInitFn context_init = nullptr;
+    VoidFn shutdown = nullptr;
 } g_api;
 
 // The game's import slots in DarkSoulsRemastered.exe (steam_api64.dll's IAT; RVAs).
 constexpr uintptr_t kRunCallbacksSlot = 0x2018994;  // PTDE: steam_api.dll's SteamAPI_RunCallbacks import
 constexpr uintptr_t kContextInitSlot = 0x201896C;   // PTDE: the SteamMatchmaking import (no twin)
+constexpr uintptr_t kShutdownSlot = 0x2018964;      // SteamAPI_Shutdown (PTDE's game never calls it: no twin)
 // The game's CSteamAPIContext (what SteamInternal_ContextInit returns): interface pointers by offset.
 constexpr size_t kContextMatchmaking = 0x20;
 constexpr size_t kContextNetworking = 0x40;
@@ -203,6 +205,9 @@ std::vector<NetCmd> g_net_out;  // game thread -> network thread, in order
 std::vector<NetIn> g_net_in;    // network thread -> game thread
 HANDLE g_net_wake = nullptr;
 HANDLE g_net_thread = nullptr;
+// Set when the game shuts the Steam API down (hk_steam_shutdown): the network thread stops, nothing of ours calls Steam.
+std::atomic<bool> g_steam_down{false};
+constexpr DWORD kNetStopMs = 2000;       // the game's shutdown waits this long at most for our threads to stop
 constexpr size_t kNetQueueMax = 20000;   // commands queued for sending (a stuck Steam would otherwise grow it)
 constexpr size_t kNetInHold = 4000;      // received packets waiting for the game thread: beyond this they stay in
                                          // Steam (a long load), never dropped
@@ -869,6 +874,8 @@ void block_game_session_close(bool on) {
     }
 }
 
+void hk_steam_shutdown();  // below
+
 bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag, bool game_net_log) {
     g_net_diag = game_net_log;
     if (game_net_log) install_game_net_log();
@@ -901,6 +908,11 @@ bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag,
                      reinterpret_cast<void**>(&g_api.context_init))) {
         coop::startlog::error("[coop] Steam: the game's SteamInternal_ContextInit import: %s", coop::last_error());
         ok = false;
+    }
+    if (!hook_import(kShutdownSlot, "SteamAPI_Shutdown", reinterpret_cast<const void*>(&hk_steam_shutdown),
+                     reinterpret_cast<void**>(&g_api.shutdown))) {
+        coop::startlog::error("[coop] Steam: the game's SteamAPI_Shutdown import: %s; our network thread may still "
+                              "call Steam as the game closes", coop::last_error());
     }
     return ok;
 }
@@ -1139,6 +1151,7 @@ DWORD WINAPI net_thread(void*) {
     LONGLONG next_line = qpc_now() + f.QuadPart * 60;
     for (;;) {
         WaitForSingleObject(g_net_wake, 4);
+        if (g_steam_down.load()) return 0;  // the game is shutting the Steam API down (hk_steam_shutdown)
         const LONGLONG now = qpc_now();
         if (now >= next_line) {
             next_line = now + f.QuadPart * 60;
@@ -1160,6 +1173,7 @@ DWORD WINAPI net_thread(void*) {
         int sent = 0;
         double send_sum = 0, send_max = 0;
         for (const NetCmd& c : cmds) {
+            if (g_steam_down.load()) break;
             const CSteamID peer(c.peer);
             if (c.kind == NetCmd::kSend) {
                 if (!send_p2p(g_net, c.peer, c.data.data(), static_cast<uint32_t>(c.data.size()),
@@ -1183,7 +1197,8 @@ DWORD WINAPI net_thread(void*) {
         const bool room = g_net_in.size() < kNetInHold;
         ReleaseSRWLockShared(&g_net_lock);
         uint32_t size = 0;
-        for (int guard = 0; room && guard < 256 && g_net->IsP2PPacketAvailable(&size, kChannel); ++guard) {
+        for (int guard = 0; room && guard < 256 && !g_steam_down.load() && g_net->IsP2PPacketAvailable(&size, kChannel);
+             ++guard) {
             if (size > buf.size()) buf.resize(size);
             CSteamID from;
             uint32_t n = 0;
@@ -1200,6 +1215,29 @@ DWORD WINAPI net_thread(void*) {
             got.clear();
         }
     }
+}
+
+// The game shuts the Steam API down once its loop has ended (0x137F4A; also 0x137E0A and the jump at 0x81180E), and
+// Steam may then unload steamclient64.dll while the process still runs its exit (the CRT's exit handlers, the log
+// upload). Our network thread, polling Steam every few milliseconds, then crashed inside Steam's unloaded code (dumps
+// at a normal close: net_thread -> hk_game_available -> IsP2PPacketAvailable -> steamclient64 / crashhandler64, both
+// PCs). So every thread of ours that calls Steam stops first: the network thread here, SteamPauseGuard's canary and
+// queue (steamguard.cpp). PTDE's game never shuts its Steam API down.
+void hk_steam_shutdown() {
+    g_steam_down = true;
+    bool stopped = true;
+    if (g_net_thread) {
+        if (g_net_wake) SetEvent(g_net_wake);
+        stopped = WaitForSingleObject(g_net_thread, kNetStopMs) == WAIT_OBJECT_0;
+    }
+    const bool guard_stopped = steamguard_stop(kNetStopMs);
+    if (stopped && guard_stopped) {
+        LOG_INFO("[coop] Steam: the game shuts the Steam API down; our threads that call Steam have stopped");
+    } else {
+        LOG_ERROR("[coop] Steam: the game shuts the Steam API down; %s did not stop within %lu ms",
+                  stopped ? "SteamPauseGuard" : "the network thread", kNetStopMs);
+    }
+    if (g_api.shutdown) g_api.shutdown();
 }
 
 void net_queue(NetCmd&& c) {

@@ -7155,6 +7155,11 @@ void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
 //  * out: a LobbyChatUpdate record "left" (change 2): the member gets the error 0x8001101F00000002 and leaves (event
 //    0xF, the game's member-left handler 0x50CA90 as in vanilla). The game's CloseP2PSessionWithUser is steam.cpp's
 //    no-op (D1).
+//  * not needed: a joiner's join-complete control 0x31, which never reaches us from a PTDE guest (its build keeps it
+//    from Steam; its game sees the send succeed). It only sets the member's +0xB1 (dispatcher 0x14108B76A), which
+//    the member connecting sets too (0x1410A2980, unless session +0x2C9 and the member's check 0x1410666A0 fail), and
+//    whose one reader is the member list the host sends its guests (control 0xA, 0x14108DC60, when session +0x2CF).
+//    The game's own frames (types 5, 23, 14) follow "member joined" (event 0xE), not it.
 // A Remastered guest of a Remastered host makes the host's PTDE players its members the same way (the game's sessions
 // are a full mesh): each player's Info says its game (InfoMore6.game). A PTDE host (13.6) is not joined yet.
 constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder {object, lock} (PTDE +4)
@@ -7233,7 +7238,9 @@ void control_answer(uint64_t from, uint8_t header, uint8_t code, const std::vect
 
 // A PTDE host's session properties (0x18, the answer to 4), as Remastered's Create (0x50A740) publishes them: u8 count,
 // then {u32 id, u8 type 1 (u32), u8 flag, u32 value}, big-endian (13.1, 13.3): the most members, two zeros, and the
-// eight slots' 10005 .. 80005.
+// eight slots' 10005 .. 80005. Their ids are Remastered's 0..7 (a PTDE host and its invitation have 1..8): our own
+// game reads this list, and it reads only 0x80000006 / 0x80000009 / 0x8000000C (0x14108B0E0 / 0x14108B060 /
+// 0x141088D00, over the list at session +0xD0); no reader of the slots' ids was found (2026-12-02).
 std::vector<uint8_t> host_properties() {
     std::vector<uint8_t> out;
     auto put = [&out](uint32_t id, uint32_t value) {
@@ -8800,6 +8807,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->gait = m.gait;
             p->walk_stick = size < sizeof(m) ? -1 : m.walk_stick;
             p->gait_at = now();
+            // A PTDE player's update (type 1) has no movement class: the translator takes it from here (D37; every
+            // game sends its gait at least twice a second, so one the translator took on late has it within 0.5 s).
+            crossplay::peer_gait(from, m.gait);
             break;
         }
         case kAnim: {

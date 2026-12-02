@@ -4227,6 +4227,13 @@ constexpr uint32_t kGroundAskCall = 0x00E80A75;  // call 0xE68510, edi = the cha
 constexpr uint32_t kGroundAsk = 0x00E68510;
 constexpr uint32_t kPureCall = 0x00ABD262;
 constexpr uint32_t kCtrlGround = 0x1C8, kCtrlGroundKind = 0x1B8;
+// The character's floor (chr+0x29C, set by 0xE6E580) is the same map hit. A copy that keeps it after its
+// ground is forgotten here gives a destroyed object to every reader of the floor: PlayerIns::update's param row
+// (world.cpp param_row) read it 77 ms after "it was destroyed" (2026-12-02 cross-play, a PTDE guest's copy of the
+// Remastered host: a handled fault). So the floor is forgotten with the ground (0, no floor until the next one, as
+// param_row leaves another player's), and param_row skips it with no read. Our own floor is left, as param_row
+// leaves it.
+constexpr uint32_t kChrFloor = 0x29C;
 volatile long g_ground_forgotten = 0;
 void* g_ground_ask = reinterpret_cast<void*>(kGroundAsk);
 
@@ -4266,6 +4273,8 @@ void __stdcall ground_guard(uint32_t chr) {
     if (!why) return;
     *ptr<uint32_t>(ctrl + kCtrlGround) = 0;
     *ptr<int32_t>(ctrl + kCtrlGroundKind) = -1;
+    uint32_t floor = 0;
+    if (chr != game::player() && read32(chr + kChrFloor, &floor) && floor == obj) *ptr<uint32_t>(chr + kChrFloor) = 0;
     if (InterlockedIncrement(&g_ground_forgotten) <= 20) {
         LOG_INFO("[coop] Character %08X: the ground its physics last stood on (%08X, block %d) is forgotten: %s", chr, obj,
                  static_cast<int>(static_cast<int8_t>(block)), why);

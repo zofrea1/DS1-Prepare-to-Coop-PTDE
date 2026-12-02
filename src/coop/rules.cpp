@@ -4230,6 +4230,19 @@ constexpr uint32_t kCtrlGround = 0x1C8, kCtrlGroundKind = 0x1B8;
 volatile long g_ground_forgotten = 0;
 void* g_ground_ask = reinterpret_cast<void*>(kGroundAsk);
 
+// Every ground object's vtable is in the game's image. A destroyed one's first word can be anything else: 0 once its
+// memory was cleared (seen on a Remastered host, 2026-12-02: the vtable read as 0, and reading its slot faulted).
+// Such a word is not read as a vtable: the object was destroyed.
+bool in_game_image(uint32_t p) {
+    static const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    static const uint32_t size = [] {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(static_cast<uintptr_t>(base));
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(static_cast<uintptr_t>(base) + dos->e_lfanew);
+        return static_cast<uint32_t>(nt->OptionalHeader.SizeOfImage);
+    }();
+    return p >= base && p - base < size;
+}
+
 void __stdcall ground_guard(uint32_t chr) {
     uint32_t mods = 0, ctrl = 0, obj = 0, vt = 0, fn = 0, n = 0;
     if (!read32(chr + 0x28, &mods) || !mods || !read32(mods + 0x1C, &ctrl) || !ctrl ||
@@ -4247,7 +4260,7 @@ void __stdcall ground_guard(uint32_t chr) {
             block_state(wr, static_cast<int8_t>(block)) != static_cast<int>(kBlockInUse)) {
             why = "its block is not loaded here";
         }
-    } else if (!read32(vt + 8, &fn) || fn == kPureCall) {
+    } else if (!in_game_image(vt) || !read32(vt + 8, &fn) || fn == kPureCall) {
         why = "it was destroyed";
     }
     if (!why) return;

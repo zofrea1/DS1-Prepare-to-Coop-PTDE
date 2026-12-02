@@ -35,6 +35,10 @@
 #include <string>
 #include <vector>
 
+namespace coop::spectate {
+bool remote_ext(const char* line, char* reply, size_t size);  // spectate.cpp: the co-op's remote commands
+}
+
 namespace {
 
 CoopConfig g_config;
@@ -54,9 +58,11 @@ void load(HMODULE dll) {
 }
 
 // Diagnostics (RemoteControl): "coopbox notice|panel|prompt [TEXT]" shows TEXT ('|' starts a new line) in the co-op's
-// box, for checking the overlay's slots 4-6 without the feature that fills the box; no TEXT hides it.
+// box, for checking the overlay's slots 4-6 without the feature that fills the box; no TEXT hides it. The FPS Unlock
+// keeps one extension, so every other line goes on to the co-op's own (spectate.cpp registers it in coop_install:
+// `kneeltest`, then stress's `coophost`, `coopjoin`, `npcs` ...); registering this one in its place had cut them off.
 bool remote_command(const char* line, char* reply, size_t size) {
-    if (std::strncmp(line, "coopbox ", 8) != 0) return false;
+    if (std::strncmp(line, "coopbox ", 8) != 0) return coop::spectate::remote_ext(line, reply, size);
     std::string rest = line + 8;
     const size_t space = rest.find(' ');
     const std::string which = rest.substr(0, space);

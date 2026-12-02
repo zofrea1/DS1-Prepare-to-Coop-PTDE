@@ -101,8 +101,9 @@ struct CoopConfig {
     int boss_health = 175;
     int boss_damage = 0;
     int boss_posture = 50;
-    // Co-op characters live in their own save file (DRAKS0005.<extension>) so vanilla saves stay apart.
-    char save_extension[16] = "co2";
+    // Co-op characters live in their own save file (DRAKS0005.<extension>) so vanilla saves stay apart. Remastered's
+    // default is ptc, not PTDE's co2: DRAKS0005.co2 is Yui's Seamless Co-op's save on Remastered (D63).
+    char save_extension[16] = "ptc";
     // Keyboard shortcuts as well as the co-op items (Ctrl+F1 host, Ctrl+F2 join, Ctrl+F3 leave).
     bool hotkeys = true;
     // At each start, ask GitHub for the latest release and say on the title screen when a newer one is out.

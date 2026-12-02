@@ -10,11 +10,13 @@
 #include "bells.h"
 #include "deadlist.h"
 #include "drops.h"
+#include "farenemies.h"
 #include "game.h"
 #include "hook.h"
 #include "log.h"
 #include "partylist.h"
 #include "session.h"
+#include "spectate.h"
 #include "world.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -1868,20 +1870,820 @@ int install_wander_ghost() {
     return 2 - ok;
 }
 
-// ================================================================ not ported yet
-// PTDE rules.cpp lines 1736-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
-// initial values. Each moves up as its section is ported.
+// ---------------------------------------------------------------- the souls of a kill
+// An enemy's souls (0x32F7C0's kill chunk 0x32F93C -> 0x359290; PTDE 0xE78A40 -> 0xE4DE90: NpcParam getSoul x
+// soul-rate effects, x1.2 for some enemies) are halved when IsClient (0x50CEA0; PTDE 0xD2A430: SessMan state 6, or
+// summoned by an NPC) says the game is a summoned phantom's. A co-op guest got half of the host's souls for every
+// enemy (2026-10-13 test; boss souls come from the event scripts and were the same). A co-op guest gets them in full,
+// as the host does; invaders keep the vanilla rule.
+namespace {
+constexpr uintptr_t kKillSoulsClientSite = 0x32F9B1;  // PTDE 0x00E78AC9
 
+// The character offsets of this part (PTDE's in the comments).
+constexpr uintptr_t kChrHpMax = 0x3EC;      // PTDE 0x2D8
+constexpr uintptr_t kChrTeam = 0xD8;        // PTDE 0x74
+constexpr uintptr_t kChrEntity = 0x2B0;     // PTDE 0x208
+constexpr uintptr_t kChrRate = 0x164;       // PTDE 0xF4: the update rate, -1 = not run here
+constexpr uintptr_t kChrNetHandle = 0xDC;   // PTDE 0x78
+constexpr uintptr_t kChrCurCtrl = 0x70;     // PTDE 0x2C: the controller moving it (a qword here)
+constexpr uintptr_t kChrOwnCtrl = 0x570;    // PTDE 0x410: its own AI's
+constexpr uintptr_t kChrNetCtrl = 0x578;    // PTDE 0x414: another game's
+
+bool hk_kill_souls_client() {
+    if (g_state.active && g_state.guest && !g_state.invader) return false;
+    return game_fn<bool (*)()>(kIsClient)();
+}
+
+int chr_int(uintptr_t chr, uintptr_t offset) {
+    uint32_t v = 0;
+    return chr && read32(chr + offset, &v) ? static_cast<int>(v) : 0;
+}
+}  // namespace
+
+// Every game in which an enemy dies pays its own player that enemy's souls (the kill chunk above, from the death
+// and its siblings; the local player alive, once per enemy: chr+0x2A8 bit 7, PTDE +0x1FF), and with the Ring of the
+// Evil Eye's effect (199) its heal (SpEffect 2241). In the game's co-op every player is near every kill. Here the
+// session host's game takes every player's hits on the enemies it has, also those it no longer runs far away
+// (WorldChrMan's update gives a character whose map entity is not active, [chr+0x18]+0x10 != 2, the rate -1 at
+// chr+0x164: no update at all; 0x36EB5F, PTDE 0xE3F815), and its copy died at once: on 2026-11-01 the host at
+// Firelink was paid for every Undead Burg hollow the deck killed (the Taurus Demon there read rate -1 in the host's
+// game), while the guests at Firelink, whose games did not have those deaths, got nothing. A kill pays only in a game
+// that runs the enemy, as the guests' games did: the souls and the heal are skipped for an enemy at rate -1 (the rest
+// of the death goes on: the "souls given" bit, the drop). In a session, for the host and the co-op guests; an invader
+// and play outside a session keep the game's rule.
+//
+// Remastered: the souls are in xmm6 and tested at 0x32F97A (test rdi,rdi: our player; xorps/comiss against 0.0); a
+// mid-hook there skips to 0x32FA31 (past the souls and the heal) as PTDE's patch did. The registers come back as they
+// were, so the game's own compare follows unchanged.
+namespace {
+constexpr uintptr_t kKillRewardTest = 0x32F97A;  // PTDE 0x00E78AB1 test rdi,rdi ; je 0x32FA31
+constexpr uintptr_t kKillRewardSkip = 0x32FA31;  // PTDE 0x00E78B31
+
+bool kill_reward_here(uintptr_t chr) {
+    // An enemy updated here only for the Death Knell's view of a teammate (spectate::view_pinned: its rate fixed by the
+    // view, not ours): their kill, as below for one shown for another player (Grok review, 2026-11-26). The body pins
+    // around our own standing character are not these and pay as before.
+    if (chr && spectate::view_pinned(chr)) {
+        static int lines = 0;
+        if (++lines <= 30) {
+            LOG_INFO("[coop] Enemy %d died where our Death Knell view shows a teammate: no souls for it here",
+                     chr_int(chr, kChrEntity));
+        }
+        return false;
+    }
+    // An enemy shown here only for another player near it (EnemiesNearOtherPlayers): their kill, far from us, as before
+    // it was shown (it was not active here then, and paid nothing).
+    if (chr && farenemies::shown_only(chr)) {
+        static int lines = 0;
+        if (++lines <= 30) {
+            LOG_INFO("[coop] Enemy %d died far away (shown here for another player near it): no souls for it here",
+                     chr_int(chr, kChrEntity));
+        }
+        return false;
+    }
+    if (!g_state.active || g_state.invader || !chr) return true;
+    uint32_t rate = 0;
+    if (!read32(chr + kChrRate, &rate) || rate != 0xFFFFFFFF) return true;
+    static int lines = 0;
+    if (++lines <= 30) {
+        game::Vec3 at{}, me{};
+        const bool where = game::chr_position(chr, &at) && game::position(&me, nullptr);
+        const float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
+        LOG_INFO("[coop] Enemy %d died here, but this game does not run it (another player's kill, %.0f m away): no "
+                 "souls for it here", chr_int(chr, kChrEntity),
+                 where ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f);
+    }
+    return false;
+}
+
+// rbx = the enemy, rdi = our player (0: none, and the game skips then).
+void hk_kill_reward(Regs& r) {
+    if (r.rdi && !kill_reward_here(r.rbx)) jump_rva(r, kKillRewardSkip);
+}
+}  // namespace
+
+bool install_kill_souls_client() {
+    return hooked(redirect_call(kKillSoulsClientSite, kIsClient, reinterpret_cast<const void*>(&hk_kill_souls_client)),
+                  kKillSoulsClientSite);
+}
+
+bool install_kill_reward() {
+    // test rdi,rdi ; je 0x32FA31
+    static const uint8_t k[9] = {0x48, 0x85, 0xFF, 0x0F, 0x84, 0xAE, 0x00, 0x00, 0x00};
+    return hooked(mid_hook(kKillRewardTest, k, sizeof(k), &hk_kill_reward), kKillRewardTest);
+}
+
+// ---------------------------------------------------------------- an invader takes no boss rewards
+// A boss's death (2003[12] Handle Boss Defeat: Lua event 4050 through 0x4AB4B0; PTDE 0xD66240) runs BlockClear2 in
+// every game in the world: the clear bonus (SetClearBonus, the area's GameAreaParam bonusSoul, into PlayerGameData+0xF8;
+// PTDE +0xF0) paid by GetClearBonus (0x4AFF20; PTDE 0xD5DEB0: the bonus to the player's souls, PGD+0xF8 zeroed), and a
+// black phantom sent home. Its rewards come from common event 970: Award Items (Including Clients) (2003[36],
+// 0x4AB380 from 0x7D1793; PTDE 0xD66590 from 0xBC23C0). In vanilla an invader is never there (the host's entry into the
+// boss room sends it home first). An invader that arrived in a 1.2.0 host's world while a guest fought the Moonlight
+// Butterfly was there when it died 8 s later: sent home with 6500 of its souls (2026-10-26). In a session an invader
+// takes neither: the souls of the clear bonus go nowhere and the world's "every player" item awards pass it by. Being
+// sent home stays.
+// The scripts have three ways to pay the bonus, each PGD+0xF8 to the player's souls and zeroed: GetClearBonus
+// (0x4AFF20), GetSoloClearBonus (0x4AFF70) and AddBlockClearBonus (0x4B00D0; PTDE 0xD5DEB0, 0xD5DE60, 0xD5E480), Lua
+// natives. Only the first was watched: no game of the 2026-11-02 tests logged a payment of a boss's souls, the game
+// that ran the Stray Demon's defeat (Darksim) and Taurus's (Zofrea2) included, so none told the others, and every
+// player elsewhere was left with "no player's game told us its souls".
+namespace {
+constexpr uintptr_t kGetClearBonus = 0x4AFF20;      // PTDE 0x00D5DEB0
+constexpr uintptr_t kGetSoloClearBonus = 0x4AFF70;  // PTDE 0x00D5DE60
+constexpr uintptr_t kAddBlockClearBonus = 0x4B00D0; // PTDE 0x00D5E480
+constexpr uintptr_t kPgdClearBonus = 0xF8;          // PTDE 0xF0 (float)
+constexpr uintptr_t kAwardAllSite = 0x7D1793;       // PTDE 0x00BC23C0
+constexpr uintptr_t kAwardAll = 0x4AB380;           // PTDE 0x00D66590 (rcx Lua+8, edx lot) -> 1
+using NativeFn = uintptr_t (*)(uintptr_t, uintptr_t);
+void* g_clear_bonus_orig = nullptr;
+void* g_solo_bonus_orig = nullptr;
+void* g_block_bonus_orig = nullptr;
+// Handle Boss Defeat (2003[12], bank 2003 case 0xC) asks the Lua event system for event 4050 with the boss's entity:
+// 0x4AB4B0(Lua+8, 4050, entity) from 0x7D0D86 (PTDE thiscall 0xD66240(4050, entity) from 0xBC1EB2). The boss our
+// game's next payment is for (world.cpp own_boss_souls).
+constexpr uintptr_t kBossDefeatSite = 0x7D0D86;   // PTDE 0x00BC1EB2
+constexpr uintptr_t kLuaEventRequest = 0x4AB4B0;  // PTDE 0x00D66240
+using LuaEventFn = char (*)(uintptr_t lua, int event, int entity);
+using AwardFn = char (*)(uintptr_t lua, int lot);
+
+bool invader_here() { return g_state.active && g_state.invader; }
+
+char hk_boss_defeat(uintptr_t lua, int event, int entity) {
+    world::boss_defeat_handled(entity);
+    return game_fn<LuaEventFn>(kLuaEventRequest)(lua, event, entity);
+}
+
+// Whether our game's payment of the clear bonus goes ahead (false: zeroed here, the original not called).
+bool clear_bonus_goes(const char* via) {
+    const uintptr_t pgd = game::player_game_data();
+    float due = 0;
+    if (pgd) read(pgd + kPgdClearBonus, &due, sizeof(due));
+    if (invader_here()) {
+        if (pgd) *ptr<float>(pgd + kPgdClearBonus) = 0.0f;
+        // The game pays a zero clear bonus at every load as well (2026-11-25 Deck log: on arriving and on going home):
+        // only a real one has a line.
+        if (due >= 1.0f) {
+            LOG_INFO("[coop] A boss died in the world we invade: its %.0f souls are not ours (%s)", due, via);
+        }
+        return false;
+    }
+    if (!g_state.active) return true;
+    if (due < 1.0f) {
+        static int told = 0;
+        if (++told <= 20) LOG_INFO("[coop] %s: no souls due", via);
+        return true;
+    }
+    LOG_INFO("[coop] %s pays our player %.0f souls", via, due);
+    if (!world::own_boss_souls(static_cast<int>(due))) {
+        // This boss's souls were paid here from another game's amount already (world.cpp): only this late payment
+        // of the same boss is skipped.
+        *ptr<float>(pgd + kPgdClearBonus) = 0.0f;
+        return false;
+    }
+    return true;
+}
+
+uintptr_t hk_clear_bonus(uintptr_t a, uintptr_t b) {
+    return clear_bonus_goes("GetClearBonus") ? reinterpret_cast<NativeFn>(g_clear_bonus_orig)(a, b) : 0;
+}
+
+uintptr_t hk_solo_clear_bonus(uintptr_t a, uintptr_t b) {
+    return clear_bonus_goes("GetSoloClearBonus") ? reinterpret_cast<NativeFn>(g_solo_bonus_orig)(a, b) : 0;
+}
+
+uintptr_t hk_block_clear_bonus(uintptr_t a, uintptr_t b) {
+    return clear_bonus_goes("AddBlockClearBonus") ? reinterpret_cast<NativeFn>(g_block_bonus_orig)(a, b) : 0;
+}
+
+// A map script's award in our game, for the one-time drops (drops.cpp): the event running it (g_cur_event: id at
+// +0x30, slot in the low half of +0x34; PTDE +0x28 / +0x2C) names the enemy whose death it pays for.
+bool drop_award_allowed(int lot) {
+    uint32_t id = 0, slot_word = 0;
+    if (!g_cur_event || !read32(g_cur_event + 0x30, &id) || !read32(g_cur_event + 0x34, &slot_word)) {
+        return drops::allow_award(lot, 0, 0);
+    }
+    return drops::allow_award(lot, static_cast<int>(id), static_cast<int16_t>(slot_word & 0xFFFF));
+}
+
+char hk_award_all(uintptr_t lua, int lot) {
+    if (invader_here()) {
+        LOG_INFO("[coop] The world we invade awards item lot %d to every player: not to us", lot);
+        return 1;
+    }
+    if (!drop_award_allowed(lot)) return 1;
+    return game_fn<AwardFn>(kAwardAll)(lua, lot);
+}
+
+// Award Item Lot (2003[04], 0x4AB360 from 0x7D0B29; PTDE 0xD665B0 from 0xBC1D46): one drake's Dragon Scale comes this
+// way.
+constexpr uintptr_t kAwardLotSite = 0x7D0B29;  // PTDE 0x00BC1D46
+constexpr uintptr_t kAwardLot = 0x4AB360;      // PTDE 0x00D665B0
+
+char hk_award_lot(uintptr_t lua, int lot) {
+    if (!drop_award_allowed(lot)) return 1;
+    return game_fn<AwardFn>(kAwardLot)(lua, lot);
+}
+}  // namespace
+
+int install_boss_rewards() {
+    int f = 0;
+    {
+        // mov rax,[GameDataMan] ; mov rcx,[rax+10h] ; movss xmm0,[rcx+0F8h]
+        static const uint8_t k[19] = {0x48, 0x8B, 0x05, 0x09, 0xA6, 0x7D, 0x01, 0x48, 0x8B, 0x48,
+                                      0x10, 0xF3, 0x0F, 0x10, 0x81, 0xF8, 0x00, 0x00, 0x00};
+        g_clear_bonus_orig = detour(kGetClearBonus, k, sizeof(k), reinterpret_cast<void*>(&hk_clear_bonus));
+        f += install_one("boss clear bonus", hooked(g_clear_bonus_orig != nullptr, kGetClearBonus));
+        // cmp qword ptr [Lua events],0 ; je ... ; mov rax,[GameDataMan]
+        static const uint8_t k2[17] = {0x48, 0x83, 0x3D, 0x38, 0xB2, 0x7C, 0x01, 0x00, 0x74,
+                                       0x41, 0x48, 0x8B, 0x05, 0xAF, 0xA5, 0x7D, 0x01};
+        g_solo_bonus_orig = detour(kGetSoloClearBonus, k2, sizeof(k2), reinterpret_cast<void*>(&hk_solo_clear_bonus));
+        f += install_one("boss solo clear bonus", hooked(g_solo_bonus_orig != nullptr, kGetSoloClearBonus));
+        // mov rcx,[Lua events] ; jmp 0x491590 (the native is only these two instructions)
+        static const uint8_t k3[12] = {0x48, 0x8B, 0x0D, 0xD9, 0xB0, 0x7C, 0x01, 0xE9, 0xB4, 0x14, 0xFE, 0xFF};
+        g_block_bonus_orig = detour(kAddBlockClearBonus, k3, sizeof(k3), reinterpret_cast<void*>(&hk_block_clear_bonus));
+        f += install_one("block clear bonus", hooked(g_block_bonus_orig != nullptr, kAddBlockClearBonus));
+        f += install_one("boss defeat (souls)",
+                         hooked(redirect_call(kBossDefeatSite, kLuaEventRequest,
+                                              reinterpret_cast<const void*>(&hk_boss_defeat)), kBossDefeatSite));
+        f += install_one("event item awards (invaders)",
+                         hooked(redirect_call(kAwardAllSite, kAwardAll, reinterpret_cast<const void*>(&hk_award_all)),
+                                kAwardAllSite));
+        f += install_one("event item lot awards",
+                         hooked(redirect_call(kAwardLotSite, kAwardLot, reinterpret_cast<const void*>(&hk_award_lot)),
+                                kAwardLotSite));
+    }
+    return f;
+}
+
+// ---------------------------------------------------------------- a guest's events do not see a missing character as dead
+// EcTestChrHpRate (IF HP Ratio, 4[02]; vtable 0x13FC5E8 slot 1 = 0x7DBF60, rcx = the condition; PTDE 0x11DD450 slot 1
+// = 0xBB8380): entity at +0x28, comparison +0x2C, ratio +0x30, result in bit 0 of +0x10 (PTDE +0x18, +0x1C, +0x20, +8).
+// The character comes from 0x480EB0 (Lua events, entity; PTDE 0xD6C360, eax = entity); one that is not found counts
+// as ratio 0.0, so "HP at most 0" passes. Vanilla never lets a summoned player rest.
+// A co-op guest's rest (and the host's, which resets the guest's world too) rebuilds the area's characters, and
+// 70 ms after the guest's first rest in the host's world Oscar's death event (11810520: HP ratio <= 0 -> 1060-1074
+// off, 1073 on) ran in the guest's game. The flags are shared, so he was dead in the host's world too, and the
+// event's next run dropped his Estus and key where he sat (2026-10-13 test). For a co-op guest an HP test does
+// not pass while its character is missing or has no maximum HP, nor during a world reset or the 3 s after one.
+// The host's game, where the character lives, still decides, and its flags reach the guest.
+// The next test (12:51) killed him the same way with the character there and a maximum HP: his HP itself read 0
+// in the guest's game 70 ms after the guest's rest, which also reset the host's world (the host owns him). Vanilla
+// never resets a world during a session (bonfires are off with phantoms in it). So the death of the host's NPCs
+// (team 8 Ally, 9 Hostile Ally) is the host's to see: a guest's "HP equal to / at most 0" test on one of them never
+// passes. The host's own event sees a kill the guest makes (the damage reaches the host's character) and its flags
+// come back; the guest's hostility tests (HP at most 90 % and hit by the guest) still pass.
+//
+// Remastered also calls the test directly (the SKIP/END IF builder 0x7DBE30), so it is detoured (D9) where PTDE swapped
+// the vtable slot.
+namespace {
+constexpr uintptr_t kHpRateTest = 0x7DBF60;    // PTDE 0x00BB8380
+constexpr uintptr_t kChrByEntity = 0x480EB0;   // PTDE 0x00D6C360 (rcx Lua events, edx entity, r8 0, r9 0) -> character
+constexpr uintptr_t kWorldResetField = 0x554;  // WorldChrMan: 0 idle, 1..5 a rest's world reset (0x3707A0; PTDE
+                                               // +0x2CC, 0xE40D50)
+constexpr uintptr_t kCondResult = 0x10, kCondEntity = 0x28, kCondCmp = 0x2C, kCondRatio = 0x30;
+using CondTest = void (*)(uint8_t*, uintptr_t, uintptr_t);
+using ChrByEntityFn = uintptr_t (*)(uintptr_t events, int entity, uintptr_t, uintptr_t);
+void* g_hp_rate_orig = nullptr;
+
+uintptr_t world_chr_man() {
+    uintptr_t wcm = 0;
+    return read_ptr(image() + game::kWorldChrManVar, &wcm) ? wcm : 0;
+}
+
+uintptr_t chr_by_entity_raw(uintptr_t events, int entity) {
+    __try {
+        return game_fn<ChrByEntityFn>(kChrByEntity)(events, entity, 0, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+}  // namespace
+
+// The host's NPCs that the host's own report killed in our game (its HP sync, or its list of the dead; see
+// set_hp_value). Their death test passes: the host's game has seen the death, and our copy of the death event
+// may finish as the host's did (Oscar's 11810520, whose end turns him into his corpse on later loads). Cleared
+// on every load (the characters are freed).
 std::set<uintptr_t> g_host_killed;
 ULONGLONG g_world_reset_at = 0;
-uintptr_t chr_by_entity(int) { return 0; }
-bool world_resetting() { return false; }
-int host_reported_hp(uintptr_t) { return -1; }
+
+uintptr_t chr_by_entity(int entity) {
+    uintptr_t events = 0;
+    if (!read_ptr(image() + game::kLuaEventsVar, &events) || !events) return 0;
+    return chr_by_entity_raw(events, entity);
+}
+
+// True during a world reset and for 3 s after it (called every frame from tick, and by the HP test).
+bool world_resetting() {
+    const uintptr_t wcm = world_chr_man();
+    uint32_t state = 0;
+    if (wcm && read32(wcm + kWorldResetField, &state) && state != 0) {
+        g_world_reset_at = GetTickCount64();
+        return true;
+    }
+    return g_world_reset_at && GetTickCount64() - g_world_reset_at < 3000;
+}
+
+namespace {
+// A boss with a health bar whose fight has not begun in this game (g_awake_bosses: its gauge here or a teammate's,
+// an event animation on it, its AI switched on) is whole as far as the world's events are concerned: an "HP at most
+// X" test with X above 0 does not pass on it yet. Such a test belongs to the fight (in vanilla: the Bell Gargoyles'
+// 60 % that brings in the second one, 11015396, the Moonlight Butterfly's 10 %, Pinwheel's 30 %). Between games the
+// health goes as a number, and a reload makes a boss anew at its unscaled health while the other games' copies are
+// scaled: on 2026-10-25 the host's death reload sent the first gargoyle's 999 to the guest, whose copy read 999/2147,
+// below 60 %. The second gargoyle came in, and its health bar showed, in both games, while both players fought the
+// Hellkite on the Burg bridge 200 m away. Death tests (at most 0) are left alone.
+bool hold_unbegun_boss_test(int entity, uint8_t cmp, float ratio) {
+    if (ratio <= 0.0f || (cmp != 3 && cmp != 5) || !gauge_boss(entity) || g_awake_bosses.count(entity)) return false;
+    static std::set<int> told;
+    if (told.size() < 20 && told.insert(entity).second) {
+        LOG_INFO("[coop] HP test on boss %d held back: its fight has not begun in this game (at most %.0f %%)", entity,
+                 ratio * 100.0f);
+    }
+    return true;
+}
+
+void hk_hp_rate_test(uint8_t* cond, uintptr_t a, uintptr_t b) {
+    reinterpret_cast<CondTest>(g_hp_rate_orig)(cond, a, b);
+    if (!(cond[kCondResult] & 1) || !g_state.active || g_state.invader) return;
+    const int entity = *reinterpret_cast<int*>(cond + kCondEntity);
+    if (hold_unbegun_boss_test(entity, cond[kCondCmp], *reinterpret_cast<float*>(cond + kCondRatio))) {
+        cond[kCondResult] &= 0xFE;
+        return;
+    }
+    if (!g_state.guest) return;
+    const uintptr_t chr = chr_by_entity(entity);
+    uint32_t hp = 0, max_hp = 0, team = 0;
+    const bool missing = !chr || !read32(chr + kChrHpMax, &max_hp) || static_cast<int>(max_hp) <= 0;
+    if (chr) {
+        read32(chr + kChrHp, &hp);
+        read32(chr + kChrTeam, &team);
+    }
+    const uint8_t cmp = cond[kCondCmp];
+    const float ratio = *reinterpret_cast<float*>(cond + kCondRatio);
+    const bool death_test = ratio <= 0.0f && (cmp == 0 || cmp == 5);
+    const bool npc = !missing && (team == 8 || team == 9);
+    const bool resetting = world_resetting();
+    if (npc && death_test && g_host_killed.count(chr)) {
+        static std::set<int> told;
+        if (told.size() < 20 && told.insert(entity).second) {
+            LOG_INFO("[coop] HP test on character %d passes: the host's game reported its death", entity);
+        }
+        return;
+    }
+    const char* why = missing ? "the character is not here"
+                      : npc && death_test ? "the host's game decides its NPCs' deaths"
+                      : resetting ? "the world is resetting"
+                                  : nullptr;
+    if (!why) return;
+    cond[kCondResult] &= 0xFE;
+    static std::set<std::pair<int, const char*>> told;  // once per character and reason (the test runs every frame)
+    if (told.size() < 30 && told.insert({entity, why}).second) {
+        LOG_INFO("[coop] HP test on character %d held back: %s (HP %d/%d, team %u)", entity, why,
+                 static_cast<int>(hp), static_cast<int>(max_hp), team);
+    }
+}
+}  // namespace
+
+bool install_hp_rate() {
+    // mov [rsp+8],rbx ; push rdi ; sub rsp,20h ; mov rax,[Lua events]
+    static const uint8_t k[17] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC,
+                                  0x20, 0x48, 0x8B, 0x05, 0x3F, 0xF2, 0x49, 0x01};
+    g_hp_rate_orig = detour(kHpRateTest, k, sizeof(k), reinterpret_cast<void*>(&hk_hp_rate_test));
+    return hooked(g_hp_rate_orig != nullptr, kHpRateTest);
+}
+
+// ---------------------------------------------------------------- the host's NPCs live through a guest's rest
+// and through the host's death
+// Every HP change goes through 0x322910 (rcx chr, edx hp; PTDE 0xE688E0): clamped to 0..max into +0x3E8, then at 0
+// the character's own "cannot die" rules (+0x524 bit 0x40, its param, SpEffect state 0x8F; PTDE +0x3C4) keep 1. The
+// SpEffects' per second change dies there too when it reaches 0. Oscar sits with SpEffect 5492 (99.9 % of his HP
+// taken, from event 11815010, which restarts on every rest). In the 15:42 test (2026-10-13) the guest healed him
+// before its rest as before (heal_host_npcs), yet his HP read 0 78 ms after it, 40 ms after the host's world reset
+// that the guest's rest set off, and he stayed pushable and talkable with 0 HP held by the HP test until the
+// rest's own heal: a second 5492 (or the host's) landed after the heal. A death in the guest's game during that
+// window is never a death the host sees. So while a guest's world resets and for 5 s after, a host NPC (team 8
+// or 9) that is alive keeps 1 HP instead of reaching 0 in the guest's game. The rest's heal then fills it up.
+// The host's death killed him the same way (2026-10-16 20:53): the host's world reloaded after its death, and a
+// second later his HP read 0 in the guest's game (death animation, his items dropped), while the host's Oscar lived
+// and still talked to both. The session host is the one whose HP counts: 0x372560 (PTDE 0xE40FE0) sends each
+// character's HP when it changes (WorldChrMan+0x528, a u16 per net handle, 0xF987 = none; PTDE +0x2B4) and a guest's
+// game sets it (SetHP returning to kRetHpSync). So in a guest's game, with the host in the same map, a host NPC the
+// host still reports alive does not die of anything else; the host's report of its death (or the host's list of its
+// dead) still kills it.
+//
+// Remastered kills differently: every direct kill (0x32CA20, an Arxan stub at its entry; PTDE 0xE6B4E0) sets HP 0
+// through SetHP itself (call at 0x32CA2B, return 0x32CA30) and then goes on with the death, so a kill cannot be held
+// from inside SetHP. Kills are decided at their calls instead (below, with "kill" sources standing for PTDE's
+// return addresses), and SetHP lets the kill's own call pass.
+namespace {
+constexpr uintptr_t kSetHp = 0x322910;            // PTDE 0x00E688E0
+constexpr uintptr_t kKillChr = 0x32CA20;          // PTDE 0x00E6B4E0 (rcx chr)
+constexpr uintptr_t kRetKillSetHp = 0x32CA30;     // the kill's own SetHP call (0x32CA2B) returns here
+constexpr uintptr_t kRetHpSync = 0x3727E7;        // PTDE 0x00E4127B: 0x372560 (PTDE 0xE40FE0), a guest's game takes the
+                                                  // host's HP report
+constexpr uintptr_t kRetHostDeadList = 0x36AFB5;  // PTDE 0x00E441FC: 0x36AEF0 (PTDE 0xE44150), the host's list of its
+                                                  // dead characters (its kill at 0x36AFB0)
+constexpr uintptr_t kHpTableField = 0x528;        // WorldChrMan: the HP report table (PTDE 0x2B4)
+constexpr uint32_t kHpNone = 0xF987;
+using SetHpFn = uintptr_t (*)(uintptr_t chr, int hp);
+using KillFn = uintptr_t (*)(uintptr_t chr);
+void* g_set_hp_orig = nullptr;
+int g_hp_saves = 0;
+int g_hp_kept = 0;
+// Set while a kill decided at its call runs, so the kill's own SetHP passes (thread_local: kills run on the game's
+// threads).
+thread_local bool t_kill_decided = false;
+}  // namespace
+
+// The host's last HP report for a character, -1 when there is none. Read in place, as the getter 0x3539D0 does
+// (PTDE's 0xE551C0 would take the table's "new" mark, which the game's own sync waits for).
+int host_reported_hp(uintptr_t chr) {
+    uint32_t handle = 0, n1 = 0, n2 = 0, word = 0;
+    uintptr_t table = 0, page = 0, entries = 0;
+    const uintptr_t wcm = world_chr_man();
+    if (!read32(chr + kChrNetHandle, &handle) || static_cast<int>(handle) < 0) return -1;
+    if (!wcm || !read_ptr(wcm + kHpTableField, &table) || !table) return -1;
+    const uint32_t i1 = (handle >> 11) & 0x1F, i2 = handle & 0x7FF;
+    if (!read32(table + 8, &n1) || static_cast<int>(i1) >= static_cast<int>(n1)) return -1;      // PTDE +4
+    if (!read_ptr(table + 0x10 + i1 * 8, &page) || !page) return -1;                            // PTDE +8 + i * 4
+    if (!read32(page + 0x10, &n2) || static_cast<int>(i2) >= static_cast<int>(n2)) return -1;  // PTDE +8
+    if (!read_ptr(page + 0x30, &entries) || !entries || !read32(entries + i2 * 4, &word)) return -1;  // PTDE +0x18
+    const uint32_t hp = word & 0xFFFF;
+    return hp == kHpNone ? -1 : static_cast<int>(hp);
+}
+
+namespace {
+// The host stands in the map we are in (its game has the same characters), as it last said.
+bool host_in_our_map() {
+    const int here = game::map_id();
+    return here != -1 && g_state.host_map != -1 &&
+           (static_cast<uint32_t>(here) & 0xFFFF0000u) == (static_cast<uint32_t>(g_state.host_map) & 0xFFFF0000u);
+}
+
+bool reset_window(ULONGLONG ms) {
+    const uintptr_t wcm = world_chr_man();
+    uint32_t state = 0;
+    if (wcm && read32(wcm + kWorldResetField, &state) && state != 0) return true;
+    return g_world_reset_at && GetTickCount64() - g_world_reset_at < ms;
+}
+}  // namespace
+
+// When the load we are in (or the last one) began (tick); 0 none yet.
 ULONGLONG g_load_began_at = 0;
-void npc_death_tick() {}
-void set_chr_disabled(uintptr_t, int) {}
+
+namespace {
+// A world reset (a rest) came since the current load began: the host's list of the dead it applies is from before it.
+bool rest_during_load() { return g_load_began_at && g_world_reset_at && g_world_reset_at >= g_load_began_at; }
+
+// The host's own scripted NPC deaths (2004[04] Force Character Death: 0x4896D0 sets the souls bit (0x331030) and
+// kills (0x32CA20 at 0x489769); PTDE 0xD799E0 set the souls bit at chr+0x200 and called SetHP(chr, 0)) wait while
+// another player stands at the NPC. Oscar dies once he has been talked to and the player is in the hall or the
+// corridor (11810530: talk flag 11810590-592 and 10000 in 1812121 / 1812990): the player who talked, in vanilla,
+// after the talk. In a session the guest's talk flag reached the host's game in the middle of the talk, after the
+// Estus and before the key, while the host lay dead in the Asylum Demon's hall (1812990): the host's game killed him
+// at once and his death event dropped the key on the floor (2026-10-26). A host standing in the hall would have done
+// the same. The death goes ahead once no other player stands within kTalkReach of the NPC (the talker has walked
+// away, as the event means), or after kNpcDeathWait.
+constexpr uintptr_t kForceDeathKill = 0x489769;  // the kill call of Force Character Death
+constexpr uintptr_t kRetForceDeath = 0x48976E;   // PTDE 0x00D79A0C (its SetHP call's return)
+constexpr float kTalkReach = 5.0f;
+constexpr double kNpcDeathWait = 120.0;
+std::map<uintptr_t, double> g_npc_deaths;  // the host's NPC -> since when its scripted death waits (cleared on loads)
+
+bool player_at(uintptr_t chr, float reach) {
+    game::Vec3 at{};
+    if (!chr || !game::chr_position(chr, &at)) return false;
+    for (uintptr_t p : game::remote_player_chrs()) {
+        game::Vec3 pos{};
+        uint32_t php = 0;
+        if (!p || !read32(p + kChrHp, &php) || static_cast<int>(php) <= 0 || !game::chr_position(p, &pos)) continue;
+        const float dx = pos.x - at.x, dy = pos.y - at.y, dz = pos.z - at.z;
+        if (dx * dx + dy * dy + dz * dz <= reach * reach) return true;
+    }
+    return false;
+}
+
+int npc_entity(uintptr_t chr) { return chr_int(chr, kChrEntity); }
+
+bool hold_npc_death(uintptr_t chr, int cur, uint32_t team) {
+    if (!g_state.active || !g_state.host || cur <= 0 || (team != 8 && team != 9)) return false;
+    if (!player_at(chr, kTalkReach)) return false;
+    if (g_npc_deaths.emplace(chr, seconds()).second) {
+        LOG_INFO("[coop] The scripted death of our NPC %d waits: another player stands at it (talking?)",
+                 npc_entity(chr));
+    }
+    return true;
+}
+
+// The game's kill, decided by our caller (its own SetHP passes).
+void kill_decided(uintptr_t chr) {
+    const bool was = t_kill_decided;
+    t_kill_decided = true;
+    __try {
+        game_fn<KillFn>(kKillChr)(chr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    t_kill_decided = was;
+}
+}  // namespace
+
+void npc_death_tick() {
+    if (g_npc_deaths.empty()) return;
+    if (game::loading() || !g_state.active) {
+        g_npc_deaths.clear();
+        return;
+    }
+    for (auto it = g_npc_deaths.begin(); it != g_npc_deaths.end();) {
+        const uintptr_t chr = it->first;
+        uint32_t cur = 0;
+        if (!read32(chr + kChrHp, &cur) || static_cast<int>(cur) <= 0) {
+            it = g_npc_deaths.erase(it);
+            continue;
+        }
+        const bool waited = seconds() - it->second > kNpcDeathWait;
+        if (!waited && player_at(chr, kTalkReach + 1.0f)) {
+            ++it;
+            continue;
+        }
+        LOG_INFO("[coop] Our NPC %d's scripted death goes ahead (%s)", npc_entity(chr),
+                 waited ? "time limit" : "no other player stands at it now");
+        it = g_npc_deaths.erase(it);
+        // What Force Character Death does after the souls bit (set when it was held): the kill (PTDE: SetHP(chr, 0)).
+        kill_decided(chr);
+    }
+}
+
+// An invader's copies of the bosses the host's world has already beaten (2.8.0). An invader's game runs the host's
+// world on whatever its visited-world store held (a host of 2.8.0 sends its flags; an older one does not), so such a
+// boss stands alive in it, and the host's HP report (0: the host's game has no such boss) puts it at 0 the moment its
+// map loads. Its own map event then takes that for its defeat: the defeat flag, the music, its souls, and the kick
+// that sends phantoms home (2026-11-27, the Deck invading kicuch's 2.4.0 world: up the Firelink lift, the Taurus
+// Demon and the Bell Gargoyles "died" at once and the invader went home; in Darkroot the Moonlight Butterfly).
+// While we invade, a boss with a health bar whose fight has not begun here (g_awake_bosses: our gauge, a co-op
+// player's, an event animation on it, its AI on) and while no co-op player is in a boss fight keeps its health
+// against that report and is disabled instead, as the beaten boss is in the host's world. A real fight (a co-op
+// player's gauge up) lets the report kill it, and the game's own kick follows as in vanilla.
+namespace {
+std::set<uintptr_t> g_beaten_hide;  // copies to disable at the next tick (not inside the game's SetHP)
+std::set<int> g_beaten_told;
+
+bool hold_beaten_boss(uintptr_t chr, int hp, uintptr_t ret, int* keep) {
+    if (hp > 0 || !chr || !g_state.active || !g_state.invader) return false;
+    if (ret != kRetHpSync && ret != kRetHostDeadList) return false;
+    uint32_t cur = 0, entity = 0;
+    if (!read32(chr + kChrHp, &cur) || static_cast<int>(cur) <= 0 || !read32(chr + kChrEntity, &entity)) return false;
+    const int e = static_cast<int>(entity);
+    if (!gauge_boss(e) || g_awake_bosses.count(e) || g_state.teammate_boss_fight) return false;
+    for (const spectate::Teammate& t : spectate::targets()) {  // the co-op players of the world we invade
+        if (t.boss_fight) return false;
+    }
+    *keep = static_cast<int>(cur);
+    g_beaten_hide.insert(chr);
+    if (g_beaten_told.size() < 20 && g_beaten_told.insert(e).second) {
+        LOG_INFO("[coop] Boss %d: the host's %s puts it at 0 while its fight has not begun anywhere (beaten in the "
+                 "host's world): kept and disabled here, not killed (no defeat, music or kick)", e,
+                 ret == kRetHpSync ? "HP report" : "list of the dead");
+    }
+    return true;
+}
+
+constexpr uintptr_t kSetDisabledChr = 0x325B20;  // PTDE 0x00E69A40 (rcx chr, dl disabled; summons.cpp kSetDisabled)
+using SetDisabledFn = void (*)(uintptr_t chr, bool disabled);
+}  // namespace
+
+void set_chr_disabled(uintptr_t chr, int disabled) {
+    __try {
+        game_fn<SetDisabledFn>(kSetDisabledChr)(chr, disabled != 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void disable_chr(uintptr_t chr) { set_chr_disabled(chr, 1); }
-void beaten_boss_tick() {}
+
+void beaten_boss_tick() {
+    if (g_beaten_hide.empty()) return;
+    if (game::loading() || !g_state.invader) {
+        g_beaten_hide.clear();
+        return;
+    }
+    for (uintptr_t chr : g_beaten_hide) disable_chr(chr);
+    g_beaten_hide.clear();
+}
+
+namespace {
+int set_hp_value(uintptr_t chr, int hp, uintptr_t ret) {
+    int keep = 0;
+    if (hold_beaten_boss(chr, hp, ret, &keep)) return keep;
+    if (hp <= 0 && chr && ret == kRetForceDeath && g_state.host && !g_state.invader) {
+        uint32_t cur = 0, team = 0;
+        if (read32(chr + kChrHp, &cur) && read32(chr + kChrTeam, &team) &&
+            hold_npc_death(chr, static_cast<int>(cur), team)) {
+            return static_cast<int>(cur);
+        }
+    }
+    if (hp > 0 || !chr || !g_state.active || !g_state.guest || g_state.invader) return hp;
+    uint32_t cur = 0, team = 0, max_hp = 0;
+    if (!read32(chr + kChrHp, &cur) || static_cast<int>(cur) <= 0 || !read32(chr + kChrTeam, &team) ||
+        !read32(chr + kChrHpMax, &max_hp) || static_cast<int>(max_hp) <= 0) {
+        return hp;
+    }
+    // The world's enemies through a rest: the host's word about them from before it. The 2026-11-15 reset trace
+    // (21:46, host resting at the Burg bonfire, guest by the merchant): 0.3 to 0.6 s after the reset, the host's HP
+    // report (kRetHpSync) set the hollows the guest had killed before the rest, back at full health in the guest's
+    // game, to 0 (the host's game had not sent their new health yet; it came 1.4 s after the reset). A copy at 0 HP
+    // begins its death in its next update; the report's full health came in the middle of it, and the death ended
+    // anyway (the kill, 2 to 4 s after the reset) and paid the guest the souls again. The host's copies, moved by the
+    // guest's game, died with it, and paid the host too: "they respawn but die instantly". A guest that joined during
+    // the host's rest got the same from the host's list of its dead (kRetHostDeadList, 21:42: the list was built
+    // before the rest, and the load that applies it ended 5 s after). After a rest every enemy is back; one that is to
+    // stay dead (a Black Knight, Capra's second pair of dogs) is disabled and killed again by its own map event in
+    // every game (Force Character Death, another caller), before any of this arrives. So a guest keeps the health of
+    // a living enemy that the host's report would kill within kStaleReportWindow after a world reset (those reports
+    // came 0.0 to 0.6 s after it; the host's next one, its health after the rest, 1.4 s after), and that the host's
+    // list would kill in a load a rest came during.
+    if (team != 8 && team != 9) {
+        constexpr ULONGLONG kStaleReportWindow = 2000;
+        const bool stale = (ret == kRetHpSync && reset_window(kStaleReportWindow)) ||
+                           (ret == kRetHostDeadList && rest_during_load());
+        if (team < 6 || !stale) return hp;
+        static int lines = 0;
+        if (++lines <= 30) {
+            LOG_INFO("[coop] Enemy %p (entity %d, team %u, HP %d/%d): the host's %s from before the rest would kill "
+                     "it; it lives on here", reinterpret_cast<void*>(chr), chr_int(chr, kChrEntity), team,
+                     static_cast<int>(cur), static_cast<int>(max_hp), ret == kRetHpSync ? "HP report" : "list of the dead");
+        }
+        return static_cast<int>(cur);
+    }
+    if (reset_window(5000)) {
+        if (++g_hp_saves <= 20) {
+            LOG_INFO("[coop] The host's NPC %p (HP %d/%d, team %u) is kept alive during our world reset (the host's "
+                     "game decides its NPCs' deaths)", reinterpret_cast<void*>(chr), static_cast<int>(cur),
+                     static_cast<int>(max_hp), team);
+        }
+        return 1;
+    }
+    if (ret == kRetHpSync || ret == kRetHostDeadList) {
+        g_host_killed.insert(chr);  // alive until now: the host's own report kills it here
+        return hp;
+    }
+    if (!host_in_our_map()) return hp;
+    // No report at all: the host's game is loading and has not sent this character's HP yet, and it still decides
+    // (its report of the death comes through the sync above).
+    const int reported = host_reported_hp(chr);
+    if (reported == 0) return hp;
+    if (++g_hp_kept <= 20) {
+        if (reported > 0) {
+            LOG_INFO("[coop] The host's NPC %p (HP %d/%d, team %u) stays alive here: the host's game reports it "
+                     "alive (HP %d; from %llX)", reinterpret_cast<void*>(chr), static_cast<int>(cur),
+                     static_cast<int>(max_hp), team, reported, note_va(ret));
+        } else {
+            LOG_INFO("[coop] The host's NPC %p (HP %d/%d, team %u) stays alive here: the host's game has not "
+                     "reported its HP (loading?; from %llX)", reinterpret_cast<void*>(chr), static_cast<int>(cur),
+                     static_cast<int>(max_hp), team, note_va(ret));
+        }
+    }
+    return 1;
+}
+
+// The 2026-11-15 tests: Burg hollows that had died before the host's rest came back with it and died again 2 to 3 s
+// later, in both games, their souls paid again. Which call takes them back to 0 is not known yet: for 15 s after a
+// world reset (ours or another player's), every HP change and direct kill that takes a character other than a
+// player (team 6 and up) from above 0 to 0, or brings one at 0 back, is logged with its caller.
+int g_reset_trace_lines = 0;
+
+void reset_trace(uintptr_t chr, int result, uintptr_t ret, const char* what) {
+    if (g_reset_trace_lines >= 80 || !chr || !g_state.active || !reset_window(15000)) return;
+    uint32_t cur = 0, max_hp = 0, team = 0, entity = 0, rate = 0;
+    uintptr_t current = 0, own = 0, net = 0;
+    if (!read32(chr + kChrHp, &cur) || !read32(chr + kChrTeam, &team) || team < 6) return;
+    const bool down = result <= 0 && static_cast<int>(cur) > 0;
+    const bool up = result > 0 && static_cast<int>(cur) <= 0;
+    if (!down && !up) return;
+    ++g_reset_trace_lines;
+    read32(chr + kChrHpMax, &max_hp);
+    read32(chr + kChrEntity, &entity);
+    read32(chr + kChrRate, &rate);
+    read_ptr(chr + kChrCurCtrl, &current);
+    read_ptr(chr + kChrOwnCtrl, &own);
+    read_ptr(chr + kChrNetCtrl, &net);
+    const uintptr_t wcm = world_chr_man();
+    uint32_t state = 0;
+    if (wcm) read32(wcm + kWorldResetField, &state);
+    LOG_INFO("[coop] Reset trace: %p (entity %d, team %u) HP %d/%d -> %d by %s from %llX (reset %s, %.1f s after; "
+             "moved by %s, rate %d)", reinterpret_cast<void*>(chr), static_cast<int>(entity), team,
+             static_cast<int>(cur), static_cast<int>(max_hp), result, what, note_va(ret), state ? "running" : "done",
+             (GetTickCount64() - g_world_reset_at) / 1000.0,
+             !current ? "nothing" : current == own ? "this game" : current == net ? "another game" : "neither",
+             static_cast<int>(rate));
+}
+
+bool kill_allowed(uintptr_t chr, uintptr_t ret) {
+    const int result = set_hp_value(chr, 0, ret);
+    reset_trace(chr, result, ret, "kill");
+    return result == 0;
+}
+
+int set_hp_traced(uintptr_t chr, int hp, uintptr_t ret) {
+    const int result = set_hp_value(chr, hp, ret);
+    reset_trace(chr, result, ret, "SetHP");
+    return result;
+}
+
+// SetHP: rcx = chr, edx = hp; the return address says who asks.
+uintptr_t hk_set_hp(uintptr_t chr, int hp) {
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress()) - image();
+    if (ret == kRetKillSetHp) {
+        // A kill's own HP 0. Those of the kills below were decided at their calls; one from another caller (an
+        // Arxan-hidden one: the kill has 4 static callers here, PTDE's 8) goes ahead as the game's own (PTDE held it
+        // as above: runtime check). Its caller's return address is past the kill's frame (push rbx, 20h of shadow).
+        if (!t_kill_decided && hp <= 0) {
+            static int lines = 0;
+            if (++lines <= 20) {
+                const uintptr_t from = *reinterpret_cast<uintptr_t*>(
+                    reinterpret_cast<uintptr_t>(_AddressOfReturnAddress()) + 0x30);
+                LOG_INFO("[coop] Kill of %p (entity %d) from %llX: not a caller the rules know; it goes ahead",
+                         reinterpret_cast<void*>(chr), chr_int(chr, kChrEntity), note_va(from - image()));
+            }
+        }
+        return reinterpret_cast<SetHpFn>(g_set_hp_orig)(chr, hp);
+    }
+    return reinterpret_cast<SetHpFn>(g_set_hp_orig)(chr, set_hp_traced(chr, hp, ret));
+}
+
+// The kills that follow a SetHP this hook has ruled on: the world's damage pass (0x36F269, after 0x36F1C0's SetHP), the
+// HP sync (0x37284E, after kRetHpSync) and the HP packet (0x3955CE, after 0x3955BD's). The first two kill when the
+// character's HP is at 0 after it; the HP packet asks whether the value it set was 0, which a held SetHP did not set:
+// as PTDE's HP 0 (where the death followed from the HP alone), the kill goes ahead only at HP 0.
+constexpr uintptr_t kKillsAfterSetHp[] = {0x36F269, 0x37284E, 0x3955CE};
+
+uintptr_t hk_kill_after_set_hp(uintptr_t chr) {
+    uint32_t cur = 0;
+    if (chr && read32(chr + kChrHp, &cur) && static_cast<int>(cur) > 0) return 0;
+    kill_decided(chr);
+    return 0;
+}
+
+// Force Character Death's kill: PTDE's SetHP(chr, 0) there (kRetForceDeath) is ruled on as before; a held one sets
+// what PTDE's SetHP set and kills nothing.
+uintptr_t hk_kill_force_death(uintptr_t chr) {
+    const int result = set_hp_traced(chr, 0, kRetForceDeath);
+    if (result <= 0) {
+        kill_decided(chr);
+    } else {
+        __try {
+            reinterpret_cast<SetHpFn>(g_set_hp_orig)(chr, result);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return 0;
+}
+
+// The host's list of its dead (0x36AEF0, from the reader 0x372D10; PTDE 0xE44150 from 0xE40EC0) kills each with
+// 0x32B890(chr, 0, 0, 0) at 0x36AFB0 (an Arxan stub; PTDE: its death cause, then the kill 0xE6B4E0).
+constexpr uintptr_t kDeadListKill = 0x36AFB0;
+constexpr uintptr_t kDeadListKillFn = 0x32B890;
+using DeadListKillFn = uintptr_t (*)(uintptr_t chr, uintptr_t a, uintptr_t b, uintptr_t c);
+uintptr_t g_dead_list_kill = 0;
+
+uintptr_t hk_dead_list_kill(uintptr_t chr, uintptr_t a, uintptr_t b, uintptr_t c) {
+    if (!kill_allowed(chr, kRetHostDeadList)) return 0;
+    const bool was = t_kill_decided;
+    t_kill_decided = true;
+    const uintptr_t r = reinterpret_cast<DeadListKillFn>(g_dead_list_kill)(chr, a, b, c);
+    t_kill_decided = was;
+    return r;
+}
+}  // namespace
+
+bool install_set_hp() {
+    // mov [rsp+10h],edx ; push rbx ; sub rsp,20h ; test byte ptr [rcx+524h],40h
+    static const uint8_t k[16] = {0x89, 0x54, 0x24, 0x10, 0x53, 0x48, 0x83, 0xEC,
+                                  0x20, 0xF6, 0x81, 0x24, 0x05, 0x00, 0x00, 0x40};
+    g_set_hp_orig = detour(kSetHp, k, sizeof(k), reinterpret_cast<void*>(&hk_set_hp));
+    return hooked(g_set_hp_orig != nullptr, kSetHp);
+}
+
+int install_kills() {
+    int bad = 0;
+    for (uintptr_t site : kKillsAfterSetHp) {
+        if (!hooked(redirect_call(site, kKillChr, reinterpret_cast<const void*>(&hk_kill_after_set_hp)), site)) ++bad;
+    }
+    if (!hooked(redirect_call(kForceDeathKill, kKillChr, reinterpret_cast<const void*>(&hk_kill_force_death)),
+                kForceDeathKill)) {
+        ++bad;
+    }
+    if (!hooked(redirect_call(kDeadListKill, kDeadListKillFn, reinterpret_cast<const void*>(&hk_dead_list_kill),
+                              &g_dead_list_kill), kDeadListKill)) {
+        ++bad;
+    }
+    return bad;
+}
+
+// ================================================================ not ported yet
+// PTDE rules.cpp lines 2391-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
+// initial values. Each moves up as its section is ported.
+
 uintptr_t obj_by_entity(int) { return 0; }
 void invader_walls_tick() {}
 const uintptr_t kRetWarpList = 0x6ED7F0;   // PTDE 0x00C40A5F (call 0x6ED7EB in 0x6ED740, through the wrapper 0x4F57A0)
@@ -1951,6 +2753,7 @@ int install_first_half() {
     failed += install_one("guest placement", install_place_choice());
     failed += install_one("arrival chr type", install_arrival());
     failed += install_one("LuaCallStart filter", install_lua_call_start());
+    failed += install_boss_rewards();
     failed += install_one("LockSession", install_lock_session());
     failed += install_one("event flag dual write", install_set_flag());
     {
@@ -1963,10 +2766,15 @@ int install_first_half() {
     failed += install_one("bonfire party check", install_has_party_bonfire());
     failed += install_one("talk party check", install_has_party_talk());
     failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);
+    failed += install_one("a guest's kills give full souls", install_kill_souls_client());
+    failed += install_one("a kill pays only in a game that runs the enemy", install_kill_reward());
+    failed += install_one("a guest's HP tests skip missing characters", install_hp_rate());
+    failed += install_one("the host's NPCs live through a guest's rest", install_set_hp());
+    failed += install_one("the host's NPCs live through a guest's rest (kills)", install_kills() == 0);
     failed += install_one("map event working flags stay local", install_event_step());
     failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
     failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 1736-4078 are not ported to Remastered yet (their hooks are not in)");
+    LOG_INFO("[coop] Rules, first half: PTDE lines 2391-4078 are not ported to Remastered yet (their hooks are not in)");
     return failed;
 }
 

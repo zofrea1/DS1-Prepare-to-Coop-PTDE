@@ -10,7 +10,7 @@
 // - The multiplayer event's trigger (PTDE's 2003[16] call 0xBC1F77): our own game's event is seen at the capture
 //   (extra, `sent`), so the trigger site (0x7D0E93 on Remastered, bells.cpp's) is not hooked a second time.
 // - The game's links (PTDE's node table at 0x1362DCC, read where DSCM reads it): Remastered has none; Prepare to
-//   Co-op's own links (D31) are the carrier's, and are not counted here yet (link_count 0).
+//   Co-op's own links (D31) are counted instead (link_count: session::linked_nodes()).
 // - The search for Prepare to Co-op lobby owners (ptc_game) and the census of the Dark Souls games on Spacewar are
 //   left out: every item comes over Prepare to Co-op's own channel from a Prepare to Co-op game, and the Remastered
 //   game makes no node search of its own (steam.cpp). The Gravelord guard keeps its rule for the curse's end.

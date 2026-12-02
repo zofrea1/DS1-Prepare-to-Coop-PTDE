@@ -7504,6 +7504,149 @@ void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint32_t
     steam::send(to, buf.data(), static_cast<uint32_t>(buf.size()), true);
 }
 
+// ---------------------------------------------------------------- linked nodes (D31)
+// PTDE's games each link with a few others (its node network's neighbours) and pass the online extras along those
+// links. Remastered's stand-in: our session's players, plus, while we host, up to kLinksOut other Prepare to Co-op
+// hosts found by our own lobby search (any edition whose build takes links: its lobby has kLobbyKeyLinks), re-chosen
+// every kLinkPick seconds as PTDE's neighbours are. Our choice is published in our lobby (kLobbyKeyLinks), so a link
+// is mutual: a game accepts the P2P session of the games it chose and of those whose lobby names it (at most
+// kLinksIn), and takes only NetExtra from them.
+constexpr double kLinkPick = 60.0;
+constexpr size_t kLinksOut = 3, kLinksIn = 8;
+SRWLOCK g_link_lock = SRWLOCK_INIT;
+std::vector<uint64_t> g_links_out;             // under g_link_lock: the hosts we chose
+std::set<uint64_t> g_links_in;                 // under g_link_lock: the hosts that chose us (accepted)
+std::map<uint64_t, std::string> g_link_names;  // under g_link_lock: owner -> its lobby's links, last search
+double g_link_picked = -1e9;
+int g_link_gen = 0;
+
+bool in_route(uint64_t id) {
+    AcquireSRWLockShared(&g_route_lock);
+    const bool ok = g_route.count(id) > 0;
+    ReleaseSRWLockShared(&g_route_lock);
+    return ok;
+}
+
+bool lobby_member(uint64_t id) {
+    if (!g_lobby) return false;
+    const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
+    return std::find(members.begin(), members.end(), id) != members.end();
+}
+
+bool names_us(const std::string& links) {
+    const std::string me = std::to_string(steam::self());
+    size_t at = 0;
+    while (at <= links.size()) {
+        const size_t end = std::min(links.find(',', at), links.size());
+        if (links.compare(at, end - at, me) == 0) return true;
+        at = end + 1;
+    }
+    return false;
+}
+
+// Any thread (Steam's session request): a link's session is let in.
+bool link_accepts(uint64_t peer) {
+    AcquireSRWLockExclusive(&g_link_lock);
+    bool ok = std::find(g_links_out.begin(), g_links_out.end(), peer) != g_links_out.end() || g_links_in.count(peer);
+    if (!ok) {
+        const auto it = g_link_names.find(peer);
+        if (it != g_link_names.end() && g_links_in.size() < kLinksIn && names_us(it->second)) {
+            g_links_in.insert(peer);
+            ok = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_link_lock);
+    return ok;
+}
+
+bool is_link(uint64_t peer) {
+    AcquireSRWLockShared(&g_link_lock);
+    const bool ok =
+        std::find(g_links_out.begin(), g_links_out.end(), peer) != g_links_out.end() || g_links_in.count(peer);
+    ReleaseSRWLockShared(&g_link_lock);
+    return ok;
+}
+
+void drop_link(uint64_t peer) {
+    AcquireSRWLockExclusive(&g_link_lock);
+    const auto it = std::find(g_links_out.begin(), g_links_out.end(), peer);
+    const bool out = it != g_links_out.end();
+    if (out) g_links_out.erase(it);
+    const bool in = g_links_in.erase(peer) > 0;
+    ReleaseSRWLockExclusive(&g_link_lock);
+    if (out || in) LOG_INFO("[coop] Online extras: the link with %s is gone", steam::persona(peer).c_str());
+}
+
+void publish_links() {
+    std::string text;
+    AcquireSRWLockShared(&g_link_lock);
+    for (uint64_t id : g_links_out) text += (text.empty() ? "" : ",") + std::to_string(id);
+    ReleaseSRWLockShared(&g_link_lock);
+    steam::set_lobby_data(g_lobby, kLobbyKeyLinks, text.empty() ? "0" : text.c_str());  // "0": takes links, chose none
+}
+
+// Game thread, every frame: while we host, our links are chosen again every kLinkPick seconds.
+void pick_links() {
+    if (!hosting()) {
+        AcquireSRWLockExclusive(&g_link_lock);
+        const bool had = !g_links_out.empty() || !g_links_in.empty();
+        g_links_out.clear();
+        g_links_in.clear();
+        g_link_names.clear();
+        ReleaseSRWLockExclusive(&g_link_lock);
+        if (had) LOG_INFO("[coop] Online extras: our links with other worlds end (we no longer host)");
+        g_link_picked = -1e9;
+        return;
+    }
+    if (now() - g_link_picked < kLinkPick) return;
+    if (g_link_picked < 0) publish_links();  // our lobby says it takes links from the start
+    g_link_picked = now();
+    const int gen = ++g_link_gen;
+    steam::find_lobbies({{"ptdesc", "1"}}, 50, [gen](std::vector<uint64_t> found) {
+        if (gen != g_link_gen || !hosting()) return;
+        const uint64_t me = steam::self();
+        std::map<uint64_t, std::string> names;
+        std::vector<uint64_t> candidates;
+        for (uint64_t l : found) {
+            const uint64_t owner = steam::lobby_owner(l);
+            if (l == g_lobby || !owner || owner == me || !same_version(lobby_version(l))) continue;
+            const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
+            if (links.empty()) continue;  // a build that takes no links
+            names[owner] = links;
+            if (!in_route(owner)) candidates.push_back(owner);
+        }
+        static std::mt19937_64 rng(static_cast<uint64_t>(GetTickCount64()) ^ me);
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        AcquireSRWLockExclusive(&g_link_lock);
+        // The hosts we chose that are still there stay; the rest of our places go to others found.
+        std::vector<uint64_t> out;
+        for (uint64_t id : g_links_out) {
+            if (names.count(id) && std::find(candidates.begin(), candidates.end(), id) != candidates.end()) {
+                out.push_back(id);
+            }
+        }
+        for (uint64_t id : candidates) {
+            if (out.size() >= kLinksOut) break;
+            if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+        }
+        const bool changed = out != g_links_out;
+        g_links_out = out;
+        // Those that chose us stay linked while their lobby still names us.
+        for (auto it = g_links_in.begin(); it != g_links_in.end();) {
+            const auto n = names.find(*it);
+            it = n != names.end() && names_us(n->second) ? std::next(it) : g_links_in.erase(it);
+        }
+        g_link_names = std::move(names);
+        const size_t in = g_links_in.size();
+        ReleaseSRWLockExclusive(&g_link_lock);
+        if (changed) {
+            publish_links();
+            LOG_INFO("[coop] Online extras: linked with %zu other world(s) we chose, %zu that chose us (%zu found)",
+                     out.size(), in, found.size());
+        }
+    });
+}
+
 uint8_t game_of_peer(uint64_t id) {
     const auto it = g_peer_game.find(id);
     return it == g_peer_game.end() ? static_cast<uint8_t>(kGameRemastered) : it->second;
@@ -7600,6 +7743,7 @@ bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& by
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     NetExtraMsg m{};
     if (size < sizeof(m)) return;
+    if (!is_link(from) && !in_route(from)) return;  // not a game we are linked with
     std::memcpy(&m, data, sizeof(m));
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;
@@ -7687,6 +7831,7 @@ void pump_game_frames() {
     crossplay::drain_to_game(&frame_to_game);
     release_held();
     crossplay::tick();
+    pick_links();
     carry_extras();
     log_session_keys();
 }
@@ -7710,6 +7855,8 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         std::memcpy(out, data, sizeof(*out));
         return true;
     };
+    // A game linked with ours only for the online extras (D31) is heard only for them.
+    if (h.type != kNetExtra && is_link(from) && !in_route(from) && !lobby_member(from)) return;
     // A kPong only shows the host's game is running, not that it still has us in its session.
     if (g_role == Role::Guest && from == g_host && h.type != kPong) g_host_heard = now();
     // A player we dropped for silence is still playing in our world as far as they know (a machine woken from
@@ -7731,7 +7878,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     // the host of another world, and a player of our group still out says so while not in our session (each checks who
     // it is from).
     if (g_role == Role::Host && h.type != kHello && h.type != kBye && h.type != kPing && h.type != kGroupAsk &&
-        h.type != kGroupAnswer && h.type != kGroupHere && h.type != kCurse && !admitted(from)) {
+        h.type != kGroupAnswer && h.type != kGroupHere && h.type != kCurse && h.type != kNetExtra && !admitted(from)) {
         static int lines = 0;
         // a joiner's status, gait and animations are sent before the answer comes
         if (h.type != kInfo && h.type != kGait && h.type != kAnim && ++lines <= 50) {
@@ -9905,12 +10052,14 @@ void set_callbacks() {
     // also before Steam's word that they entered (on_lobby_member, which accepts them too).
     steam::set_accept_check([](uint64_t peer) {
         if (g_role == Role::Host && holds_place(peer)) return true;
+        if (link_accepts(peer)) return true;  // D31: a game linked with ours for the online extras
         if (!g_lobby) return false;
         const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
         return std::find(members.begin(), members.end(), peer) != members.end();
     });
     steam::on_p2p_failed([](uint64_t peer_id, int error) {
         LOG_INFO("[coop] P2P with %016llx failed (%d)", static_cast<unsigned long long>(peer_id), error);
+        drop_link(peer_id);
         steam::close(peer_id);
         g_p2p_failed[peer_id] = now();
         // A player in the session stays until drop_quiet_players finds them quiet: the link often comes back.
@@ -10956,12 +11105,19 @@ void curse_knock_tick() {
 void gravelord_invitation() { g_nito_seen.fetch_add(1); }
 
 std::vector<uint64_t> linked_nodes() {
-    // D31, first stage: the players of our PTC session (the game's frames' route), of either game. The up to three
-    // other PTC games found by our own lobby search (PTDE's neighbours' stand-in) are not chosen yet.
+    // D31: the players of our PTC session (the game's frames' route), of either game, and the worlds our host's game
+    // linked with (pick_links).
     std::vector<uint64_t> out;
     AcquireSRWLockShared(&g_route_lock);
     for (const auto& [id, game] : g_route) out.push_back(id);
     ReleaseSRWLockShared(&g_route_lock);
+    AcquireSRWLockShared(&g_link_lock);
+    for (uint64_t id : g_links_out) out.push_back(id);
+    for (uint64_t id : g_links_in) out.push_back(id);
+    ReleaseSRWLockShared(&g_link_lock);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    out.erase(std::remove(out.begin(), out.end(), steam::self()), out.end());
     return out;
 }
 

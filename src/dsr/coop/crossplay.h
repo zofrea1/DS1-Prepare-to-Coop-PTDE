@@ -60,7 +60,6 @@ struct Local {
     uint32_t pgd11c = 0;      // type 6 +0x54
     uint32_t pgd1b8 = 0;      // type 6 +0x58
     uint8_t b5c = 0;          // type 6 +0x5C
-    float aim[3] = {0, 0, 0}; // type 35's vector (what 0x14C5B0 writes; runtime check)
 };
 
 enum class Verdict { Ok, Drop };
@@ -92,6 +91,11 @@ public:
     static int map_pc(uint32_t event, int pc, bool to_dsr);
     static bool speffect_in_ptde(uint32_t id);
     static bool bullet_in_ptde(uint32_t id);
+    // Type 35 toward Remastered: the request's source its receiver checks (section 3.6).
+    struct Sp35From {
+        int32_t atk, bullet, slot;
+    };
+    static Sp35From sp35_source(uint32_t id);
 
     // Floor item entries seen (type 42 subtypes 3/4) by handle: the PTDE layout's 0x90 bytes and Remastered's 12 more.
     struct Entry {

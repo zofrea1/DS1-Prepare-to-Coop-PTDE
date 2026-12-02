@@ -603,6 +603,7 @@ static_assert(sizeof(LobbyEnterMsg) == 24, "LobbyEnter_t");
 
 std::vector<uint8_t> g_invite;  // one of our invitations, the pattern
 size_t g_invite_lobby_at = 0;   // where our lobby id was in it
+size_t g_invite_self_at = 0;    // where our Steam id (the host's online id) was in it, 0 if not once
 uint64_t g_dummy = 0;           // the synthetic lobby we answer for (game thread)
 uint64_t g_dummy_host = 0;
 std::vector<uint64_t> g_dummy_members;
@@ -776,6 +777,118 @@ void lobby_enter_tick() {
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
 }
 
+// ---------------------------------------------------------------- an invitation of our own making (10.3)
+// What the game's builder makes while it hosts (SessionLight vt+0x10, 0x729B20, through the constructor 0x6F9BF0) is
+// an NRSessionSearchResult: the session's attributes (+4, from SessionLight+0x88), the host's name (+0x10), the host's
+// online id (+0x30: a counted SteamOnlineIDData, its Steam id), the lobby id as the result's data (+0x34 / +0x38, 8
+// bytes) and DLNR's version (+0x3C). game::build_invitation serializes it (0x6F8EE0) behind [join type][flag]. The
+// builder makes nothing while the game does not host, so the join's invitation is made here: an empty result
+// (0x6F95D0: no attributes, no name), the host's online id from the game's id factory (as the accept makes one,
+// 0x72B886), the lobby id as data in DLNR's memory (the result's destructor frees it there, 0x6F92FD), the version
+// as the constructor sets it; then the game's serializer. Only the joiner's game reads it (JoinSession 0xD2D320 checks
+// the data, 0x6F8D80); nothing of it goes to the Remastered host.
+constexpr uint32_t kResultInit = 0x006F95D0;       // thiscall(result)
+constexpr uint32_t kResultDtor = 0x006F9290;       // thiscall(result)
+constexpr uint32_t kResultValid = 0x006F8D80;      // thiscall(result) -> al: it has data
+constexpr uint32_t kResultSerialize = 0x006F8EE0;  // thiscall(result, ostream*) -> al; ret 4
+constexpr uint32_t kResultOnlineId = 0x30;         // holder: a counted SteamOnlineIDData*
+constexpr uint32_t kResultData = 0x34;             // void*, its size at +0x38
+constexpr uint32_t kResultVersion = 0x3C;          // u16
+constexpr uint32_t kIdSystem = 0x00705010;         // () -> the online id system ([0x1362E28], made if none)
+constexpr uint32_t kIdMake = 0x00703A80;           // thiscall(system, holder* out, data*, size, 0) -> out; ret 0x10
+constexpr uint32_t kHolderAssign = 0x00700710;     // thiscall(holder*, const holder* src); ret 4
+constexpr uint32_t kHolderRelease = 0x00713470;    // thiscall(holder*)
+constexpr uint32_t kNetSystem = 0x00709740;        // () -> DLNR's system ([0x13630B0])
+constexpr uint32_t kNetVersion = 0x007090B0;       // thiscall(system) -> u16 (its +0x44)
+constexpr uint32_t kNetAllocator = 0x00707E50;     // () -> DLNR's allocator: vt+0x28 alloc(size, align), vt+0x34 free
+constexpr uint32_t kOutStreamCtor = 0x00592650;    // thiscall(stream, buf, cap); ret 8
+constexpr uint32_t kOutStreamWrite = 0x00592910;   // thiscall(stream, src, n); ret 8
+constexpr uint32_t kOutStreamSize = 0x00592780;    // thiscall(stream) -> bytes written
+constexpr uint32_t kOutStreamDtor = 0x00467560;    // thiscall(stream)
+
+using ThisFn = void(__fastcall*)(void*, void*);
+
+// Game thread. False with `why` set when a step fails.
+bool make_own_invitation(uint64_t lobby, uint64_t host, int32_t join_type, int32_t flag, std::vector<uint8_t>* out,
+                         const char** why) {
+    if (!lobby || !host || !out) {
+        *why = "no lobby or host";
+        return false;
+    }
+    alignas(16) uint8_t result[0x200] = {};
+    alignas(16) uint8_t stream[0x80] = {};
+    uint8_t buf[0x200] = {};
+    reinterpret_cast<ThisFn>(kResultInit)(result, nullptr);
+    bool ok = false;
+    do {
+        const uint32_t ids = reinterpret_cast<uint32_t(__cdecl*)()>(kIdSystem)();
+        if (!ids) {
+            *why = "the game's online id system is not there";
+            break;
+        }
+        uint32_t made = 0;
+        reinterpret_cast<void*(__fastcall*)(uint32_t, void*, uint32_t*, const uint64_t*, uint32_t, uint32_t)>(kIdMake)(
+            ids, nullptr, &made, &host, 8, 0);
+        if (!made) {
+            *why = "the game made no online id for the host";
+            break;
+        }
+        reinterpret_cast<void*(__fastcall*)(void*, void*, const uint32_t*)>(kHolderAssign)(result + kResultOnlineId,
+                                                                                        nullptr, &made);
+        reinterpret_cast<ThisFn>(kHolderRelease)(&made, nullptr);
+        const uint32_t net = reinterpret_cast<uint32_t(__cdecl*)()>(kNetSystem)();
+        const uint32_t alloc = net ? reinterpret_cast<uint32_t(__cdecl*)()>(kNetAllocator)() : 0;
+        uint32_t avt = 0, alloc_fn = 0;
+        if (!alloc || !read32(alloc, &avt) || !avt || !read32(avt + 0x28, &alloc_fn) || !alloc_fn) {
+            *why = "DLNR's allocator is not there";
+            break;
+        }
+        void* data = reinterpret_cast<void*(__fastcall*)(uint32_t, void*, uint32_t, uint32_t)>(alloc_fn)(alloc, nullptr,
+                                                                                                     8, 0x10);
+        if (!data) {
+            *why = "DLNR's allocator gave nothing";
+            break;
+        }
+        std::memcpy(data, &lobby, 8);
+        std::memcpy(result + kResultData, &data, 4);
+        const uint32_t eight = 8;
+        std::memcpy(result + kResultData + 4, &eight, 4);
+        const uint16_t version = reinterpret_cast<uint16_t(__fastcall*)(uint32_t, void*)>(kNetVersion)(net, nullptr);
+        std::memcpy(result + kResultVersion, &version, 2);
+        if (!reinterpret_cast<bool(__fastcall*)(void*, void*)>(kResultValid)(result, nullptr)) {
+            *why = "the result is not valid";
+            break;
+        }
+        reinterpret_cast<void(__fastcall*)(void*, void*, void*, uint32_t)>(kOutStreamCtor)(stream, nullptr, buf,
+                                                                                         sizeof(buf));
+        using WriteFn = void(__fastcall*)(void*, void*, const void*, uint32_t);
+        reinterpret_cast<WriteFn>(kOutStreamWrite)(stream, nullptr, &join_type, 4);
+        reinterpret_cast<WriteFn>(kOutStreamWrite)(stream, nullptr, &flag, 4);
+        const bool serialized =
+            reinterpret_cast<bool(__fastcall*)(void*, void*, void*)>(kResultSerialize)(result, nullptr, stream);
+        const uint32_t written = reinterpret_cast<uint32_t(__fastcall*)(void*, void*)>(kOutStreamSize)(stream, nullptr);
+        reinterpret_cast<ThisFn>(kOutStreamDtor)(stream, nullptr);
+        if (!serialized || written <= 8 || written > sizeof(buf)) {
+            *why = "the game's serializer refused it";
+            break;
+        }
+        out->assign(buf, buf + written);
+        ok = true;
+    } while (false);
+    reinterpret_cast<ThisFn>(kResultDtor)(result, nullptr);
+    return ok;
+}
+
+std::string hex_of(const uint8_t* data, size_t size) {
+    std::string hex;
+    char b[4];
+    for (size_t i = 0; i < size; ++i) {
+        std::snprintf(b, sizeof(b), "%02X", data[i]);
+        hex += b;
+    }
+    return hex;
+}
+
 // ---------------------------------------------------------------- the other PTDE players of a Remastered host's
 // session (10.3). In a real lobby our game hears of each player who enters it (LobbyChatUpdate: 0x72BECB accepts
 // (id, 0, 1)), and its packet path takes a player it does not know when the packet is connect info (type 0xC or
@@ -936,21 +1049,21 @@ uint64_t game_lobby() {
     return static_cast<uint64_t>(hi) << 32 | lo;
 }
 
-void note_invitation(const uint8_t* data, uint32_t size) {
+void note_invitation(const uint8_t* data, uint32_t size, uint64_t self) {
     if (!g_invite.empty() || !data || size < 16) return;
     static bool told = false;
     const uint64_t lobby = game_lobby();
     if (!lobby) return;
-    std::vector<size_t> at;
-    for (size_t i = 8; i + 8 <= size; ++i) {
-        if (std::memcmp(data + i, &lobby, 8) == 0) at.push_back(i);
-    }
-    std::string hex;
-    char b[4];
-    for (uint32_t i = 0; i < size; ++i) {
-        std::snprintf(b, sizeof(b), "%02X", data[i]);
-        hex += b;
-    }
+    auto find_all = [&](uint64_t v) {
+        std::vector<size_t> at;
+        for (size_t i = 8; i + 8 <= size; ++i) {
+            if (std::memcmp(data + i, &v, 8) == 0) at.push_back(i);
+        }
+        return at;
+    };
+    const std::vector<size_t> at = find_all(lobby);
+    const std::vector<size_t> self_at = self ? find_all(self) : std::vector<size_t>();
+    const std::string hex = hex_of(data, size);
     if (at.size() != 1) {
         if (!told) {
             told = true;
@@ -962,9 +1075,30 @@ void note_invitation(const uint8_t* data, uint32_t size) {
     }
     g_invite.assign(data, data + size);
     g_invite_lobby_at = at[0];
-    LOG_INFO("[coop] Cross-play: our invitation (%u bytes, our lobby %016llx at +%zu) kept as the pattern for joining a "
-             "Remastered host: %s",
-             size, static_cast<unsigned long long>(lobby), at[0], hex.c_str());
+    g_invite_self_at = self_at.size() == 1 ? self_at[0] : 0;
+    LOG_INFO("[coop] Cross-play: our invitation (%u bytes, our lobby %016llx at +%zu, our Steam id at +%zu) kept as "
+             "the cross-check for joining a Remastered host: %s",
+             size, static_cast<unsigned long long>(lobby), at[0], g_invite_self_at, hex.c_str());
+    // The cross-check: ours for the same lobby and host, made as for a Remastered host. The game's own has the
+    // session's attributes and our name besides.
+    int32_t join_type = 0, flag = 0;
+    std::memcpy(&join_type, data, 4);
+    std::memcpy(&flag, data + 4, 4);
+    std::vector<uint8_t> mine;
+    const char* why = nullptr;
+    if (!self || !make_own_invitation(lobby, self, join_type, flag, &mine, &why)) {
+        LOG_ERROR("[coop] Cross-play: cross-check: our own making of that invitation failed (%s)",
+                  self ? why : "no Steam id");
+    } else if (mine == g_invite) {
+        LOG_INFO("[coop] Cross-play: cross-check: our own making of that invitation is byte for byte the game's");
+    } else {
+        // Expected where the game's has the session's attributes and our name (ours has neither).
+        size_t first = 0;
+        while (first < mine.size() && first < size && mine[first] == data[first]) ++first;
+        LOG_INFO("[coop] Cross-play: cross-check: our own making differs from the game's from byte %zu (%zu bytes "
+                 "against %u): %s",
+                 first, mine.size(), size, hex_of(mine.data(), mine.size()).c_str());
+    }
 }
 
 uint64_t synthetic_lobby(uint64_t host) {
@@ -972,12 +1106,28 @@ uint64_t synthetic_lobby(uint64_t host) {
     return 0x0187FFFF00000000ull | (host & 0xFFFFFFFFull);
 }
 
-bool make_invitation(uint64_t lobby, int32_t join_type, int32_t flag, std::vector<uint8_t>* out) {
-    if (g_invite.empty() || !out) return false;
+bool make_invitation(uint64_t lobby, uint64_t host, int32_t join_type, int32_t flag, std::vector<uint8_t>* out) {
+    if (!out) return false;
+    const char* why = nullptr;
+    if (make_own_invitation(lobby, host, join_type, flag, out, &why)) {
+        LOG_INFO("[coop] Cross-play: invitation for synthetic lobby %016llx made (%zu bytes): %s",
+                 static_cast<unsigned long long>(lobby), out->size(), hex_of(out->data(), out->size()).c_str());
+        return true;
+    }
+    if (g_invite.empty()) {
+        LOG_ERROR("[coop] Cross-play: our game could not make an invitation for synthetic lobby %016llx (%s)",
+                  static_cast<unsigned long long>(lobby), why);
+        return false;
+    }
+    // The game's own invitation as the pattern: the lobby and the host's id put in.
     *out = g_invite;
     std::memcpy(out->data(), &join_type, 4);
     std::memcpy(out->data() + 4, &flag, 4);
     std::memcpy(out->data() + g_invite_lobby_at, &lobby, 8);
+    if (g_invite_self_at) std::memcpy(out->data() + g_invite_self_at, &host, 8);
+    LOG_INFO("[coop] Cross-play: our own making of the invitation failed (%s); the game's own as the pattern instead "
+             "(the host's id %s)",
+             why, g_invite_self_at ? "put in" : "NOT found in it");
     return true;
 }
 

@@ -620,6 +620,10 @@ constexpr const char* kEditionRemastered = "dsr";
 constexpr const char* kLobbyKeyCrossProtocol = "ptdesc_xproto";
 // A Remastered host's translation tables' version (D48, crossplay::kXplay), which a PTDE joiner echoes in HelloMore2.
 constexpr const char* kLobbyKeyXplay = "ptdesc_xplay";
+// D31: the Steam ids (decimal, comma-separated) of the games a host's game chose to link with for the online extras
+// (NetExtra, D4), "0" when it chose none; absent when the build takes no links. A game accepts a link's P2P session
+// from the games it chose and from those whose lobby names it here.
+constexpr const char* kLobbyKeyLinks = "ptdesc_links";
 
 // Message types, after kLizardsBack (62). D49: cross assumed 63 for GameFrame.
 constexpr uint8_t kGameFrame = 63;  // GameFrameMsg: one frame of the game's own session, on our channel (D1)

@@ -8,7 +8,7 @@ For every hook-toolkit call it can read in a source file it checks the file's by
   detour / detour-like (detour, bytes_match, mid_hook, patch):  the expected-bytes array equals the bytes at the RVA
   redirect_call(site, target):                                   an E8 rel32 at the site that calls the target
   swap_pointer(slot, expect):                                    the 8-byte pointer at the slot equals base + expect
-RVAs come from `constexpr uintptr_t kName = 0x...;` lines (also `kName + 0x..`), arrays from the nearest preceding
+RVAs come from `constexpr uintptr_t kName = 0x...;` lines (and + - * of them), arrays from the nearest preceding
 `static const uint8_t name[N] = {...};` in the same file. Arxan-hidden code differs on disk from memory after
 dearxan: such sites are marked "runtime check" in the source and may legitimately fail here.
 Read-only; never run it on the game folder's own exe (copy it first)."""
@@ -44,8 +44,8 @@ class Pe:
 
 def parse(src):
     consts = {}
-    for m in re.finditer(r'constexpr\s+uintptr_t\s+(k\w+)\s*=\s*(0x[0-9A-Fa-f]+)\s*;', src):
-        consts[m.group(1)] = int(m.group(2), 16)
+    for m in re.finditer(r'constexpr\s+(?:uintptr_t|uint32_t|int32_t|int)\s+(k\w+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*;', src):
+        consts[m.group(1)] = int(m.group(2), 0)
     arrays = []
     for m in re.finditer(r'static\s+const\s+uint8_t\s+(\w+)\s*\[\s*\w*\s*\]\s*=\s*\{([^}]*)\}', src):
         vals = [int(v.strip(), 0) for v in m.group(2).split(',') if v.strip()]
@@ -54,14 +54,16 @@ def parse(src):
 
 
 def value(expr, consts):
+    """An RVA expression: constants, numbers, + - * (e.g. `kVtable + kSlot * 8`)."""
     expr = expr.strip()
-    m = re.fullmatch(r'(k\w+)(?:\s*\+\s*(0x[0-9A-Fa-f]+|\d+))?', expr)
-    if not m or m.group(1) not in consts:
-        try:
-            return int(expr, 0)
-        except ValueError:
-            return None
-    return consts[m.group(1)] + (int(m.group(2), 0) if m.group(2) else 0)
+    if not re.fullmatch(r'[\w\s+*-]+', expr):
+        return None
+    if any(n not in consts for n in re.findall(r'[A-Za-z_]\w*', expr)):
+        return None
+    try:
+        return int(eval(expr, {'__builtins__': {}}, dict(consts)))
+    except Exception:
+        return None
 
 
 def check(pe, path):

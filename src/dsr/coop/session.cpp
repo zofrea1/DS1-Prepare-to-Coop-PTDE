@@ -7814,6 +7814,17 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
 constexpr uintptr_t kChrTypeCheck = 0x506A69;  // cmp dword ptr [rsp+0A8h], 0Dh ; ja 0x506B48 (refused)
 static const uint8_t kChrTypeCheckCode[8] = {0x83, 0xBC, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x0D};
 static const uint8_t kChrTypeAccept[2] = {0xEB, 0x61};  // jmp 0x506ACC
+//  * Packet 6, a member's character data (0x120 bytes), is taken by 0x505EE0, which first runs 0x506CE0 on it. PTDE's
+//    receiver has no such check. Among its tests (the sender's number in 1..0x7FFE and not ours, stats 1..99, level,
+//    name, +0x50..+0x52, +0x90: all kept) one compares the frame's +0x58 (the sender's PlayerGameData +0x1B8, written by
+//    0x505910 at 0x505A38) with our own server object's [0x1C8B038]+0xB0 (0x7F6500) and refuses an equal one: a frame
+//    that carries our own online id. Offline, with FromSoftware's server cut off, both are 0 in every game, so every
+//    member's type 6 was refused, its record stayed at 0x1D ("packet 6 missing") and no game made the other's
+//    character (found's R<->R run, 2026-12-02). As on PTDE, that one test is off: the je at 0x506D21 becomes two nops.
+constexpr uintptr_t kChrDataIdTest = 0x506D1E;  // cmp [rbx+58h], eax ; je 0x506CF5 (refused)
+static const uint8_t kChrDataIdTestCode[5] = {0x39, 0x43, 0x58, 0x74, 0xD2};
+static const uint8_t kChrDataIdJe[2] = {0x74, 0xD2};
+static const uint8_t kChrDataIdNop[2] = {0x90, 0x90};
 
 void install_chr_type_rule() {
     if (bytes_match(kChrTypeCheck, kChrTypeCheckCode, sizeof(kChrTypeCheckCode)) &&
@@ -7823,6 +7834,14 @@ void install_chr_type_rule() {
     } else {
         LOG_ERROR("[coop] Remastered's character type check of packet 9 does not match this build (%s): a hollow "
                   "host's guests may be put out", last_error());
+    }
+    if (bytes_match(kChrDataIdTest, kChrDataIdTestCode, sizeof(kChrDataIdTestCode)) &&
+        patch(kChrDataIdTest + 3, kChrDataIdJe, kChrDataIdNop, sizeof(kChrDataIdNop))) {
+        LOG_INFO("[coop] Every member's character data is taken offline (Remastered's own online id test of packet 6 "
+                 "is off, as PTDE has none)");
+    } else {
+        LOG_ERROR("[coop] Remastered's online id test of packet 6 does not match this build (%s): offline, no other "
+                  "player's character can be made", last_error());
     }
 }
 

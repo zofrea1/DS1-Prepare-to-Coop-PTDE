@@ -176,7 +176,7 @@ int g_lines = 0;
 double now() { return GetTickCount64() / 1000.0; }
 
 // The party list's entries and fields (partylist.h) with Remastered's own offsets; while the list is not widened
-// (or partylist is not ported yet) the game's own: six entries, the fields where the game has them.
+// (its install failed) the game's own: six entries, the fields where the game has them.
 int party_entries() { return partylist::widened() ? partylist::entries() : 6; }
 int party_field(int off) { return partylist::widened() ? partylist::field(off) : off; }
 

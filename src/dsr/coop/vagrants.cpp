@@ -5,6 +5,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "session.h"
 
 #include <windows.h>
 
@@ -1000,9 +1001,9 @@ int held() {
     return d && read(d + kCount, &n) && n < 100000 ? static_cast<int>(n) : -1;
 }
 
-// Remastered has no linked games of its own (the server relayed them): PTC's links are sess's (D31). TODO(D4): their
-// count once sess has them; until then not known (-1), and a pass before leaving goes ahead.
-int targets() { return -1; }
+// Remastered has no linked games of its own (the server relayed them): PTC's links are sess's (D31), the Prepare to
+// Co-op games ours is linked with now (PTDE: the linked games in the vagrants' database, +0x10).
+int targets() { return static_cast<int>(coop::session::linked_nodes().size()); }
 
 void to_ptde(const uint8_t* data, uint8_t* ptde) { std::memcpy(ptde, data, kPtdeDataSize); }
 

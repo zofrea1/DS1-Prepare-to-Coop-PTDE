@@ -7036,16 +7036,96 @@ bool send_ptde_frame(uint64_t to, const uint8_t* frame, uint32_t size, bool reli
     return steam::send_from_any_thread(to, buf.data(), static_cast<uint32_t>(buf.size()), reliable || buf.size() > 1200);
 }
 
-// A frame for our game as a DLNR packet from `from` (kind 0 on the sub-channel our game uses for its session data).
-void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
-    const uint8_t sub = g_ptde_sub.load();
-    if (sub == 0xFF || !frame || !size || size + 1 > kGameFrameMax) {
-        if (g_route_dropped.fetch_add(1) < 20) LOG_INFO("[coop] A PTDE player's frame for our game dropped (no channel yet)");
+uint8_t game_of_peer(uint64_t id);
+
+// ---------------------------------------------------------------- frames held for a member to be (game thread)
+// A player's game can send to ours before ours holds it as a member, and our game drops what a non-member sends: a
+// PTDE host runs member-joined (types 5, 23, 51, 14, 15) right behind its Welcome, long before our game has entered
+// its lobby; a fellow guest's game sends once the host's kArrived relay told it of us. Those frames are held here, in
+// order, until our game holds the player (a PTDE player: our game sent it session data, which it does as the member
+// joins; a Remastered fellow guest under a PTDE host: a frame after sync_synthetic made it a member), for at most
+// kHoldFor seconds (PTDE's crossplay.cpp holds the same way).
+struct HeldFrame {
+    double at;
+    std::vector<uint8_t> packet;  // the DLNR packet for steam::game_frame_in
+};
+std::map<uint64_t, std::deque<HeldFrame>> g_held;
+std::set<uint64_t> g_ptde_ready;            // PTDE players our game has sent session data to
+std::map<uint64_t, uint64_t> g_synth_pump;  // a synthetic member: the pump it was made in
+uint64_t g_pump = 0;                        // pump_game_frames calls
+constexpr double kHoldFor = 15.0;
+constexpr size_t kHoldMax = 512;
+
+bool member_ready(uint64_t id, bool ptde) {
+    if (ptde) return g_ptde_ready.count(id) && g_ptde_sub.load() != 0xFF;
+    const auto it = g_synth_pump.find(id);
+    return it != g_synth_pump.end() && it->second < g_pump;
+}
+
+void hold_frame(uint64_t from, std::vector<uint8_t> packet) {
+    auto& q = g_held[from];
+    if (q.empty()) {
+        LOG_INFO("[coop] %s's game sent to ours before ours holds it as a member: its frames wait (up to %.0f s)",
+                 steam::persona(from).c_str(), kHoldFor);
+    }
+    if (q.size() >= kHoldMax) {
+        if (g_route_dropped.fetch_add(1) < 20) LOG_INFO("[coop] A held frame dropped: %zu wait already", q.size());
         return;
     }
+    q.push_back({now(), std::move(packet)});
+}
+
+void flush_held(uint64_t from) {
+    const auto it = g_held.find(from);
+    if (it == g_held.end()) return;
+    LOG_INFO("[coop] %s is a member of our game's session: its %zu held frame(s) go in", steam::persona(from).c_str(),
+             it->second.size());
+    const uint8_t sub = g_ptde_sub.load();
+    for (auto& f : it->second) {
+        // A PTDE player's frame: on the sub-channel our game uses for its session data (known once it sent some).
+        if (game_of_peer(from) != kGameRemastered && sub != 0xFF) f.packet[0] = static_cast<uint8_t>(sub << 3);
+        steam::game_frame_in(from, f.packet.data(), static_cast<uint32_t>(f.packet.size()));
+    }
+    g_held.erase(it);
+}
+
+// Every frame: the held frames of players who are members now go in; those that waited too long are dropped.
+void release_held() {
+    const double t = now();
+    for (auto it = g_held.begin(); it != g_held.end();) {
+        const uint64_t id = it->first;
+        const bool ptde = game_of_peer(id) != kGameRemastered;
+        if (member_ready(id, ptde)) {
+            ++it;
+            flush_held(id);
+            continue;
+        }
+        auto& q = it->second;
+        size_t old = 0;
+        while (!q.empty() && t - q.front().at > kHoldFor) {
+            q.pop_front();
+            ++old;
+        }
+        if (old) {
+            LOG_INFO("[coop] %zu frame(s) from %s dropped: our game did not hold it as a member within %.0f s", old,
+                     steam::persona(id).c_str(), kHoldFor);
+        }
+        it = q.empty() ? g_held.erase(it) : std::next(it);
+    }
+}
+
+// A frame for our game as a DLNR packet from `from` (kind 0 on the sub-channel our game uses for its session data).
+void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
+    if (!frame || !size || size + 1 > kGameFrameMax) return;
+    const uint8_t sub = g_ptde_sub.load();
     std::vector<uint8_t> packet(size + 1);
-    packet[0] = static_cast<uint8_t>(sub << 3);
+    packet[0] = static_cast<uint8_t>((sub == 0xFF ? 0 : sub) << 3);
     std::memcpy(packet.data() + 1, frame, size);
+    if (!member_ready(from, true)) {
+        hold_frame(from, std::move(packet));
+        return;
+    }
+    flush_held(from);
     steam::game_frame_in(from, packet.data(), static_cast<uint32_t>(packet.size()));
 }
 
@@ -7203,6 +7283,11 @@ void answer_control(const ControlOut& c) {
     }
 }
 
+// Fellow guests whose games joined our host's world (a guest): the host's kArrived relay named them, or their game
+// sent ours a frame. Only they become members of our game's session (a player still knocking at our host's lobby, or
+// refused, never does: PTDE's crossplay.cpp keeps the same rule, and the relay breaks any wait).
+std::set<uint64_t> g_joined;
+
 // The PTDE players our game's session holds as synthetic members, for the session object and lobby they were made in.
 std::set<uint64_t> g_synth;
 uintptr_t g_synth_light = 0;
@@ -7220,6 +7305,8 @@ void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
                      static_cast<int>(g_synth.size()));
         }
         g_synth.clear();
+        g_synth_pump.clear();
+        g_ptde_ready.clear();
         g_synth_light = ready ? light : 0;
         g_synth_lobby = ready ? lobby : 0;
         if (!ready) return;
@@ -7237,6 +7324,8 @@ void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
         }
         lobby_chat_update(light, lobby, *it, 2);
         LOG_INFO("[coop] %s left our game's session (synthetic member)", steam::persona(*it).c_str());
+        g_synth_pump.erase(*it);
+        g_ptde_ready.erase(*it);
         it = g_synth.erase(it);
     }
     for (const auto& [id, game] : route) {
@@ -7247,6 +7336,7 @@ void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
             continue;
         }
         g_synth.insert(id);
+        g_synth_pump[id] = g_pump;
         LOG_INFO("[coop] %s (%s) is a member of our game's session now (synthetic, lobby %016llX)",
                  steam::persona(id).c_str(), game == kGameRemastered ? "Remastered" : "Prepare to Die Edition",
                  static_cast<unsigned long long>(lobby));
@@ -7535,6 +7625,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
 // guest or invader: its host and the players in its host's lobby), the PTDE players' frames both ways, and the
 // players gone since the last frame.
 void pump_game_frames() {
+    ++g_pump;
     static bool tunnel = false;
     if (!tunnel) {
         tunnel = true;
@@ -7563,6 +7654,15 @@ void pump_game_frames() {
         if (next.count(id)) continue;
         crossplay::peer_gone(id);
         g_peer_game.erase(id);
+        g_joined.erase(id);
+        g_held.erase(id);
+    }
+    if (g_role != Role::Guest) g_joined.clear();
+    // Who may be a member of our game's session: the host's admitted players; a guest's host and the fellow guests
+    // whose games joined (g_joined).
+    std::map<uint64_t, uint8_t> members;
+    for (const auto& [id, game] : next) {
+        if (g_role != Role::Guest || id == g_host || g_joined.count(id)) members.emplace(id, game);
     }
     std::vector<PtdeFrameOut> out;
     std::vector<ControlOut> control;
@@ -7571,14 +7671,16 @@ void pump_game_frames() {
     out.swap(g_to_ptde);
     control.swap(g_control_out);
     ReleaseSRWLockExclusive(&g_route_lock);
-    synthetic_join_tick(next);
-    sync_synthetic(next);
+    synthetic_join_tick(members);
+    sync_synthetic(members);
     before = std::move(next);
     for (const auto& c : control) answer_control(c);
     for (const auto& f : out) {
+        g_ptde_ready.insert(f.to);
         crossplay::from_game(f.to, f.frame.data(), static_cast<uint32_t>(f.frame.size()), &frame_to_game);
     }
     crossplay::drain_to_game(&frame_to_game);
+    release_held();
     crossplay::tick();
     carry_extras();
     log_session_keys();
@@ -7651,7 +7753,17 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 return;
             }
             const uint8_t* body = data + sizeof(m);
+            if (g_role == Role::Guest && from != g_host && g_joined.insert(from).second) {
+                LOG_INFO("[coop] %s's game is in our host's world (its first frame came)", steam::persona(from).c_str());
+            }
             if (game == kGameRemastered) {
+                // A fellow guest under a PTDE host is a synthetic member of our game's session (13.6): until it is
+                // one, its frames wait.
+                if (g_role == Role::Guest && from != g_host && steam::synthetic_lobby() && !member_ready(from, false)) {
+                    hold_frame(from, std::vector<uint8_t>(body, body + m.size));
+                    break;
+                }
+                flush_held(from);
                 steam::game_frame_in(from, body, m.size);
             } else {
                 crossplay::on_game_frame(from, m.game, m.kind, m.sub, m.flags, body, m.size);
@@ -7996,6 +8108,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 return;
             }
             if (m.who == steam::self()) return;
+            if (g_role == Role::Guest && g_joined.insert(m.who).second) {
+                LOG_INFO("[coop] The host says %s arrived: a member of our game's session once it is ours",
+                         steam::persona(m.who).c_str());
+            }
             unmark_lost(m.who);
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the

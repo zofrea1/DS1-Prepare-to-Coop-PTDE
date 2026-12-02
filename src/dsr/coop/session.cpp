@@ -7604,7 +7604,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;
     const uint8_t* body = data + sizeof(m);
-    if (!netlog::extra(false, m.db, m.kind, body, m.size, from)) return;
+    if (!netlog::extra(false, m.db, m.kind, body, m.size, m.origin)) return;
     if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
         int32_t id = 0;
         std::memcpy(&id, body, 4);  // netlog::extra rang the bells (bells::received)

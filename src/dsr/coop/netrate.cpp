@@ -28,15 +28,21 @@ static const uint8_t kReloadOperand[5] = {0x86, 0x38, 0x02, 0x00, 0x00};  // [rs
 constexpr int32_t kUnit = 65536;
 constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames (PTDE 30)
 
-// PTDE's receiving side (all from src/coop/netrate.cpp) has no Remastered twins mapped yet (map-sess.md 1f):
-//  * the send test's floor (PTDE 0xE1DDE4; the FPS Unlock's dec at 0x3976FE is a call to its own stub),
-//  * the newest update of a frame (pop call PTDE 0xE1F989 -> 0xD30140; type-1 receive 0x504510),
-//  * the cover in the update's time (PTDE 0xE1F3A1 / 0xE21663), the turn (0xE1F83C / 0xE1F8CB; the FPS Unlock hands a
-//    tenth per sample over at 0x39580B), the jump tests (0xE1F370 / 0xE2162B),
-//  * the enemies' walk/run factor (0xE20E92), their round and hand-out periods (WorldChrMan+0x2B4 table).
+// PTDE's receiving side (all from src/coop/netrate.cpp) has its Remastered twins (2026-12-02, map-sess.md 1f), not
+// ported yet:
+//  * NetworkManipulator (vtable 0x132ECB0) update 0x3953F0 (slot 8, PTDE 0xE1F950): it pops every update that came
+//    (0x504510, PTDE 0xD30140 at 0xE1F989) and decodes each (0x395950, PTDE 0xE1EDC0) against the gap +0x2DC (PTDE
+//    +0x2BC), zeroed after each. The decode is in floats now: the jump test (distance / gap > 20.0f at 0x12C1F8C, gap
+//    0..2 s; PTDE 0xE1F370), the cover (gap x 1.2f at 0x1326BC8; PTDE 0xE1F3A1), the turn (a tenth a 60 FPS frame,
+//    1 / {10,10,10,10} at 0x132EE80; PTDE a fifth at 0xE1F83C / 0xE1F8CB);
+//  * NetAIManipulator (vtable 0x132E9F0) update 0x394440 (PTDE 0xE21DD0), its decode 0x3948E0 (PTDE 0xE21270: the
+//    jump test, the cover x 1.1f at 0x132EBB8; PTDE 0xE2162B / 0xE21663), its move 0x3917B0 (slot 38, PTDE 0xE20C50:
+//    the walk/run factor, PTDE 0xE20E92);
+//  * the send test's floor (PTDE 0xE1DDE4; the FPS Unlock's dec at 0x3976FE is a call to its own stub), the enemies'
+//    round and hand-out periods (PTDE WorldChrMan+0x2B4 table): not mapped.
 // Above the game's own rate those make the copies smooth; without them a faster rate makes them jump from update to
-// update (the 2026-10-25 reports on PTDE). So until they are ported the rate stays the game's own: tick() writes a
-// rate above it only once receive_ready().
+// update (the 2026-10-25 reports on PTDE). So until they are ported the rate stays the game's own (vanilla: nothing is
+// missing at it): tick() writes a rate above it only once receive_ready().
 bool receive_ready() { return false; }
 
 int g_applied = 0;  // the rate the send reload holds (0: not yet written)
@@ -70,10 +76,14 @@ bool install() {
     uint8_t op = 0;
     const bool send = read8(va(kSendReload), &op) && (op == kReloadMov || op == kReloadAdd) &&
                       bytes_match(kSendReload + 1, kReloadOperand, sizeof(kReloadOperand));
-    if (!send) LOG_ERROR("[coop] Network rate: the player update's reload did not match this build");
+    if (!send) {
+        LOG_ERROR("[coop] Network rate: the player update's reload did not match this build");
+        return false;
+    }
     LOG_INFO("[coop] Network rate: the receiving side (newest update, cover, turn, jump tests, enemy rounds) is not on "
-             "Remastered yet; the session keeps the game's own %d updates a second", kVanilla);
-    return false;
+             "Remastered yet; the session keeps the game's own %d updates a second (NetworkTickRate above it waits "
+             "for it)", kVanilla);
+    return true;
 }
 
 void set_smoothing(int ms) { g_smooth_ms = ms < 0 ? 0 : ms > kMaxSmoothing ? kMaxSmoothing : ms; }

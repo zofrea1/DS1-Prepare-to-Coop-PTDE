@@ -116,6 +116,8 @@ void start(HMODULE dll) {
         // The box on a thread of its own: the FPS Unlock's start-up goes on.
         if (HANDLE t = CreateThread(nullptr, 0, refusal_box, nullptr, 0, nullptr)) CloseHandle(t);
     }
+    // D64: no login dialog at start-up (cutoff.h, 5).
+    if (g_coop_on) coop::cutoff::install_launch_step();
     CoopConfig run = g_config;
     run.enabled = g_coop_on;
     coop_install(run);

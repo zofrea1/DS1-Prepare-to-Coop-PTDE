@@ -351,11 +351,11 @@ Gait local_gait() {
     g_have_prev = true;
     uint8_t dash = 0;
     g_stick = 0;
-    // Remastered: the PadManipulator's dash flag (PTDE +0x1E4) and move vector (PTDE +0x10) are not mapped (lead:
-    // 0x39AC31 writes +0x284 = 1 after the time at +0x288), and game::manipulator is 0 until it is found: no stick and
-    // no dash button; the speed and the walk controller decide.
-    constexpr uintptr_t kPadDash = 0, kPadMove = 0;
-    if (const uintptr_t pad = kPadDash && kPadMove ? game::manipulator(me) : 0) {
+    // Remastered: the PadManipulator ([ChrCtrl+0x88], game::manipulator) keeps PTDE's offsets, read 2026-12-02 while
+    // keys were held: the dash flag +0x1E4 is 1 only while the dash button is held (0 standing, running and after),
+    // and the move vector +0x10 (x, y, z) has length 1 at a run (W: -0.50, 0, 0.87; S: 0.58, 0, -0.81), 0 standing.
+    constexpr uintptr_t kPadDash = 0x1E4, kPadMove = 0x10;
+    if (const uintptr_t pad = game::manipulator(me)) {
         read8(pad + kPadDash, &dash);
         float v[3] = {};
         if (read32(pad + kPadMove, reinterpret_cast<uint32_t*>(&v[0])) &&

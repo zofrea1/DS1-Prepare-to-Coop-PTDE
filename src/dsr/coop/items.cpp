@@ -63,8 +63,10 @@ constexpr uintptr_t kRemoveItem = 0x48CDC0;
 // The game's own use of one item (0x749310's call at 0x749428; PTDE UseGoods's use-up 0xC0CEB0 at 0xC0CF7B):
 // (inventory+0x120, slot, delta, &capped byte); adds delta to the slot's quantity (+8), capped at the item's maxNum, and
 // returns the new quantity. The use erases the slot only when that comes back 0 or less. PTDE 0x00C09720: eax = slot,
-// edi = inventory+0x108, stdcall(delta, &capped), ret 8. Remastered's is an Arxan jump stub, called as the game calls it
-// (runtime check: not hookable, and its body is hidden from the static exe).
+// edi = inventory+0x108, stdcall(delta, &capped), ret 8. Remastered's entry is an Arxan jump stub, also in the running
+// game (the unwrapped image), so it is called as the game calls it and never hooked. Its body's end, in the clear there
+// from 0x74F276: the slot is [list+0x30] (key range, below [list+0x20]) or [list+0x38] + slot * 0x1C, its +8 gets
+// delta, capped at 0x74F7A0's maximum (capped byte set), and the new quantity is returned.
 constexpr uintptr_t kSlotAdd = 0x74F250;
 constexpr uintptr_t kMagicGetter = 0x52D470;  // PTDE 0x00D1D800, as the goods getter: (out {id, row}, magic id)
 constexpr uint32_t kMagicFlags = 0x2B;        // MagicParam: bit 0 enable_multi, bit 1 enable_multi_only

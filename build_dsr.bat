@@ -75,8 +75,14 @@ rem 3. the hook toolkit and SafetyHook (C++23) and Zydis (C); then one link.
 cmd /c "call %VCVARS% x64 >nul && rc /nologo /Isrc /I%OBJ% /Ifps-unlock\src\common /fo %OBJ%\coop.res src\dsr\coop.rc && cl %CFLAGS% /MP /std:c++17 /c /Ifps-unlock\src\common /Ifps-unlock\src\dsr @%RSP_FPSU% /Fo%OBJ%\fpsu\ && cl %CFLAGS% /MP /std:c++17 /c /Ifps-unlock\src\common /Ifps-unlock\src\dsr /Isrc\dsr /Isrc /I%OBJ% /Ithird_party\dearxan\include @%RSP_COOP% /Fo%OBJ%\coop\ && cl %CFLAGS% /MP /std:c++latest /c %ZDEF% /Ithird_party\safetyhook /Ithird_party\zydis src\dsr\coop\hook.cpp third_party\safetyhook\safetyhook.cpp /Fo%OBJ%\hook\ && cl /nologo /O2 /MT /W0 /c %ZDEF% /Ithird_party\zydis third_party\zydis\Zydis.c /Fo%OBJ%\hook\ && link /nologo /DLL /OPT:REF /INCREMENTAL:NO /OUT:%OUT%\dinput8.dll /MAP:%OUT%\dinput8.map %OBJ%\fpsu\*.obj %OBJ%\coop\*.obj %OBJ%\hook\*.obj %OBJ%\coop.res %DEARXAN% kernel32.lib user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib ntdll.lib dbghelp.lib userenv.lib ws2_32.lib"
 if errorlevel 1 exit /b 1
 
+rem PTC-Achievements.exe, the Steam achievements helper the DLL starts (D25): the PTDE helper's source built for x64
+rem with PTC_REMASTERED, src\dsr ahead of src (its coop\achievements_ipc.h), and build.bat's flags.
+if not exist %OBJ%\helper mkdir %OBJ%\helper
+cmd /c "call %VCVARS% x64 >nul && rc /nologo /DPTC_REMASTERED /Isrc /I%OBJ% /fo %OBJ%\helper.res src\helper\helper.rc && cl /nologo /std:c++17 /O2 /MT /EHsc /W3 /DPTC_REMASTERED /Isrc\dsr /Isrc src\helper\ptc_achievements.cpp %OBJ%\helper.res /Fo%OBJ%\helper\ /Fe%OUT%\PTC-Achievements.exe /link /OPT:REF"
+if errorlevel 1 exit /b 1
+
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_ini_dsr.ps1 -Out %OUT%\DSR-Coop-FPS-Unlock.ini
 if errorlevel 1 exit /b 1
 
-echo Built %OUT%\dinput8.dll (%KIND%, commit %COMMIT%) and %OUT%\DSR-Coop-FPS-Unlock.ini
+echo Built %OUT%\dinput8.dll (%KIND%, commit %COMMIT%), %OUT%\PTC-Achievements.exe and %OUT%\DSR-Coop-FPS-Unlock.ini
 if %STUB_COUNT% gtr 0 echo Stubs (%STUB_COUNT%, not ported yet):%STUBS%

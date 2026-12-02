@@ -8178,6 +8178,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             // made here in game::build_invitation's layout, [i32 join type][i32 flag][u64 lobby].
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
+            // The translator's host (a PTDE host's number is 1 before its type 6 says so; the empty type 68 after its
+            // type 5). Never set until 2026-12-02: every PTDE host's own-player SpEffects (type 34) before its first
+            // type 6 were dropped, 73 in xplay7's three joins, one in xplay8's.
+            crossplay::set_ptde_host(host_game != kGameRemastered ? from : 0);
             crossplay::peer_game(from, host_game);
             g_peer_game[from] = host_game;
             if (host_game != kGameRemastered && as(&m) && m.w.status == kOk) {
@@ -9652,6 +9656,27 @@ party::PeerState peer_state(uintptr_t chr, const std::wstring& name, uint64_t st
 }
 
 // Which character in our world belongs to which player, for the host's world rules (teams).
+// Between update_remote_players' matches (every 0.5 s) g_chr_peer keeps only characters the game still lists. The
+// game frees a character outside a load too: party.cpp rebuilds a player's who died, and copy_nan_watch (every frame)
+// then read the freed body through the old match, faulting (first-chance, caught) at least 11 times from 40 ms after a
+// guest's death rebuild (PTDE 37244f3 in xplay8, 2026-12-02, XINPUT1_3+0xB5058 in chr_position). Had the freed memory
+// read as not a number, it would have warped the character, writing into freed memory. The same here as on PTDE.
+void drop_freed_matches() {
+    if (g_chr_peer.empty()) return;
+    if (game::loading()) {
+        g_chr_peer.clear();  // a map load frees every character
+        return;
+    }
+    const std::vector<uintptr_t> live = game::remote_player_chrs();
+    for (auto it = g_chr_peer.begin(); it != g_chr_peer.end();) {
+        if (std::find(live.begin(), live.end(), it->first) == live.end()) {
+            it = g_chr_peer.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void update_remote_players() {
     static double last = 0;
     if (now() - last < 0.5) return;
@@ -10516,6 +10541,7 @@ void tick() {
     }
     if (g_step == Step::Hosting || g_step == Step::InWorld) cutscene_tick();
     update_remote_players();
+    drop_freed_matches();
     {
         std::vector<rules::PeerSpot> spots;
         if (g_step == Step::Hosting || g_step == Step::InWorld) {

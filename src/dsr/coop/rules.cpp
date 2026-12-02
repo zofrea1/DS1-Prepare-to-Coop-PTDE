@@ -17,6 +17,7 @@
 #include "partylist.h"
 #include "session.h"
 #include "spectate.h"
+#include "text.h"
 #include "world.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -1195,6 +1196,9 @@ constexpr uintptr_t kEfmActiveIndex = 0x220;   // Remastered only
 using SetFlagFn = uintptr_t (*)(uintptr_t efm, int id, uint8_t value, uint8_t create);
 void* g_set_flag_orig = nullptr;
 
+// Set around a write the setter hook stays out of (an event's done flag, hk_event_done).
+thread_local bool t_straight_flag = false;
+
 void call_set_flag(uintptr_t efm, int id, uint32_t value) {
     reinterpret_cast<SetFlagFn>(g_set_flag_orig)(efm, id, static_cast<uint8_t>(value), 0);
 }
@@ -1605,6 +1609,8 @@ void set_home_needs(uintptr_t efm, int id) {
 }
 
 uintptr_t hk_set_flag(uintptr_t efm, int id, uint8_t value, uint8_t create) {
+    // An event's done flag (hk_event_done): PTDE wrote it into the store past the setter.
+    if (t_straight_flag) return reinterpret_cast<SetFlagFn>(g_set_flag_orig)(efm, id, value, create);
     before_set_flag(id);
     const uintptr_t done = reinterpret_cast<SetFlagFn>(g_set_flag_orig)(efm, id, value, create);
     note_leaving_flag(id, value != 0, cur_event_id());
@@ -2090,18 +2096,18 @@ int install_boss_rewards() {
     int f = 0;
     {
         // mov rax,[GameDataMan] ; mov rcx,[rax+10h] ; movss xmm0,[rcx+0F8h]
-        static const uint8_t k[19] = {0x48, 0x8B, 0x05, 0x09, 0xA6, 0x7D, 0x01, 0x48, 0x8B, 0x48,
+        static const uint8_t kClear[19] = {0x48, 0x8B, 0x05, 0x09, 0xA6, 0x7D, 0x01, 0x48, 0x8B, 0x48,
                                       0x10, 0xF3, 0x0F, 0x10, 0x81, 0xF8, 0x00, 0x00, 0x00};
-        g_clear_bonus_orig = detour(kGetClearBonus, k, sizeof(k), reinterpret_cast<void*>(&hk_clear_bonus));
+        g_clear_bonus_orig = detour(kGetClearBonus, kClear, sizeof(kClear), reinterpret_cast<void*>(&hk_clear_bonus));
         f += install_one("boss clear bonus", hooked(g_clear_bonus_orig != nullptr, kGetClearBonus));
         // cmp qword ptr [Lua events],0 ; je ... ; mov rax,[GameDataMan]
-        static const uint8_t k2[17] = {0x48, 0x83, 0x3D, 0x38, 0xB2, 0x7C, 0x01, 0x00, 0x74,
+        static const uint8_t kSolo[17] = {0x48, 0x83, 0x3D, 0x38, 0xB2, 0x7C, 0x01, 0x00, 0x74,
                                        0x41, 0x48, 0x8B, 0x05, 0xAF, 0xA5, 0x7D, 0x01};
-        g_solo_bonus_orig = detour(kGetSoloClearBonus, k2, sizeof(k2), reinterpret_cast<void*>(&hk_solo_clear_bonus));
+        g_solo_bonus_orig = detour(kGetSoloClearBonus, kSolo, sizeof(kSolo), reinterpret_cast<void*>(&hk_solo_clear_bonus));
         f += install_one("boss solo clear bonus", hooked(g_solo_bonus_orig != nullptr, kGetSoloClearBonus));
         // mov rcx,[Lua events] ; jmp 0x491590 (the native is only these two instructions)
-        static const uint8_t k3[12] = {0x48, 0x8B, 0x0D, 0xD9, 0xB0, 0x7C, 0x01, 0xE9, 0xB4, 0x14, 0xFE, 0xFF};
-        g_block_bonus_orig = detour(kAddBlockClearBonus, k3, sizeof(k3), reinterpret_cast<void*>(&hk_block_clear_bonus));
+        static const uint8_t kBlock[12] = {0x48, 0x8B, 0x0D, 0xD9, 0xB0, 0x7C, 0x01, 0xE9, 0xB4, 0x14, 0xFE, 0xFF};
+        g_block_bonus_orig = detour(kAddBlockClearBonus, kBlock, sizeof(kBlock), reinterpret_cast<void*>(&hk_block_clear_bonus));
         f += install_one("block clear bonus", hooked(g_block_bonus_orig != nullptr, kAddBlockClearBonus));
         f += install_one("boss defeat (souls)",
                          hooked(redirect_call(kBossDefeatSite, kLuaEventRequest,
@@ -2680,23 +2686,503 @@ int install_kills() {
     return bad;
 }
 
-// ================================================================ not ported yet
-// PTDE rules.cpp lines 2391-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
-// initial values. Each moves up as its section is ported.
+// ---------------------------------------------------------------- a finished event is finished at home too
+// When a map event ends (not restarts), the event's finish (FrpgEmkEventIns vt slot 5, 0x7D4230; PTDE vt+0x14,
+// 0x528C50) marks it done: the flag "event id + slot" is set in the active store (PTDE 0xBBEEB0 wrote it there
+// straight, not through the flag setter), so neither the flag sharing nor the progress mirror (after_set_flag) ever
+// sees it. Events test that flag on later loads ("SKIP IF Event ID And Slot Number"): Oscar's death event 11810520
+// turns him into his corpse with his loot once it is done. A co-op guest who saw Oscar die in the host's world
+// brought his death state home (1073, mirrored) but not the end of the event, so at home Oscar sat in his cell alive
+// with nothing left to say (2026-10-16 tests). A map event (id 10000000 and up; common events work from each
+// player's own state) finished in the host's world in a guest's game is now marked done in the guest's own world as
+// well, when its run there mirrored flags home: its work reached the guest's world, so its end does too. An event
+// that only ended (many start with "END IF this event is done" or "END IF the boss is dead", which the host's world
+// can answer differently from the guest's) changed nothing at home and stays undone there.
+//
+// Remastered (D8): the finish writes the flag through SetEventFlag (0x4F5780 -> the setter 0x4F22B0, call at
+// 0x7D42CC). The finish is detoured to know the event, and that call is redirected: the write goes through the
+// setter as a straight write (the setter hook stays out of it, as PTDE's store write never reached it), with PTDE's
+// work around it.
+namespace {
+constexpr uintptr_t kEventFinish = 0x7D4230;     // vt slot 5 (rcx event, dl restart); PTDE 0x00528C50
+constexpr uintptr_t kEventDoneWrite = 0x7D42CC;  // its call of SetEventFlag (PTDE 0x00BBEEB0's store write)
+constexpr uintptr_t kSetEventFlag = 0x4F5780;    // (rcx, edx id, r8b value) -> 1
+constexpr uintptr_t kEventSlot = 0x34;  // PTDE 0x2C (an int16; the id kEventId above)
+using FinishFn = uintptr_t (*)(uintptr_t ev, uintptr_t restart, uintptr_t, uintptr_t);
+using SetEventFlagFn = uintptr_t (*)(uintptr_t, int id, uint8_t value);
+void* g_event_finish_orig = nullptr;
+thread_local uintptr_t t_finishing_event = 0;
+int g_done_lines = 0;
 
-uintptr_t obj_by_entity(int) { return 0; }
-void invader_walls_tick() {}
+bool event_id_slot(uintptr_t ev, int* id, int* slot) {
+    uint32_t i = 0, slot_word = 0;
+    if (!ev || !read32(ev + kEventId, &i) || !read32(ev + kEventSlot, &slot_word)) return false;
+    *id = static_cast<int>(i);
+    *slot = static_cast<int16_t>(slot_word & 0xFFFF);
+    return true;
+}
+
+// The flag an event's end sets (event id + slot), -1: not a map event.
+int event_end_flag(uintptr_t ev) {
+    int id = 0, slot = 0;
+    if (!event_id_slot(ev, &id, &slot) || id < 10000000 || slot < 0) return -1;
+    return id + slot;
+}
+
+// The same, for a co-op guest's game in a seamless session (-1 otherwise).
+int event_done_flag(uintptr_t ev) {
+    if (!g_state.guest || g_state.invader || !seamless_rules() || !ev) return -1;
+    return event_end_flag(ev);
+}
+
+// A boss whose defeat flag is its own event's end (the Stray Demon's 11810900: IF dead, Handle Boss Defeat, END)
+// never went home through the flag setter, not even for the player who killed it. One our game saw die here (the
+// flag was off when the event ended: not a boss the host's world had killed before we came) goes home as well.
+void mirror_event_done(uintptr_t ev, bool was_on) {
+    const int flag = event_done_flag(ev);
+    if (flag < 0) return;
+    const bool mirrored = g_mirroring_events.erase(ev) != 0;
+    const bool boss = !was_on && world::goes_home_witnessed(flag);
+    // A step of an NPC's that did not line up was not taken home: the event stays undone there, so its step can
+    // still come at home.
+    if (g_unaligned_events.erase(ev) != 0 && !boss) return;
+    if ((!mirrored && !boss) || g_hold_runs) return;
+    const uintptr_t efm = game::event_flag_man();
+    uintptr_t active = 0;
+    if (!efm || !read_ptr(efm + kEfmActive, &active) || active != efm + kEfmVisitedStore) return;
+    int id = 0, slot = 0;
+    event_id_slot(ev, &id, &slot);
+    ++g_flag_quiet;
+    {
+        OwnStoreActive own(efm);
+        call_set_flag(efm, flag, 1);
+        set_home_needs(efm, flag);
+    }
+    --g_flag_quiet;
+    if (++g_done_lines <= 40) {
+        LOG_INFO("[coop] Event %d (slot %d) finished in the host's world: done in our own world too%s", id, slot,
+                 boss && !mirrored ? " (a boss we saw die)" : "");
+    }
+}
+
+// A boss whose defeat flag is its event's end is set here outside the flag sharing, so the flag sharing never saw it
+// either: the Stray Demon died in Darksim's game and a player elsewhere in that world never learned of it (no
+// rewards, no souls, alive in their world). Its defeat now goes to the others as a flag of ours. So does the death of
+// an enemy that never comes back (drops.cpp's rows: a crystal lizard, a Black Knight, Havel: "IF dead, Award Items,
+// END"): the games in its map take the run and end the event too, but a game elsewhere has no copy of the event and
+// never heard of it. On 2026-11-02 Darksim killed a crystal lizard and a Black Knight in Darkroot while the others
+// stood in Firelink and the Burg: the host's world kept both alive, and nobody else got their drops.
+void share_event_end(int flag, bool was_on) {
+    if (flag < 0 || was_on || !seamless_rules() || !g_flag_listener) return;
+    const bool boss = world::boss_defeat_flag(flag);
+    // World progress a game made by ending its event (many doors and lifts set no flag of their own): the others learn
+    // of it, so a guest anywhere in the session takes it home (goes_home_witnessed).
+    const bool world_event = !g_state.invader && (world::world_event_flag(flag) || world::world_progress_flag(flag));
+    if (!boss && !world_event && !drops::watched(flag)) return;
+    if (!game::flag(flag) || g_contested.count(flag) || !shared_flag(flag)) return;
+    LOG_INFO("[coop] %s flag %d came on as its event ended: shared with the others",
+             boss ? "Boss defeat" : world_event ? "World event" : "One-time enemy's death", flag);
+    g_flag_listener(flag, true);
+}
+
+uintptr_t hk_event_finish(uintptr_t ev, uintptr_t restart, uintptr_t c, uintptr_t d) {
+    const uintptr_t outer = t_finishing_event;
+    t_finishing_event = ev;
+    const uintptr_t r = reinterpret_cast<FinishFn>(g_event_finish_orig)(ev, restart, c, d);
+    t_finishing_event = outer;
+    return r;
+}
+
+// PTDE's hk_event_done, around the finish's write of the done flag.
+uintptr_t hk_event_done(uintptr_t a, int id, uint8_t value) {
+    const uintptr_t ev = t_finishing_event;
+    const int end_flag = event_end_flag(ev);
+    const bool end_was_on = end_flag >= 0 && game::flag(end_flag);
+    const int flag = event_done_flag(ev);
+    const bool was_on = flag >= 0 && game::flag(flag);
+    const bool outer = t_straight_flag;
+    t_straight_flag = true;
+    const uintptr_t r = game_fn<SetEventFlagFn>(kSetEventFlag)(a, id, value);
+    t_straight_flag = outer;
+    if (GetCurrentThreadId() == g_main_thread) share_event_end(end_flag, end_was_on);
+    mirror_event_done(ev, was_on);
+    return r;
+}
+}  // namespace
+
+bool install_event_done() {
+    // mov [rsp+8],rbx ; push rdi ; sub rsp,20h ; xor ebx,ebx ; mov rdi,rcx
+    static const uint8_t k[15] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+                                  0xEC, 0x20, 0x33, 0xDB, 0x48, 0x8B, 0xF9};
+    g_event_finish_orig = detour(kEventFinish, k, sizeof(k), reinterpret_cast<void*>(&hk_event_finish));
+    const bool finish = hooked(g_event_finish_orig != nullptr, kEventFinish);
+    return hooked(redirect_call(kEventDoneWrite, kSetEventFlag, reinterpret_cast<const void*>(&hk_event_done)),
+                  kEventDoneWrite) && finish;
+}
+
+// ---------------------------------------------------------------- a respawn point set by the world's events
+// Set Player Respawn Point (EMEVD 2003[23], bank 2003 case 0x17: 0x492090 from 0x7D129B, -> 0x2C9BF0) writes
+// GameMan+0xB34 (PTDE: the case at 0xBC20B2 wrote +0xB04). A co-op guest's respawn is the mod's own
+// (session::guest_respawn_bonfire, written back on every load), and it followed only the guest's rests: after the
+// crow's flight to Firelink Shrine (event 11810000 sets 1022960) a guest who died there came back in the Undead Asylum
+// (2026-10-13 test). The event's point becomes the guest's respawn. (0x492090's other caller, a talk script's, is
+// not the event's and stays as it is, as on PTDE.)
+namespace {
+constexpr uintptr_t kRespawnPointSite = 0x7D129B;  // PTDE 0x00BC20BB
+constexpr uintptr_t kSetRespawnPoint = 0x492090;   // (rcx Lua events, edx point)
+using SetRespawnFn = uintptr_t (*)(uintptr_t, int point);
+
+void note_event_respawn(int point) {
+    if (!seamless_rules() || !g_state.guest || point < 0) return;
+    if (point == session::guest_respawn_bonfire()) return;
+    session::note_guest_respawn(point);
+    LOG_INFO("[coop] The world's events set our respawn to %d", point);
+}
+
+uintptr_t hk_respawn_point(uintptr_t a, int point) {
+    const uintptr_t r = game_fn<SetRespawnFn>(kSetRespawnPoint)(a, point);
+    note_event_respawn(point);
+    return r;
+}
+}  // namespace
+
+bool install_respawn_point() {
+    return hooked(redirect_call(kRespawnPointSite, kSetRespawnPoint, reinterpret_cast<const void*>(&hk_respawn_point)),
+                  kRespawnPointSite);
+}
+
+// ---------------------------------------------------------------- a death is a death, not a phantom's
+// The event script's HavePartyMember (Lua native 0x4AC270: PartyMemberInfo+0x18 > 1; PTDE 0xD5E1D0, +0x14) decides
+// how a player dies: without a party, or as the host, the death is counted and the game respawns them
+// (SoloPlayDeath); a summoned player with a party dies as a phantom (PartyGhostDeath: OnGameLeave on every player,
+// ReqularLeavePlayer, home). That took a co-op guest out of the session on its first death (and the host saw it
+// vanish). Remastered Seamless Co-op answers HavePartyMember with "we invade" in a session, so hosts and co-op guests
+// die as in single player (counted, respawned at the bonfire) and invaders keep the game's rules. The guest's join
+// also asks it (SummonReloadStart reloads into the host's world only with a party), so a guest is answered this way
+// only once it has arrived (join step 5 here, PTDE 4).
+namespace {
+constexpr uintptr_t kHavePartyMember = 0x4AC270;  // PTDE 0x00D5E1D0
+using BoolFn = bool (*)(uintptr_t, uintptr_t);
+BoolFn g_have_party_orig = nullptr;
+
+bool hk_have_party_member(uintptr_t a, uintptr_t b) {
+    if (seamless_rules() && (g_state.host || (g_state.guest && game::join_step() == kStepInSession))) return false;
+    return g_have_party_orig(a, b);
+}
+}  // namespace
+
+bool install_have_party_member() {
+    // sub rsp,28h ; call 0x2C9C90 (PartyMemberInfo) ; cmp dword ptr [rax+18h],1 ; setg al
+    static const uint8_t k[16] = {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0xDA, 0xE1,
+                                  0xFF, 0x83, 0x78, 0x18, 0x01, 0x0F, 0x9F, 0xC0};
+    g_have_party_orig = reinterpret_cast<BoolFn>(
+        detour(kHavePartyMember, k, sizeof(k), reinterpret_cast<void*>(&hk_have_party_member)));
+    return hooked(g_have_party_orig != nullptr, kHavePartyMember);
+}
+
+// ---------------------------------------------------------------- no multiplayer walls
+// OnEvent_4034 (OnSessionJustIn: a session starts) raises the white walls that keep phantoms in the host's area
+// (Lua_MultiWall: collision, drawing and the wall's SFX on), once per wall GetMultiWallNum (0x4B1460 -> 0x481740;
+// PTDE 0xD5DC40) counts for the map (a fixed table: m10_01 has 11). It runs when IsClient() is false, so the host
+// raises them and every player in the host's world meets them. Remastered Seamless Co-op has none: the count is 0 in
+// any seamless role.
+namespace {
+constexpr uintptr_t kMultiWallNum = 0x4B1460;  // PTDE 0x00D5DC40
+using IntFn = int (*)(uintptr_t, uintptr_t);
+IntFn g_multiwall_orig = nullptr;
+
+int hk_multiwall_num(uintptr_t a, uintptr_t b) {
+    if (g_state.active && !g_state.leaving) return 0;
+    return g_multiwall_orig(a, b);
+}
+
+// The walls are map objects that stand by default (entity area * 100000 + block * 10000 + 1974..1998, their SFX at
+// id + 1). Each map's event 0 takes them down unless the game is a client ("SKIP IF Multiplayer State Client"; m10_01
+// skips 22 lines), and the host's OnSessionJustIn raises them again. A co-op guest's events see no client
+// (hk_multiplay_test) and take them down too; an invader's game keeps the vanilla answer, so for the invader alone
+// the walls stood, and the host and guests could stay behind one the invader could not pass (2026-10-16, Undead
+// Burg). In some maps that event-0 test also guards host-only flags (401, 404, 405, the Asylum's item events), so
+// the answer stays as it is: the invader's game takes down every wall standing in a loaded map itself, as
+// Lua_InvalidMultiWall does (collision off, drawing off, InvalidSfx(id + 1, true)).
+struct MapWalls {
+    int map;    // area << 24 | block << 16
+    int count;  // walls the map's event 0 takes down (the first of kWallOffsets)
+};
+constexpr MapWalls kMapWalls[] = {{0x0A000000, 2}, {0x0A010000, 11}, {0x0C000000, 5}, {0x0C010000, 5},
+                                  {0x0D000000, 1}, {0x0D010000, 1},  {0x0D020000, 1}, {0x0E000000, 3},
+                                  {0x0E010000, 7}, {0x0F000000, 1},  {0x0F010000, 1}, {0x10000000, 3},
+                                  {0x11000000, 2}, {0x12000000, 1}};
+constexpr int kWallOffsets[] = {1994, 1996, 1998, 1988, 1986, 1984, 1982, 1980, 1978, 1976, 1974};  // the Lua order
+// The one-time fog walls ("Traverse the white light", gone for good once walked through): each map's event 0 starts
+// its template event (area/block 0090, one slot per wall: m10_01 has two, 11010090 slot 0 and 1) with the wall object,
+// its SFX (object + 1) and the two action areas. When the event's flag is on the wall comes down (2005[03] the object,
+// 2006[01] its SFX); otherwise it waits for the action button (3[18], ActionButtonParam 10010403 / 10010407, reaction
+// attribute 48: the world's own player only), plays 7410 and then takes the wall down. An invader can never take
+// that action, and its game answers the wall's flag from what it knows of the world, so a wall the host's party had
+// walked through long ago could stand for the invader alone, for good (2026-11-18: Undead Burg). From Remastered's
+// event scripts (the same ids as Prepare to Die Edition's); m12_01's 11219114 (the Abyss portal's warp) is not one.
+constexpr int kOnceFogs[] = {1001700, 1011700, 1011702, 1101702, 1201700, 1301700, 1311700, 1321700,
+                             1401702, 1501700, 1501702, 1511700, 1511702, 1601700, 1601702, 1701706};
+// PTDE's object-by-entity (0xD6B830) is inlined here (SetColiEnable 0x47FD20): the world object manager's handle of
+// the entity, then its object.
+constexpr uintptr_t kWorldObjManVar = 0x1C75DD8;
+constexpr uintptr_t kObjHandleOf = 0x30C1B0;    // (WorldObjMan, entity) -> handle
+constexpr uintptr_t kObjOfHandle = 0x30C290;    // (WorldObjMan, handle) -> object or 0
+constexpr uintptr_t kObjCollision = 0x46;       // bit 0x04: collision on (PTDE +0x2E)
+constexpr uintptr_t kSetColiEnable = 0x4AAD80;  // PTDE 0x00D60090 (edx entity, r8b on)
+constexpr uintptr_t kSetDrawEnable = 0x4AAD20;  // PTDE 0x00D600B0
+constexpr uintptr_t kInvalidSfx = 0x4AD520;     // PTDE 0x00D5F780 (edx entity, r8b flag)
+using ObjHandleFn = uint32_t (*)(uintptr_t wom, int entity);
+using ObjOfFn = uintptr_t (*)(uintptr_t wom, uint32_t handle);
+using EntityNativeFn = bool (*)(uintptr_t, int entity, uint8_t on);
+ULONGLONG g_walls_at = 0;
+int g_walls_lines = 0;
+}  // namespace
+
+uintptr_t obj_by_entity(int entity) {
+    uintptr_t wom = 0;
+    if (!read_ptr(image() + kWorldObjManVar, &wom) || !wom) return 0;
+    __try {
+        const uint32_t handle = game_fn<ObjHandleFn>(kObjHandleOf)(wom, entity);
+        return game_fn<ObjOfFn>(kObjOfHandle)(wom, handle);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+namespace {
+bool lower_wall(int id) {
+    __try {
+        game_fn<EntityNativeFn>(kSetColiEnable)(0, id, 0);
+        game_fn<EntityNativeFn>(kSetDrawEnable)(0, id, 0);
+        game_fn<EntityNativeFn>(kInvalidSfx)(0, id + 1, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// The one-time fog walls taken down in this load (their objects; a load makes new ones). Their own state does not
+// show in the object's collision bit as the multiplayer walls' does (a standing one reads 0 there too), so each is
+// taken down once per object: the natives do nothing to a wall that is already down.
+uintptr_t g_fogs_down[sizeof(kOnceFogs) / sizeof(kOnceFogs[0])] = {};
+}  // namespace
+
+// Once a second while we invade: the standing walls of every loaded map come down.
+void invader_walls_tick() {
+    if (game::loading()) std::memset(g_fogs_down, 0, sizeof(g_fogs_down));
+    if (!g_state.active || !g_state.invader || g_state.leaving || game::loading() || !game::in_game() ||
+        game::own_world()) {
+        return;
+    }
+    const ULONGLONG t = GetTickCount64();
+    if (t - g_walls_at < 1000) return;
+    g_walls_at = t;
+    uintptr_t lua = 0;
+    if (!read_ptr(image() + game::kLuaEventsVar, &lua) || !lua) return;  // the natives need the event system
+    int lowered = 0, first = 0;
+    for (const MapWalls& m : kMapWalls) {
+        const int area = (m.map >> 24) & 0xFF, block = (m.map >> 16) & 0xFF;
+        for (int i = 0; i < m.count; ++i) {
+            const int id = area * 100000 + block * 10000 + kWallOffsets[i];
+            const uintptr_t obj = obj_by_entity(id);
+            uint8_t flags = 0;
+            if (!obj || !read8(obj + kObjCollision, &flags) || !(flags & 0x04)) continue;
+            if (lower_wall(id)) {
+                if (!lowered) first = id;
+                ++lowered;
+            }
+        }
+    }
+    if (lowered && g_walls_lines < 20) {
+        ++g_walls_lines;
+        LOG_INFO("[coop] Multiplayer walls taken down for us (invader): %d (first %d)", lowered, first);
+    }
+    // The one-time fog walls too: an invader cannot walk through them (the wall's own player only), whatever the
+    // world's party has done with them.
+    int fogs = 0, first_fog = 0;
+    for (size_t i = 0; i < sizeof(kOnceFogs) / sizeof(kOnceFogs[0]); ++i) {
+        const int id = kOnceFogs[i];
+        const uintptr_t obj = obj_by_entity(id);
+        if (!obj || obj == g_fogs_down[i]) continue;
+        if (lower_wall(id)) {
+            g_fogs_down[i] = obj;
+            if (!fogs) first_fog = id;
+            ++fogs;
+        }
+    }
+    if (fogs && g_walls_lines < 20) {
+        ++g_walls_lines;
+        LOG_INFO("[coop] One-time fog walls taken down for us (invader): %d (first %d)", fogs, first_fog);
+    }
+}
+
+bool install_multiwall() {
+    // mov rcx,[Lua events] ; jmp 0x481740 (the native is only these two instructions)
+    static const uint8_t k[12] = {0x48, 0x8B, 0x0D, 0x49, 0x9D, 0x7C, 0x01, 0xE9, 0xD4, 0x02, 0xFD, 0xFF};
+    g_multiwall_orig = reinterpret_cast<IntFn>(detour(kMultiWallNum, k, sizeof(k), reinterpret_cast<void*>(&hk_multiwall_num)));
+    return hooked(g_multiwall_orig != nullptr, kMultiWallNum);
+}
+
+// ---------------------------------------------------------------- bonfire travel and lighting
+// WarpNextStage_Bonfire (0x4AAF30, rcx the script, edx bonfire; PTDE 0xD62CA0, stdcall(bonfire)) is the bonfire menu's
+// warp: the warp list's pick runs Lua_Warp (the warp animation 7725), whose animation calls Lua_Warp_1 ->
+// WarpNextStage_Bonfire(bonfire - 980, the bonfire's Player part). In a seamless session the whole party travels
+// together, to a bonfire of the host's world: the host's warp takes the guests along, and a guest's warp asks the
+// host to take everyone (session: kTravel), which the host's game checks against its own world (warp_destination,
+// the Lordvessel). Remastered Seamless Co-op lets only the host travel; a guest's own warp did nothing there and here
+// up to 1.1.0. Nobody travels while a living teammate fights a boss: the trip would take them out of the fight.
+namespace {
+constexpr uintptr_t kBonfireWarp = 0x4AAF30;  // PTDE 0x00D62CA0
+// The warp list (0x1A325C0, 20 entries {flag, bonfire object, text}, as PTDE's 0x12DE888): an entry is offered while
+// its flag (200-219) is on in the world's store (0x6ED740 builds the list, 0x6ED260 counts it; PTDE 0xC40A50,
+// 0xC406D0). A rest sets it (straight into the store, past the flag hooks), so these flags tell where the player of
+// that world has rested. A guest's store has the host's from the join on, plus the guest's own rests there.
+constexpr uintptr_t kWarpList = 0x1A325C0;  // PTDE 0x012DE888
+}  // namespace
+
 const uintptr_t kRetWarpList = 0x6ED7F0;   // PTDE 0x00C40A5F (call 0x6ED7EB in 0x6ED740, through the wrapper 0x4F57A0)
 const uintptr_t kRetWarpCount = 0x6ED296;  // PTDE 0x00C406F2 (call 0x6ED291 in 0x6ED260)
+// A guest: what the host's world has, as the host reports it (kHostWorld; unknown from a 1.1.0 host).
 bool g_host_world_known = false;
 bool g_host_lordvessel = false;
 uint32_t g_host_warps = 0;
-const WarpEntry* warp_list() { return nullptr; }
-int warp_index_of_flag(int) { return -1; }
-bool travel_closed(int) { return false; }
+
+const WarpEntry* warp_list() {
+    static const WarpEntry* list = [] {
+        const uintptr_t at = image() + kWarpList;
+        int32_t first[2] = {};
+        if (!read32(at, reinterpret_cast<uint32_t*>(&first[0])) ||
+            !read32(at + 4, reinterpret_cast<uint32_t*>(&first[1])) || first[0] != 200 || first[1] != 1021960) {
+            LOG_ERROR("[coop] The bonfire warp list does not match this build: guests cannot ask for travel");
+            return static_cast<const WarpEntry*>(nullptr);
+        }
+        return reinterpret_cast<const WarpEntry*>(at);
+    }();
+    return list;
+}
+
+int warp_index_of_flag(int id) {
+    const WarpEntry* list = warp_list();
+    for (int i = 0; list && i < kWarpEntries; ++i) {
+        if (list[i].flag == id) return i;
+    }
+    return -1;
+}
+
+// The warp rows of the bonfire menu stay shut while travel waits (session::travel_hold: a boss fight, an invasion, a
+// reload after a lost fight, a teammate down), and for a guest whose host has no Lordvessel, whose game would turn
+// the travel down.
+bool travel_closed(int id) {
+    if (!seamless_rules()) return false;
+    if (session::travel_hold() != session::kHoldNone) return true;
+    return g_state.guest && id == kFlagLordvessel && g_host_world_known && !g_host_lordvessel;
+}
+
+// Util_RequestLevelUpFirst (native 0x4B1260 -> 0x7A4430, edx bonfire; PTDE 0xD5D850, stdcall(bonfire)): a bonfire
+// lit for the first time (OnEvent_BonfireFirstLvUp). Lighting one lights it for every player in the session. The
+// request is 10 points on the bonfire whatever it has (world.cpp): another player's light is taken only for a bonfire
+// not lit here, or it kindled ours (2026-11-02). Util_RequestLevelUp (0x4B1270 -> 0x7A4440; PTDE 0xD5D830, the same,
+// and a humanity): a co-op guest's Kindle in the host's world goes to the host too, whose world it is.
+//
+// Remastered's natives take the bonfire as their second argument; g_bonfire_warp_orig and g_bonfire_lit_orig (the
+// originals, for the others' requests: rules_part2.cpp) keep PTDE's one-argument form through small adapters.
+namespace {
+constexpr uintptr_t kBonfireLit = 0x4B1260;     // PTDE 0x00D5D850
+constexpr uintptr_t kBonfireKindle = 0x4B1270;  // PTDE 0x00D5D830
+using BonfireNativeFn = uintptr_t (*)(uintptr_t, int bonfire);
+BonfireNativeFn g_warp_trampoline = nullptr;
+BonfireNativeFn g_lit_trampoline = nullptr;
+BonfireNativeFn g_kindle_trampoline = nullptr;
+
+// WarpNextStage_Bonfire's first argument as Lua_Warp_1 passes it (the script, Lua events +8); unused by it.
+uintptr_t warp_script() {
+    uintptr_t events = 0, script = 0;
+    if (read_ptr(image() + game::kLuaEventsVar, &events) && events) read_ptr(events + 8, &script);
+    return script;
+}
+
+void bonfire_warp_orig(int bonfire) { g_warp_trampoline(warp_script(), bonfire); }
+void bonfire_lit_orig(int bonfire) { g_lit_trampoline(0, bonfire); }
+}  // namespace
+
 IntStdFn g_bonfire_warp_orig = nullptr;
 IntStdFn g_bonfire_lit_orig = nullptr;
 bool g_remote_call = false;
+
+namespace {
+uintptr_t hk_bonfire_warp(uintptr_t script, int bonfire) {
+    if (!g_remote_call && seamless_rules()) {
+        if (const int hold = session::travel_hold()) {
+            LOG_INFO("[coop] Bonfire warp to %d: travel waits (%d)", bonfire, hold);
+            text::show(session::travel_hold_text(hold));
+            return 0;
+        }
+        if (!g_state.host) {
+            LOG_INFO("[coop] Bonfire warp to %d: the host is asked to take everyone there", bonfire);
+            if (g_bonfire_warp_fn) g_bonfire_warp_fn(bonfire);
+            return 0;
+        }
+        LOG_INFO("[coop] Host warps to bonfire %d; guests follow", bonfire);
+        if (g_bonfire_warp_fn) g_bonfire_warp_fn(bonfire);
+    }
+    return g_warp_trampoline(script, bonfire);
+}
+
+uintptr_t hk_bonfire_lit(uintptr_t a, int bonfire) {
+    if (!g_remote_call && g_state.active && !g_state.invader && g_bonfire_lit_fn) {
+        LOG_INFO("[coop] Bonfire %d lit for everyone", bonfire);
+        world::note_lit_here(bonfire);
+        g_bonfire_lit_fn(bonfire);
+    }
+    return g_lit_trampoline(a, bonfire);
+}
+
+uintptr_t hk_bonfire_kindle(uintptr_t a, int bonfire) {
+    // The game's Kindle takes a humanity, and none is done without one (the bonfire's update tests PlayerGameData's
+    // humanity).
+    const bool can_pay = game::player_game_data() != 0 && game::humanity() > 0;
+    if (can_pay && g_state.active && g_state.guest && !g_state.invader && !game::own_world() && g_bonfire_kindle_fn) {
+        LOG_INFO("[coop] Bonfire %d kindled in the host's world: the host's game adds it", bonfire);
+        world::note_own_kindle(bonfire);
+        g_bonfire_kindle_fn(bonfire);
+    }
+    return g_kindle_trampoline(a, bonfire);
+}
+}  // namespace
+
+int install_bonfires() {
+    int failed = 0;
+    {
+        // test edx,edx ; js 0x4AAFBC ; mov [rsp+8],rbx ; push rdi
+        static const uint8_t kWarp[14] = {0x85, 0xD2, 0x0F, 0x88, 0x84, 0x00, 0x00, 0x00, 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57};
+        g_warp_trampoline = reinterpret_cast<BonfireNativeFn>(
+            detour(kBonfireWarp, kWarp, sizeof(kWarp), reinterpret_cast<void*>(&hk_bonfire_warp)));
+        if (g_warp_trampoline) g_bonfire_warp_orig = &bonfire_warp_orig;
+        failed += install_one("bonfire warp", hooked(g_warp_trampoline != nullptr, kBonfireWarp));
+    }
+    {
+        // mov ecx,edx ; jmp 0x7A4430 (the native is only these two instructions)
+        static const uint8_t kLit[7] = {0x8B, 0xCA, 0xE9, 0xC9, 0x31, 0x2F, 0x00};
+        g_lit_trampoline = reinterpret_cast<BonfireNativeFn>(
+            detour(kBonfireLit, kLit, sizeof(kLit), reinterpret_cast<void*>(&hk_bonfire_lit)));
+        if (g_lit_trampoline) g_bonfire_lit_orig = &bonfire_lit_orig;
+        failed += install_one("bonfire lit for everyone", hooked(g_lit_trampoline != nullptr, kBonfireLit));
+    }
+    {
+        // mov ecx,edx ; jmp 0x7A4440
+        static const uint8_t kKindle[7] = {0x8B, 0xCA, 0xE9, 0xC9, 0x31, 0x2F, 0x00};
+        g_kindle_trampoline = reinterpret_cast<BonfireNativeFn>(
+            detour(kBonfireKindle, kKindle, sizeof(kKindle), reinterpret_cast<void*>(&hk_bonfire_kindle)));
+        failed += install_one("a guest's kindle goes to the host", hooked(g_kindle_trampoline != nullptr, kBonfireKindle));
+    }
+    return failed;
+}
+
+// ================================================================ not ported yet
+// PTDE rules.cpp lines 2894-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
+// initial values. Each moves up as its section is ported.
+
 std::vector<RemotePlayer> g_remote;
 bool is_remote_player(uintptr_t) { return false; }
 void apply_teams() {}
@@ -2764,6 +3250,7 @@ int install_first_half() {
     failed += install_one("guest's own items", install_items() == 0);
     failed += install_one("guest's own item and conversation flags", install_flag_store());
     failed += install_one("bonfire party check", install_has_party_bonfire());
+    failed += install_one("HavePartyMember (deaths)", install_have_party_member());
     failed += install_one("talk party check", install_has_party_talk());
     failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);
     failed += install_one("a guest's kills give full souls", install_kill_souls_client());
@@ -2771,10 +3258,14 @@ int install_first_half() {
     failed += install_one("a guest's HP tests skip missing characters", install_hp_rate());
     failed += install_one("the host's NPCs live through a guest's rest", install_set_hp());
     failed += install_one("the host's NPCs live through a guest's rest (kills)", install_kills() == 0);
+    failed += install_one("finished events are finished at home too", install_event_done());
+    failed += install_one("respawn points set by events", install_respawn_point());
+    failed += install_one("multiplayer walls", install_multiwall());
+    failed += install_bonfires();
     failed += install_one("map event working flags stay local", install_event_step());
     failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
     failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 2391-4078 are not ported to Remastered yet (their hooks are not in)");
+    LOG_INFO("[coop] Rules, first half: PTDE lines 2894-4078 are not ported to Remastered yet (their hooks are not in)");
     return failed;
 }
 

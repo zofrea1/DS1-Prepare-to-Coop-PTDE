@@ -166,6 +166,12 @@ uintptr_t hk_session_factory(uintptr_t self, uintptr_t out, uint32_t people, uin
     return reinterpret_cast<FactoryFn>(va(kFactory))(self, out, people, r9);
 }
 
+// ---------------------------------------------------------------- the network library's error lines
+// PTDE (1.4.0) logs the network library's error lines (net_error at its wrapper 0x7075F0, level 0x53724E01, which
+// hands them to the library's log 0x707470 with no output set in retail). Not on Remastered: the library's log and
+// its four wrappers are compiled out of this build (no `mov ecx, 3B9ACA01h` wrapper, none of the formats in the
+// image, file or dump; map-sess.md, the 0x707470 row), so there is nothing to hook.
+
 // ---------------------------------------------------------------- the network heap
 constexpr uint32_t kNetHeapBase = 0x01000000;  // 16 MB: eight players
 constexpr uint32_t kNetHeapPerPlayer = 0x00200000;
@@ -244,9 +250,12 @@ static const uint8_t kBarsCountBytes[12] = {0x8B, 0x40, 0x14, 0x44, 0x0F, 0x29, 
 constexpr uintptr_t kBarsHandleCall = 0x670132;
 constexpr uintptr_t kPartyHandle = 0x2E9B80;
 bool g_bars = false;
-// The stress test's "any character" (PTDE's bars_kind at the filler's PlayerIns test): kept for the test's API; the
-// Remastered filler's test (vt+0x140, 0x67015D) is not changed while stress.cpp is a stub.
+// The filler draws a bar only for a character of the player's kind (vt+0x140: PlayerIns, which human NPCs are too;
+// PTDE vt+0x9C at 0x1012D03): 0x67015D `test al, al ; je` after the call. The stress test's stand-ins are enemies
+// (stress.cpp), so while it runs (g_all_bars) any character of a bar is taken. Off, the game's own answer.
 int32_t g_all_bars = 0;
+constexpr uintptr_t kBarKindSite = 0x67015D;  // PTDE 0x1012D03
+static const uint8_t kBarKindBytes[8] = {0x84, 0xC0, 0x0F, 0x84, 0x0B, 0x03, 0x00, 0x00};
 int g_want_extra = 0;
 uint32_t g_bar_handles[kGameBars] = {};
 uintptr_t g_bar_chrs[kGameBars] = {};
@@ -314,6 +323,10 @@ uint32_t hk_bar_handle(uintptr_t, int slot) {
     return slot >= 0 && slot < g_bar_count ? g_bar_handles[slot] : 0xFFFFFFFF;
 }
 
+void hk_bars_kind(Regs& r) {
+    if ((r.rax & 0xFF) == 0 && g_all_bars) r.rax |= 1;
+}
+
 bool install_bars() {
     const uint8_t call[1] = {0xE8};
     if (!bytes_match(kBarsCount, kBarsCountBytes, sizeof(kBarsCountBytes)) ||
@@ -326,6 +339,11 @@ bool install_bars() {
         LOG_ERROR("[coop] Floating health bars: the filler's count could not be hooked (%s); its handles are ours but "
                   "for no bar", last_error());
         return false;
+    }
+    // The stress test's any-character bars (a test tool: the bars stay right without it).
+    if (!mid_hook(kBarKindSite, kBarKindBytes, sizeof(kBarKindBytes), &hk_bars_kind)) {
+        LOG_ERROR("[coop] Floating health bars: the filler's kind test could not be hooked (%s): the stress test's "
+                  "stand-ins get no bars", last_error());
     }
     return true;
 }

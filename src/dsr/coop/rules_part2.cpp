@@ -429,10 +429,11 @@ uintptr_t floor_cast(uintptr_t chr) {
 // draw and streaming masks are written to it by block index, 0xDE2C60 and 0xDE7C30), with the count at +0x3C and the
 // collisions at +0x40 (0xDD2EE0, 0xDD3EB0). The HitIns are there for as long as their block is in use, whether or
 // not their shapes are in the physics world (+0x50/+0x68), and their +0xF is that block.
-// Remastered (WorldHitManImp, vtable 0x133CDC0): [0x1C7A0B0] +0x28 the entries (0x98 each), count +0x48, collisions
+// Remastered (WorldHitManImp, vtable 0x133CDC0): [0x1C7A0B0] +0x30 the entries (0x98 each; +0x28 is a count, the
+// game's own loop at 0x3CC240 reads [man+0x30] and steps 0x98), count +0x48, collisions
 // +0x50; HitIns are 0xC8 bytes, their block at +0x1B.
 constexpr uintptr_t kHitManVar = 0x1C7A0B0;  // PTDE 0x0137D6B8
-constexpr uintptr_t kHitManBlocks = 0x28;    // PTDE 0x24
+constexpr uintptr_t kHitManBlocks = 0x30;    // PTDE 0x24
 constexpr uintptr_t kHitBlockSize = 0x98;    // PTDE 0x68
 constexpr uintptr_t kHitBlockCount = 0x48;   // PTDE 0x3C
 constexpr uintptr_t kHitBlockArray = 0x50;   // PTDE 0x40

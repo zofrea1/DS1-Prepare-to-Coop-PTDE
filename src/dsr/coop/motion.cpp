@@ -4,8 +4,9 @@
 
 // Remastered port of src/coop/motion.cpp (FOUNDATION.md): the same rules, structure and comments; what the x64 game
 // forces is changed and its PTDE value kept in a comment. Addresses and offsets: ds1sc-re/remastered-port/
-// map-world.md. Not ported: the gait patches (D14: Remastered reports gait natively) and our PadManipulator's stick
-// and dash button (not mapped).
+// map-world.md. Not patched: the sprint and run speed lines (D14: Remastered reports the gait natively and keeps its
+// own lines); the zero-step hold and the walk stick are mid-hooks (D69), and our PadManipulator's stick and dash
+// button are read at PTDE's offsets (found's game measurement, 2026-12-02).
 
 #include "game.h"
 #include "hook.h"

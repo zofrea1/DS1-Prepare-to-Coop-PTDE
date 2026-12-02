@@ -27,7 +27,9 @@ namespace {
 //  * Made in the world of the player who loses something, in their own world ([0x13784A0]+0xB4F): a bloodstain with five or
 //    more humanity that is lost (0xD78B81 -> 0xBD3480: the "humanity vagrant", goods 350), and each item left lying
 //    when its drop goes away whose parameters allow it (0xDC5F2A -> 0xBD3160). Its wander count starts at 1 and it
-//    leaves at once.
+//    leaves at once. Remastered makes only the humanity ones: its item maker 0x7AD1E0 (called at 0x48A66A) is an empty
+//    function, in the file and in the unwrapped image alike (FromSoftware's, not Arxan's). Item vagrants still come in
+//    from PTDE games (received) and wander on.
 //  * A list in every game (FrpgNetItemVagrantDbIf, [[0x137E204]+0xB54]: +0x24 the list's sentinel, +0x28 its count;
 //    +0x10 the linked games it can pass to, each with a budget at +0x40). One that came from another game stays for
 //    "item re-send time" (0x12DE224, 300 s; its countdown at item+0x24), then the network tick (0xBD3F90, from

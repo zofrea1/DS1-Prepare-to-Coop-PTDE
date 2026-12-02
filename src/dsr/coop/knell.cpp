@@ -2,6 +2,7 @@
 // Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
 #include "knell.h"
 
+#include "coop.h"
 #include "deadlist.h"
 #include "game.h"
 #include "hook.h"
@@ -18,6 +19,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+
+#include "extension.h"  // fps-unlock/src/dsr: DsrInputMask (D33), after windows.h (NOMINMAX)
 
 #include <algorithm>
 #include <cmath>
@@ -246,12 +249,22 @@ int chr_int(uintptr_t chr, uintptr_t off) {
 // and Enter choose too. PTDE hid them from the game's reads meanwhile: XInputGetState (the import, and the pad's own
 // poll at 0x643B5B), USER32's GetAsyncKeyState and GetKeyboardState, and every DirectInput keyboard's GetDeviceState
 // and GetDeviceData (DIK 0xCB, 0xCD, 0x1C and 0x9C).
-// TODO(D33): on Remastered these reads are hooked once, in the FPS Unlock's DSR code, with a chain for the co-op
-// (agent "found"; its proxy already watches the game's DirectInput devices). Until that chain exists nothing is hidden:
-// while the view is open the D-pad and the arrows also switch weapons and Enter reaches the game (install() logs it).
-// g_mask_dpad says when to hide them: XINPUT_GAMEPAD_DPAD_LEFT/RIGHT (kPadLeft/kPadRight), VK_LEFT/VK_RIGHT/VK_RETURN,
-// and DIK 0xCB/0xCD/0x1C/0x9C (state bytes and events).
+// Remastered (D33): the FPS Unlock hooks those reads of the game's (its imports, its DirectInput devices) and asks the
+// co-op on each what to hide (coop_set_input_mask): while g_mask_dpad is set, XINPUT_GAMEPAD_DPAD_LEFT/RIGHT
+// (kPadLeft/kPadRight), VK_LEFT/VK_RIGHT/VK_RETURN and DIK 0xCB/0xCD/0x1C/0x9C (state bytes and events). Our own reads
+// go through our own imports and still see them.
 volatile LONG g_mask_dpad = 0;
+DsrInputMask g_input_mask = {};
+
+const DsrInputMask* input_mask() { return g_mask_dpad ? &g_input_mask : nullptr; }
+
+void set_input_mask() {
+    g_input_mask = DsrInputMask{};
+    g_input_mask.xinput_buttons = kPadLeft | kPadRight;
+    for (int vk : {VK_LEFT, VK_RIGHT, VK_RETURN}) g_input_mask.vk[vk >> 3] |= static_cast<unsigned char>(1u << (vk & 7));
+    for (int k : {0xCB, 0xCD, 0x1C, 0x9C}) g_input_mask.dik[k >> 3] |= static_cast<unsigned char>(1u << (k & 7));
+    coop_set_input_mask(&input_mask);
+}
 
 // ---------------------------------------------------------------- the levels a character gained, in order
 // The game keeps the attributes and the soul level, not the order the levels came in. Prepare to Co-op writes it
@@ -1567,9 +1580,7 @@ void loading_tick() {
 }  // namespace
 
 bool install() {
-    // TODO(D33): the input chain (see the top).
-    LOG_INFO("[coop] Death Knell: on Remastered the D-pad, the arrow keys and Enter still reach the game while its view "
-             "is open (they also switch weapons): hiding them waits for the FPS Unlock's input chain");
+    set_input_mask();
     if (patch_chr_type_fx()) {
         LOG_INFO("[coop] Summon arrivals: the white arrival glows on every character (human ones too)");
     } else {

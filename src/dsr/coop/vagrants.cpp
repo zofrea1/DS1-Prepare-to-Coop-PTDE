@@ -27,7 +27,9 @@ namespace {
 //  * Made in the world of the player who loses something, in their own world ([0x13784A0]+0xB4F): a bloodstain with five or
 //    more humanity that is lost (0xD78B81 -> 0xBD3480: the "humanity vagrant", goods 350), and each item left lying
 //    when its drop goes away whose parameters allow it (0xDC5F2A -> 0xBD3160). Its wander count starts at 1 and it
-//    leaves at once.
+//    leaves at once. Remastered makes only the humanity ones: its item maker 0x7AD1E0 (called at 0x48A66A) is an empty
+//    function, in the file and in the unwrapped image alike (FromSoftware's, not Arxan's). Item vagrants still come in
+//    from PTDE games (received) and wander on.
 //  * A list in every game (FrpgNetItemVagrantDbIf, [[0x137E204]+0xB54]: +0x24 the list's sentinel, +0x28 its count;
 //    +0x10 the linked games it can pass to, each with a budget at +0x40). One that came from another game stays for
 //    "item re-send time" (0x12DE224, 300 s; its countdown at item+0x24), then the network tick (0xBD3F90, from
@@ -1134,14 +1136,9 @@ void tick() {
         } else if (GetTickCount64() >= g_firelink_ready_at) {
             InterlockedExchange(&g_firelink_waiting, 0);
             // Only where Firelink's map is loaded: Firelink, or the Undead Burg it loads with (the check also lays the
-            // vagrants not yet far enough on its ground, which needs its map). Remastered: while game::map_id() is not
-            // known there (-1), by the load's own checks (Firelink's index among them).
+            // vagrants not yet far enough on its ground, which needs its map).
             const uint32_t here = static_cast<uint32_t>(game::map_id());
-            bool run = here == 0x0A020000u || here == 0x0A010000u;
-            if (game::map_id() == -1) {
-                std::lock_guard<std::mutex> lock(g_indices_lock);
-                run = g_loaded_maps.count(kFirelinkIndex) != 0;
-            }
+            const bool run = here == 0x0A020000u || here == 0x0A010000u;
             if (g_s.log) {
                 LOG_INFO("[net] Vagrants: Firelink's check, held until its load ended: %s (we are in map %08X, %d held)",
                          run ? "run now" : "left to Firelink's next load", here, held());
@@ -1153,11 +1150,11 @@ void tick() {
             }
         }
     }
-    {
+    if (g_arrival_on) {
         static bool was_loading = false;
         const bool loading = game::loading();
         if (loading && !was_loading) {
-            // A load begins: its checks say which maps are loaded after it (Firelink's held check reads them too).
+            // A load begins: its checks say which maps are loaded after it.
             std::lock_guard<std::mutex> lock(g_indices_lock);
             g_loaded_maps.clear();
             g_spent_maps.clear();
@@ -1165,7 +1162,7 @@ void tick() {
             g_arrival_tried.clear();
         }
         was_loading = loading;
-        if (g_arrival_on && !loading) check_arrivals();
+        if (!loading) check_arrivals();
     }
     watch_window();
     host_spots_tick();

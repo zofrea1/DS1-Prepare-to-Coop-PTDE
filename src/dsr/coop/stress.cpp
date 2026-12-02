@@ -228,6 +228,28 @@ bool force_phantom(uintptr_t chr) {
     return true;
 }
 
+// A floating bar's record keeps a name pointer at +0x10 (PTDE +0x10). The bar filler (0x670010; PTDE 0x1012C30) takes
+// it from the character: an NPC summon's name (vt+0x160, vt+0x100; PTDE vt+0xA8, vt+0x80), else its PlayerGameData's
+// (vt+0x168 -> 0x762A60, which never gives null; PTDE vt+0xAC + 0xA0). A stand-in (EnemyIns) has neither, so its
+// record keeps the pointer it had: null in a record no one used yet (MenuMan's constructor 0x719E2D; move_records).
+// PTDE's gauge hands that null to its text's setter, which takes it as empty (0x79F790): a bar without a name.
+// Remastered's gauge update (0x6F5D80) measures the string itself (0x6F604C `cmp word ptr [rdx], 0`) and faulted on
+// it about 30 ms after the first stand-in joined the party (2026-12-02, `npcs 5` and `npcs 20`: the game closed).
+// So before stand-ins join, every record without a name gets an empty one, as PTDE shows it. Players never come here:
+// only the stress test lets characters of other kinds into the filler (players.cpp hk_bars_kind).
+constexpr uintptr_t kRecordName = 0x10;
+const wchar_t kNoName[1] = {0};
+
+void name_records() {
+    const wchar_t* const empty = kNoName;
+    for (int slot = 0;; ++slot) {
+        const uintptr_t rec = players::bar_record(slot);
+        if (!rec) break;
+        uintptr_t name = 0;
+        if (read_ptr(rec + kRecordName, &name) && !name) write(rec + kRecordName, &empty, sizeof(empty));
+    }
+}
+
 bool party_add(uintptr_t p, uint32_t handle) {
     using AddFn = char (*)(uintptr_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
     __try {
@@ -366,6 +388,7 @@ void pending_tick() {
     if (g_pending.empty()) return;
     const uintptr_t p = party();
     if (!p) return;
+    name_records();
     int made = 0, refused = 0, waited_out = 0;
     for (auto it = g_pending.begin(); it != g_pending.end();) {
         const double age = now_s() - it->since;

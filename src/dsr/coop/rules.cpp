@@ -1303,9 +1303,18 @@ constexpr int kTalkFlags[] = {
     11216100, 11216101, 11216102, 11216103, 11305020, 11306100, 11405020, 11405021, 11406100, 11406101, 11406102,
     11406103, 11406104, 11406106, 11505020, 11506100, 11510591, 11515020, 11516100, 11516101, 11516102, 11606100,
     11706100, 11815020, 11816100};
+// Remastered only (D71): the talk scripts set a covenant-join flag when a player joins a covenant, and common event
+// 911 (slots 49-57) awards that covenant's item on it (lots 1800-1880, goods 131-139). Prepare to Die Edition has
+// none of these. Shared, one player's joining made every other player's event 911 award the item; covenants are each
+// player's own, so these flags are too.
+constexpr int kCovenantJoinFlags[] = {11010905, 11020905, 11200905, 11300906, 11320905,
+                                      11400905, 11510905, 11510906, 11600905};
 }  // namespace
 
-bool talk_flag(int id) { return std::binary_search(std::begin(kTalkFlags), std::end(kTalkFlags), id); }
+bool talk_flag(int id) {
+    return std::binary_search(std::begin(kTalkFlags), std::end(kTalkFlags), id) ||
+           std::binary_search(std::begin(kCovenantJoinFlags), std::end(kCovenantJoinFlags), id);
+}
 
 // A flag the games keep setting against each other is not world progress either: each game works it out from
 // its own player. 11815396 ("the player is in the Asylum Demon's arena", set and cleared by the network-sync-off

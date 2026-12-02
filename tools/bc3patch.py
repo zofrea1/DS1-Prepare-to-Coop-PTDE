@@ -366,8 +366,8 @@ def _hex_lines(data, per_line=24):
     return ['    ' + ', '.join('0x%02X' % b for b in data[i:i + per_line]) + ',' for i in range(0, len(data), per_line)]
 
 
-def write_inc(path, header, patches, list_name=None):
-    """PATCHES as C++ data for title.cpp (TexturePatch / TexturePatchLevel are defined there)."""
+def write_inc(path, header, patches, list_name=None, extra=()):
+    """PATCHES as C++ data for title.cpp (TexturePatch / TexturePatchLevel are defined there), then the lines EXTRA."""
     lines = ['// ' + l if l else '//' for l in header.splitlines()] + ['// Do not edit.']
     for p in patches:
         c = p['cname']
@@ -389,4 +389,5 @@ def write_inc(path, header, patches, list_name=None):
     if list_name:
         lines.append('const TexturePatch* const %s[%d] = {%s};' % (list_name, len(patches),
                                                                   ', '.join('&' + p['cname'] for p in patches)))
+    lines += list(extra)
     open(path, 'w', newline='\n').write('\n'.join(lines) + '\n')

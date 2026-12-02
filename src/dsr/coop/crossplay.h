@@ -22,7 +22,7 @@ namespace coop::crossplay {
 
 // The version of this build's translation tables (Hello `xplay`, D48). Bump when crossplay_tables.inc or a
 // conversion changes what crosses.
-constexpr uint16_t kXplay = 1;
+constexpr uint16_t kXplay = 2;  // 2: type 18 converted (D36)
 
 // A session frame of either game: its type and payload.
 struct Frame {

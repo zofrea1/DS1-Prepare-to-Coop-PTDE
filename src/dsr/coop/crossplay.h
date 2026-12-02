@@ -42,6 +42,7 @@ struct Peer {
     bool host = false;      // this PTDE peer hosts the game session we are in
     int gait = -1;          // PTC kGait (0..3) of its player, -1 not seen yet (type 1 +0x18, D37)
     int number = -1;        // its player number (PlayerIns +0x410 on its game; section 6.4), for type 34 <-> 76
+    bool number_given = false;  // the number came in the type 5 our host sent it (its type 6 then does not override it)
     int pgd111 = -1;        // its PlayerGameData +0x111 / +0x112 carried by PTC (type 6 +0x50/+0x51, D38); -1 unknown
     int pgd112 = -1;
     bool sent_68 = false;   // the synthesized type 68 went to our game (section 4.1)

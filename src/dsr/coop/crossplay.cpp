@@ -465,6 +465,31 @@ Verdict Translator::sp_hold(const Frame& in, Peer& peer, Out& out, const char** 
     return Verdict::Ok;
 }
 
+// Type 14 toward Remastered (section 3.10): the host's "INFE" block, 0x330 bytes in both games: {u32 'INFE', u16 1,
+// u16 3 sections, u32 0xC table offset}, then per section {u32 size, u16 index, u16 section, u32 offset} for sections 0
+// (0x140), 1 (0x140) and 6 (0x80). Both games write the same, except the index of section 0: PTDE's 0xD388F0 writes
+// the same index (0xDDADE0 + 1) into all three entries, Remastered's 0x1404F26E0 writes 0 for section 0. Remastered
+// checks the block before it reads it (0x1404F2E60): size, magic, counts, sizes, sections (the tables 0x14136A010 /
+// 0x14136A020), offsets, and every entry's index below its section's count ([obj + 0x128 + section * 0x18]). The
+// index it writes for section 0 is always 0, and PTDE's there failed that check, so the whole block was refused: a
+// Remastered guest of a PTDE host stayed at join step 2 (its move to step 3, 0x50E8F0, waits for a type 14 read whole,
+// session-design 13.8; run xplay6, 2026-12-02). PTDE reads section 0 without the index (0xD38076), so the other way
+// needs nothing.
+namespace {
+Verdict infe_to_dsr(Frame& f, const char** why) {
+    std::vector<uint8_t>& d = f.data;
+    if (d.size() != 0x330 || rd32(d, 0) != 0x45464E49u) return drop(why, "type 14 not the INFE block");
+    const uint16_t sections = rd16(d, 6);
+    const uint32_t table = rd32(d, 8);
+    if (sections > 8 || table + sections * 12u > d.size()) return drop(why, "type 14 section table");
+    for (uint32_t i = 0; i < sections; ++i) {
+        const size_t e = table + i * 12u;
+        if (rd16(d, e + 6) == 0) wr16(d, e + 4, 0);
+    }
+    return Verdict::Ok;
+}
+}  // namespace
+
 // ---------------------------------------------------------------- PTDE -> Remastered
 
 Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out& out, const char** why) {
@@ -485,6 +510,11 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     }
     case 6: {  // player data: 0x110 -> 0x120 (section 3.2)
         if (d.size() != 0x110) return drop(why, "type 6 size");
+        // +0 is the sender's player number (its PlayerGameData +8, = PlayerIns +0x410): the slot its type 34 names
+        // for its own player. 0 before its game has one; a joiner's may still be its save's until its game takes the
+        // host's (the type 5 we saw then wins).
+        const uint32_t number = rd32(d, 0);
+        if (number > 0 && number <= 0xFFFF && !peer.number_given) peer.number = static_cast<int>(number);
         f = make(6, 0x120);
         std::memcpy(f.data.data(), d.data(), 0x50);
         // D38: PTDE's +0x111/+0x112 (carried by PTC), else ours; +0x54/+0x58/+0x5C what our game has.
@@ -509,6 +539,9 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     case 32:
     case 36:
         return drop(why, "no Remastered reader (section 3.11)");
+    case 14:
+        if (infe_to_dsr(f, why) == Verdict::Drop) return Verdict::Drop;
+        break;
     case 18:
         if (d.size() != kHit18Ptde) return drop(why, "type 18 size");
         f = hit18_to_dsr(d);
@@ -517,9 +550,12 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
         if (d.size() != 12) return drop(why, "type 34 size");
         const uint32_t d0 = rd32(d, 0), id = rd32(d, 4) & 0x1FFFF, time = rd32(d, 8) & 0x3FFFFFFF;
         if (d0 & 0x10000) {
-            if (peer.number < 0 || static_cast<int>(d0 & 0xFFFF) != peer.number) {
-                return drop(why, "type 34 on another member's player");
-            }
+            // The sender's number: from its type 6 or the type 5 our host gave it; a host's is 1 (the session's
+            // start sets it, party.cpp keep_number), which its type 6 may not have told us yet (run xplay6: every
+            // flag-1 entry of the PTDE host was dropped, the number never having been set).
+            const int sender = peer.number >= 0 ? peer.number : peer.host ? 1 : -1;
+            if (sender < 0) return drop(why, "type 34 on a player before the sender's number is known");
+            if (static_cast<int>(d0 & 0xFFFF) != sender) return drop(why, "type 34 on another member's player");
             f = make(76, 8);
             wr32(f.data, 0, id);
             wr32(f.data, 4, time);
@@ -638,6 +674,12 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     case 18:
         if (d.size() != kHit18Dsr) return drop(why, "type 18 size");
         f = hit18_to_ptde(d);
+        break;
+    case 5:  // our host gives this PTDE joiner its player number (section 6.4): the one its type 34 will name
+        if (d.size() == 4 && rd32(d, 0) > 0 && rd32(d, 0) <= 0xFFFF) {
+            peer.number = static_cast<int>(rd32(d, 0));
+            peer.number_given = true;
+        }
         break;
     case 34: {  // 8 -> 12
         if (d.size() != 8) return drop(why, "type 34 size");
@@ -769,6 +811,7 @@ std::vector<DropCount> drop_counts() {
 #include <windows.h>
 
 #include <deque>
+#include <set>
 
 namespace coop::crossplay {
 
@@ -787,6 +830,17 @@ constexpr size_t kMaxQueued = 4096;
 Translator g_xlate;
 ULONGLONG g_last_report = 0;
 uint64_t g_reported_total = 0;
+// The join's own types (5 player number, 14 INFE block, 23 warp target, 51, 68): logged once per peer and direction,
+// with what became of them, for the join's runs (xplay6 stalled at the guest's step 2 with nothing to show which came).
+std::set<std::pair<uint64_t, uint32_t>> g_join_told;  // (peer, type | 0x100 toward PTDE)
+
+bool join_type(uint32_t type) { return type == 5 || type == 14 || type == 23 || type == 51 || type == 68; }
+
+void tell_join(uint64_t peer, uint32_t type, bool to_ptde, size_t size, const char* what) {
+    if (!join_type(type) || !g_join_told.insert({peer, type | (to_ptde ? 0x100u : 0u)}).second) return;
+    LOG_INFO("[coop] Cross-play: type %u (%zu bytes) %s PTDE %016llx: %s", type, size, to_ptde ? "to" : "from",
+             static_cast<unsigned long long>(peer), what);
+}
 
 // PlayerGameData (GameDataMan+0x10) fields for the Remastered-only parts of type 6 and for type 76 (section 3.2).
 constexpr uintptr_t kPgdNumber = 0x10;   // PTDE 0x8
@@ -860,6 +914,7 @@ void peer_gone(uint64_t peer) {
     std::lock_guard<std::mutex> lock(g_lock);
     g_peers.erase(peer);
     if (g_ptde_host == peer) g_ptde_host = 0;
+    for (auto it = g_join_told.begin(); it != g_join_told.end();) it = it->first == peer ? g_join_told.erase(it) : ++it;
     for (auto it = g_in.begin(); it != g_in.end();) it = it->from == peer ? g_in.erase(it) : it + 1;
 }
 
@@ -943,8 +998,10 @@ void drain_to_game(const std::function<void(uint64_t from, const uint8_t* frame,
             const char* why = nullptr;
             if (g_xlate.to_dsr(in, it->second, local, out, &why) == Verdict::Drop) {
                 note_drop(false, in.type, why);
+                tell_join(p.from, in.type, false, in.data.size(), why ? why : "dropped");
                 continue;
             }
+            tell_join(p.from, in.type, false, in.data.size(), "to our game");
             for (const Frame& f : out.replies) ready.emplace_back(p.from, pack(f));
             for (const Frame& f : out.frames) ready.emplace_back(p.from, pack(f));
         }
@@ -983,8 +1040,10 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
         const char* why = nullptr;
         if (g_xlate.to_ptde(in, it->second, local, out, &why) == Verdict::Drop) {
             note_drop(true, in.type, why);
+            tell_join(to, in.type, true, in.data.size(), why ? why : "dropped");
             return true;
         }
+        tell_join(to, in.type, true, in.data.size(), "sent");
         for (const Frame& f : out.frames) sends.push_back(pack(f));
         for (const Frame& f : out.replies) replies.push_back(pack(f));
     }

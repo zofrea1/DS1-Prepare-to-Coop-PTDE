@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -112,6 +113,7 @@ struct In {
 SRWLOCK g_lock = SRWLOCK_INIT;
 std::map<uint64_t, Peer> g_peers;
 std::deque<In> g_in;
+std::set<std::pair<uint64_t, uint32_t>> g_join_seen;  // (peer, type): the join's types logged on arrival, once each
 FrameSender g_sender = nullptr;
 volatile LONG g_any_remastered = 0;  // set once: from then on the hooks are in (or failed)
 
@@ -803,6 +805,114 @@ void lobby_enter_tick() {
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
 }
 
+// The host's session properties (10.3). After every listed member connected, the join (0x727800) asks the host for
+// its session's properties: 0x70E0A0 sends control 4 to the record that is the lobby's owner (+0x81), sets
+// SessionLight+0x120 bit 0 and +0x124 = that record's +0x7C, and the step 0x7278C0 waits for the bit to clear (its
+// timeout vt+0xA0, else "properties wait timeout") before the voice chat (0x70FAE0) and join-complete (0x70F0C0) steps.
+// A PTDE host's answer is control 0x18, which the dispatcher (0x710CAA) hands to 0x70C300 with the stream at the body;
+// a Remastered host never answers (the request goes on the game's own channel, kept from Steam by net_send), and the
+// join stood until PTC gave up after 12 s (run xplay6, 2026-12-02). So the answer is made here: what a PTDE host's
+// Create (0xD2D5E9) publishes, read by 0x708AC0 big-endian: u8 count, then {u32 id, u8 type 1 (u32), u8 flag 0, u32
+// value}: 0x80000001 the most members (FrpgSessionManagerImp+0x8C), 0x80000002 0, 0x80000006 0 (0x70CDA0: non-zero
+// is a closed session), and ids 1..8 = 10005 .. 80005.
+constexpr uint32_t kPropsReceived = 0x0070C300;  // thiscall(SessionLight, istream* at the body) -> clears +0x120 bit 0
+constexpr uint32_t kMemInStream = 0x00570C80;    // thiscall(stream, const void* data, u32 size); ret 8 (vt 0x10D762C)
+constexpr uint32_t kLightPropsWait = 0x120;      // bit 0: the join waits for the host's session properties
+constexpr uint32_t kLightPropsHost = 0x124;      // the host record's +0x7C the request went to
+constexpr uint32_t kRecordPropsId = 0x7C;
+constexpr uint32_t kRecordHost = 0x81;           // the record is the lobby's owner
+constexpr uint32_t kSessMostMembers = 0x8C;      // FrpgSessionManagerImp: what Create publishes as 0x80000001
+DWORD g_props_next = 0;
+int g_props_told = 0;
+
+uint32_t most_members(uint32_t sess) {
+    uint32_t most = 0;
+    if (!sess || !read32(sess + kSessMostMembers, &most) || most == 0 || most > 64) most = 4;
+    return most;
+}
+
+std::vector<uint8_t> host_properties(uint32_t most) {
+    std::vector<uint8_t> out;
+    auto put = [&out](uint32_t id, uint32_t value) {
+        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(id >> (8 * k)));
+        out.push_back(1);
+        out.push_back(0);
+        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(value >> (8 * k)));
+    };
+    out.push_back(11);
+    put(0x80000001u, most);
+    put(0x80000002u, 0);
+    put(0x80000006u, 0);
+    for (uint32_t i = 1; i <= 8; ++i) put(i, i * 10000 + 5);
+    return out;
+}
+
+bool give_properties(uint32_t light, const std::vector<uint8_t>& body) {
+    uint32_t stream[0x10] = {};  // the memory stream: 0x24 bytes ({vt, size, data, ?, position, ..., open +0x1C})
+    uint32_t* ps = stream;
+    const uint8_t* bytes = body.data();
+    const uint32_t count = static_cast<uint32_t>(body.size());
+    const uint32_t ctor = kMemInStream, received = kPropsReceived;
+    __try {
+        __asm {
+            mov ecx, ps
+            push count
+            push bytes
+            call ctor
+            mov ecx, light
+            push ps
+            call received
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// Game thread: while our game joins a Remastered host, answer its property request for that host.
+void host_properties_tick() {
+    if (!g_dummy || !g_dummy_host) return;
+    const uint32_t sess = deref(kSessManVar);
+    const uint32_t light = session_light(sess);
+    uint32_t wait = 0, asked = 0, lo = 0, hi = 0;
+    if (!light || !read32(light + kLightPropsWait, &wait) || !(wait & 1) || !read32(light + kLightPropsHost, &asked) ||
+        !read32(light + kLightLobby, &lo) || !read32(light + kLightLobby + 4, &hi) ||
+        (static_cast<uint64_t>(hi) << 32 | lo) != g_dummy) {
+        return;
+    }
+    const DWORD now = GetTickCount();
+    if (static_cast<int32_t>(now - g_props_next) < 0) return;
+    g_props_next = now + 1000;
+    const uint64_t host = g_dummy_host;
+    const uint32_t record = reinterpret_cast<FindRecordFn>(kFindRecord)(light, nullptr, &host);
+    uint32_t id = 0;
+    uint8_t owner = 0;
+    if (!record || !read32(record + kRecordPropsId, &id) || id != asked || !read8(record + kRecordHost, &owner) ||
+        !owner) {
+        if (++g_props_told <= 3) {
+            LOG_INFO("[coop] Cross-play: our game waits for session properties, but not from the Remastered host's "
+                     "record (record %08X, its +0x7C %08X against %08X asked, owner %u): left to the game",
+                     record, id, asked, owner);
+        }
+        return;
+    }
+    const uint32_t most = most_members(sess);
+    const std::vector<uint8_t> body = host_properties(most);
+    const bool given = give_properties(light, body);
+    uint32_t after = 0;
+    read32(light + kLightPropsWait, &after);
+    if (!given || (after & 1)) {
+        if (++g_props_told <= 3) {
+            LOG_ERROR("[coop] Cross-play: our game did not take the Remastered host's session properties (%s, wait "
+                      "bits %08X): tried again in a second",
+                      given ? "its reader refused them" : "the call faulted", after);
+        }
+        return;
+    }
+    LOG_INFO("[coop] Cross-play: gave our game the Remastered host's session properties (11, the most members %u)",
+             most);
+}
+
 // ---------------------------------------------------------------- an invitation of our own making (10.3)
 // What the game's builder makes while it hosts (SessionLight vt+0x10, 0x729B20, through the constructor 0x6F9BF0) is
 // an NRSessionSearchResult: the session's attributes (+4, from SessionLight+0x88), the host's name (+0x10), the host's
@@ -1012,7 +1122,17 @@ void peer_gone(uint64_t peer) {
         if (it->second.present) it->second.gone_at = GetTickCount();
         it->second.present = false;
     }
-    for (auto f = g_in.begin(); f != g_in.end();) f = f->from == peer ? g_in.erase(f) : f + 1;
+    for (auto it = g_join_seen.begin(); it != g_join_seen.end();) it = it->first == peer ? g_join_seen.erase(it) : ++it;
+    // Frames still held for it (its member never came into the game's session) count as held too long: run xplay6
+    // could not tell whether the Remastered host's join frames ever came.
+    for (auto f = g_in.begin(); f != g_in.end();) {
+        if (f->from == peer) {
+            f = g_in.erase(f);
+            bump(kHeldDropped);
+        } else {
+            ++f;
+        }
+    }
     ReleaseSRWLockExclusive(&g_lock);
 }
 
@@ -1033,12 +1153,20 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
     }
     In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size)};
     AcquireSRWLockExclusive(&g_lock);
+    // The join's own types (5 player number, 14 INFE block, 23 warp target, 51), once per peer: run xplay6 could not
+    // tell whether the Remastered host's ever came.
+    const bool first =
+        (type == 5 || type == 14 || type == 23 || type == 51) && g_join_seen.insert({from, type}).second;
     if (g_in.size() >= kInMax) {
         g_in.pop_front();
         bump(kHeldDropped);
     }
     g_in.push_back(std::move(f));
     ReleaseSRWLockExclusive(&g_lock);
+    if (first) {
+        LOG_INFO("[coop] Cross-play: type %u (%u bytes) came from Remastered %016llx (held until its member is in our "
+                 "game's session)", type, body, static_cast<unsigned long long>(from));
+    }
 }
 
 void tick() {
@@ -1046,6 +1174,7 @@ void tick() {
     if (g_hooks == Hooks::None) install_hooks();
     if (g_hooks != Hooks::In) return;
     lobby_enter_tick();
+    host_properties_tick();
     const uint32_t sess = deref(kSessManVar);
     if (sess) {
         manage_members(sess);

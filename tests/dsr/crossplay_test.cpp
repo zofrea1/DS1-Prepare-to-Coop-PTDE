@@ -179,6 +179,71 @@ void test_type34_76_35() {
           "type 35 weapon SpEffect checked against the right hand");
 }
 
+// The sender's number for type 34 flag 1: a PTDE host's is 1 until told; its type 6 tells it; the type 5 our host
+// sends a PTDE joiner wins over that joiner's type 6.
+void test_type34_numbers() {
+    auto own34 = [](uint32_t slot) {
+        Frame f = frame(34, 12);
+        put32(f, 0, 0x10000u | slot);
+        put32(f, 4, 100);
+        put32(f, 8, 50);
+        return f;
+    };
+    Run h;
+    h.peer.host = true;
+    Out o1;
+    check(h.to_dsr(own34(1), o1) == Verdict::Ok && o1.frames[0].type == 76, "type 34 flag 1 from a PTDE host: number 1");
+    Run g;
+    Out o2;
+    check(g.to_dsr(own34(3), o2) == Verdict::Drop, "type 34 flag 1 before a guest's number is known dropped");
+    Frame d6 = frame(6, 0x110);
+    put32(d6, 0, 3);
+    Out o6;
+    check(g.to_dsr(d6, o6) == Verdict::Ok && g.peer.number == 3, "type 6 +0 gives the sender's number");
+    Out o3;
+    check(g.to_dsr(own34(3), o3) == Verdict::Ok && o3.frames[0].type == 76, "type 34 flag 1 with the type 6 number");
+    Frame d5 = frame(5, 4);
+    put32(d5, 0, 4);
+    Out o5;
+    check(g.to_ptde(d5, o5) == Verdict::Ok && o5.frames.size() == 1 && g.peer.number == 4 && g.peer.number_given,
+          "type 5 to a PTDE joiner gives its number");
+    Out o6b;
+    check(g.to_dsr(d6, o6b) == Verdict::Ok && g.peer.number == 4, "a later type 6 does not override the type 5 number");
+}
+
+// Type 14: PTDE's INFE block carries its index in section 0's entry too; Remastered's check wants 0 there.
+void test_type14() {
+    Run r;
+    Frame p = frame(14, 0x330);
+    put32(p, 0, 0x45464E49u);
+    put16(p, 4, 1);
+    put16(p, 6, 3);
+    put32(p, 8, 0xC);
+    const uint16_t ids[3] = {0, 1, 6};
+    const uint32_t sizes[3] = {0x140, 0x140, 0x80};
+    uint32_t at = 0x30;
+    for (int i = 0; i < 3; ++i) {
+        put32(p, 0xC + i * 12, sizes[i]);
+        put16(p, 0xC + i * 12 + 4, 7);
+        put16(p, 0xC + i * 12 + 6, ids[i]);
+        put32(p, 0xC + i * 12 + 8, at);
+        at += sizes[i];
+    }
+    Out o;
+    check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x330,
+          "type 14 INFE passes at 0x330");
+    Frame expect = p;
+    put16(expect, 0xC + 4, 0);
+    check(o.frames[0].data == expect.data, "type 14 section 0 index zeroed, sections 1 and 6 keep theirs");
+    Out b;
+    check(r.to_ptde(o.frames[0], b) == Verdict::Ok && b.frames[0].data == expect.data, "type 14 toward PTDE unchanged");
+    Out d1, d2;
+    check(r.to_dsr(frame(14, 0x32C), d1) == Verdict::Drop, "type 14 of another size dropped");
+    Frame bad = p;
+    put32(bad, 0, 0);
+    check(r.to_dsr(bad, d2) == Verdict::Drop, "type 14 without INFE dropped");
+}
+
 void test_type47() {
     Run r;
     auto ev = [](uint32_t event, uint16_t pc) {
@@ -408,6 +473,8 @@ int main() {
     test_type1();
     test_type6_10();
     test_type34_76_35();
+    test_type34_numbers();
+    test_type14();
     test_type47();
     test_type15();
     test_type40_41();

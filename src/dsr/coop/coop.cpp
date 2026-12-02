@@ -45,6 +45,7 @@
 #include "vagrants.h"
 #include "aimsync.h"
 #include "bells.h"
+#include "../title.h"  // title_install_early (the menu textures and the title movie)
 
 // The PTDE FPS Unlock's footik.h (FootIkPlayers) has no Remastered twin: see footik_set_players below.
 #include "settingsmenu.h"
@@ -572,6 +573,7 @@ void coop_install_early(const CoopConfig& config) {
     // The game's own network code is guarded whether co-op is on or off, before any traffic.
     coop::netsafe::install();
     if (!g_enabled) return;
+    title_install_early();  // the game's menu textures and title movie (title.cpp), before it makes its device
     patch_save_extension(g_cfg.save_extension);
     coop::crterror::install();
     // Before the game makes its session and character managers.
@@ -646,6 +648,7 @@ void coop_install(const CoopConfig& config) {
     coop::indict::install();
     coop::netlog::install(g_cfg.network_event_log);
     coop::steam::set_link_unmodded(g_cfg.link_unmodded_games, &coop::netlog::link_count);
+    coop::steam::set_cross_play(g_cfg.cross_play);
     coop::vagrants::install({g_cfg.vagrant_wanders, g_cfg.vagrant_stay, g_cfg.vagrant_pass_on_at_quit,
                              g_cfg.network_event_log, g_cfg.vagrant_spots_firelink, g_cfg.vagrant_cooldown,
                              g_cfg.vagrant_humanity, g_cfg.vagrant_check_on_arrival});
@@ -681,6 +684,7 @@ void coop_install(const CoopConfig& config) {
     cfg.overhead_display = g_cfg.overhead_display;
     cfg.net_rate = g_cfg.net_rate;
     cfg.share_items = g_cfg.share_items;
+    cfg.cross_play = g_cfg.cross_play;
     // MaxPlayers is the session's limit (2 .. 8); the game's structures hold at least four, and more only when the
     // patches went in (players::max_players()), so a session never admits more than they hold.
     cfg.max_players = std::min(std::max(2, std::min(coop::players::kMaxPlayers, g_cfg.max_players)),
@@ -691,6 +695,8 @@ void coop_install(const CoopConfig& config) {
     cfg.test_protocol = g_cfg.test_protocol;
     cfg.test_version = g_cfg.test_version;
     coop::session::configure(cfg);
+    LOG_INFO("[coop] CrossPlay: %s", g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
+                                                    : "off (sessions with our own game only)");
     g_menu_cfg = cfg;
     settingsmenu_add_page(L"Co-op", kMenuRows, _countof(kMenuRows));
     static const char* const kOverhead[] = {"name only", "name and ping", "name and soul level", "name and deaths",

@@ -23,6 +23,8 @@ bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag,
 // links with unmodded PTDE games on Spacewar too (they could already link with us). `links` gives how many games the
 // game is linked with now (the untagged searches stop at 15 of the 20, keeping room for Prepare to Co-op players).
 void set_link_unmodded(bool on, int (*links)());
+// CrossPlay (D72): off, our searches find Remastered worlds only (not a PTDE host that takes Remastered players).
+void set_cross_play(bool on);
 bool link_unmodded();
 // The low halves (lobby key 2000000f) of games holding many lobbies, left out of the untagged searches (netlog.cpp's
 // count finds them).
@@ -41,6 +43,15 @@ using FrameRouter = std::function<bool(uint64_t to, const uint8_t* data, uint32_
 void tunnel_game_frames(FrameRouter router);
 // A frame for the game, as if Steam had it from `from` on channel 0. Any thread. False when the tunnel is off or full.
 bool game_frame_in(uint64_t from, const uint8_t* data, uint32_t size);
+// D2, session-design 13.6: a lobby id our game's session joins without Steam (a PTDE host's game lobby, never joined
+// on Steam). The game's matchmaking calls for it are answered here: JoinLobby makes no call (session.cpp then gives the
+// game the LobbyEnter result), LeaveLobby and the lobby's data do nothing, its owner is `owner` and its members the last
+// set_synthetic_members. 0 ends it. Any thread.
+void set_synthetic_lobby(uint64_t lobby, uint64_t owner);
+void set_synthetic_members(const std::vector<uint64_t>& members);
+uint64_t synthetic_lobby();
+// True once after the game asked to join the synthetic lobby.
+bool take_synthetic_join();
 uint32_t app_id();
 uint64_t self();
 std::string persona(uint64_t id);

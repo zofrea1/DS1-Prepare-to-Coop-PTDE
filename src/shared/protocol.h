@@ -298,7 +298,9 @@ struct InfoMore5 {
 struct InfoMore6 {
     InfoMore5 more5;
     uint8_t look;
-    uint8_t spare[3];
+    uint8_t game;  // protocol 10: the sender's Game (D2: who of the others makes it a synthetic member); every older
+                   // game sends 0, which is right for them (PTDE)
+    uint8_t spare[2];
 };
 // 2.8.0, behind InfoMore6 the same way: the sender's attributes as its game has them now. A game holds the others'
 // attributes (their PlayerGameData in GameDataMan+0xC, party::remote_record) as they came with the player's data when
@@ -613,6 +615,11 @@ enum Game : uint8_t { kGamePtde = 0, kGameRemastered = 1 };
 constexpr const char* kLobbyKeyEdition = "ptdesc_edition";
 constexpr const char* kEditionPtde = "ptde";
 constexpr const char* kEditionRemastered = "dsr";
+// The protocol a host speaks with a player of the other game (a PTDE build keeps kProtocol 9 towards PTDE players and
+// says "10" here; absent: no joins across the games).
+constexpr const char* kLobbyKeyCrossProtocol = "ptdesc_xproto";
+// A Remastered host's translation tables' version (D48, crossplay::kXplay), which a PTDE joiner echoes in HelloMore2.
+constexpr const char* kLobbyKeyXplay = "ptdesc_xplay";
 
 // Message types, after kLizardsBack (62). D49: cross assumed 63 for GameFrame.
 constexpr uint8_t kGameFrame = 63;  // GameFrameMsg: one frame of the game's own session, on our channel (D1)
@@ -642,8 +649,9 @@ constexpr uint32_t kGameFrameMax = 0x10000;  // a frame's data at most: what Rem
 struct NetExtraMsg {
     Header h;
     uint8_t db;      // NetDb: which database
-    uint8_t kind;    // the item's kind within it (the relay kind on Remastered: 0 event, 1 bonfire, 2 resonance,
-                     // 3 vagrant)
+    uint8_t kind;    // the item's kind within it, PTDE's (FrpgNetDbPacket +4: EventMeddle 0 an event, its i32 id;
+                     // ItemVagrant 2 a vagrant, 32 bytes); 0x80 | Remastered's relay kind (1 bonfire, 2 resonance):
+                     // Remastered's own relay bytes, for Remastered games only
     uint16_t size;   // bytes of data behind this struct, at most kNetExtraMax
     uint64_t origin; // the Steam id of the game the item came from
     uint32_t seq;    // the origin's counter: (origin, seq) names the item everywhere

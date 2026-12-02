@@ -9,7 +9,6 @@
 #include "overlay.h"
 
 #include "deathtext.h"
-#include "knell.h"
 
 #include "log.h"
 
@@ -203,7 +202,6 @@ void attach(IDXGISwapChain* swap_chain) {
 void present(IDXGISwapChain* swap_chain) {
     if (!swap_chain) return;
     deathtext::render();  // the death text's band, between two frames (deathtext.cpp)
-    knell::render();      // the Death Knell's icon, once its atlas is loaded (knell.cpp)
     __try {
         draw(swap_chain);
     } __except (EXCEPTION_EXECUTE_HANDLER) {

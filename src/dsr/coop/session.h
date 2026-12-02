@@ -38,6 +38,7 @@ struct Config {
     int max_players = 4;  // MaxPlayers (2 .. kMaxSessionPlayers), no more than the game holds (players.cpp)
     int net_rate = 6;     // NetworkTickRate: the session's updates a second (netrate.h), sent to the others
     bool share_items = true;  // ShareDroppedItems (itemshare.cpp): the host's decides for its session
+    bool cross_play = true;   // CrossPlay (D72): players of the other game in our world, and we in theirs
     // Hidden test keys: pretend to speak another protocol / be another version (0 / empty: the real ones).
     int test_protocol = 0;
     std::string test_version;
@@ -120,6 +121,9 @@ void set_test_look(int look);
 bool alone_in_open_world();
 // A Gravelord Servant's invitation came over the game's own links (netlog.cpp; any thread).
 void gravelord_invitation();
+// Remastered (D31): the Steam ids of the Prepare to Co-op games ours is linked with now (our session's players, of
+// either game; not ourselves), for the online extras (D4) and netlog's link count. Any thread.
+std::vector<uint64_t> linked_nodes();
 // Diagnostics (RemoteControl): a covenant deed as if it had just happened (0 an invasion won, 1 an invader repelled,
 // 2 a boss felled), and a curse laid on our world for SECONDS.
 void test_deed(int deed, int units, bool forest);

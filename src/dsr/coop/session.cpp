@@ -27,6 +27,7 @@
 #include "summons.h"
 #include "talk.h"
 #include "vagrants.h"
+#include "bells.h"
 #include "aimsync.h"
 #include "text.h"
 #include "world.h"
@@ -46,6 +47,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <deque>
 #include <map>
 #include <set>
 #include <random>
@@ -1070,6 +1072,8 @@ PeerVersion lobby_version(uint64_t lobby) {
     PeerVersion v;
     std::string p = steam::lobby_data(lobby, "ptdesc_proto");
     if (p.empty()) p = steam::lobby_data(lobby, "ptdesc_ver");
+    // A PTDE host speaks its own protocol with PTDE players and ptdesc_xproto with ours (cross-play, D3).
+    if (steam::lobby_data(lobby, kLobbyKeyEdition) == kEditionPtde) p = steam::lobby_data(lobby, kLobbyKeyCrossProtocol);
     v.protocol = static_cast<uint32_t>(std::strtoul(p.c_str(), nullptr, 10));
     v.mod = steam::lobby_data(lobby, "ptdesc_mod");
     return v;
@@ -1275,6 +1279,12 @@ struct PtdeFrameOut {
     std::vector<uint8_t> frame;  // the session frame (behind the DLNR header byte)
 };
 std::vector<PtdeFrameOut> g_to_ptde;      // under g_route_lock: our game's kind-0 frames for PTDE players
+struct ControlOut {
+    uint64_t to;
+    uint8_t header;              // the DLNR header byte: kind 1 or 3, the sub-channel
+    std::vector<uint8_t> frame;  // the control frame (NXRV, version, code, payload)
+};
+std::vector<ControlOut> g_control_out;    // under g_route_lock: our game's control frames for PTDE players (13.3)
 std::atomic<int> g_route_dropped{0};
 std::atomic<int> g_route_promoted{0};
 std::atomic<uint8_t> g_ptde_sub{0xFF};    // the sub-channel of our game's first kind-0 frame (13.4), for PTDE senders
@@ -2472,6 +2482,8 @@ void host_open_lobby() {
         g_lobby = lobby;
         steam::set_lobby_data(lobby, "ptdesc", "1");
         steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionRemastered);  // D3
+        steam::set_lobby_data(lobby, kLobbyKeyXplay, std::to_string(crossplay::kXplay).c_str());  // D48
+        steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
         steam::set_lobby_data(lobby, "ptdesc_ver", kLegacyProtocol);
         steam::set_lobby_data(lobby, "ptdesc_proto", std::to_string(g_protocol).c_str());
         steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
@@ -5234,6 +5246,7 @@ void send_info() {
     more5.floor_map = g_info_floor_map;
     more5.floor_index = g_info_floor_index;
     more6.look = static_cast<uint8_t>(own_look());
+    more6.game = kGameRemastered;
     if (const uintptr_t pgd = game::player_game_data()) {
         for (int k = 0; k < 9; ++k) {
             int32_t v = 0;
@@ -6956,7 +6969,10 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
     const uint8_t sub = (data[0] >> 3) & 7;
     if (kind == 0) {
         uint8_t none = 0xFF;
-        g_ptde_sub.compare_exchange_strong(none, sub);
+        if (g_ptde_sub.compare_exchange_strong(none, sub)) {
+            LOG_INFO("[coop] The game's session data goes on DLNR sub-channel %u (PTDE players' frames go in there)",
+                     sub);
+        }
     }
     if (game == 0xFF) {
         // Not a player we let in: dropped, and the game sees the send as done (as Steam would take it).
@@ -6967,10 +6983,10 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
         return true;
     }
     if (game != kGameRemastered) {
-        // A PTDE player: only session data crosses, translated by cross on the game thread (D2). Control and voice
-        // stay here (synthetic members answer the control, session-design 13.3); a frame the game encrypted cannot
-        // be translated.
-        if (kind != 0 || (data[0] & 0x40) != 0) {
+        // A PTDE player: only session data crosses, translated by cross on the game thread (D2). Control frames are
+        // answered here for them, the way a Remastered game would (the synthetic member's fake peer, 13.3); voice
+        // stays here; a frame the game encrypted cannot be translated (D70: logged with the session's keys).
+        if (kind == 2 || (data[0] & 0x40) != 0) {
             if (g_route_dropped.fetch_add(1) < 20) {
                 LOG_INFO("[coop] The game's frame (kind %u%s) for a PTDE player dropped", kind,
                          (data[0] & 0x40) ? ", encrypted" : "");
@@ -6978,7 +6994,11 @@ bool route_game_frame(uint64_t to, const uint8_t* data, uint32_t size, bool reli
             return true;
         }
         AcquireSRWLockExclusive(&g_route_lock);
-        g_to_ptde.push_back({to, std::vector<uint8_t>(data + 1, data + size)});
+        if (kind == 0) {
+            g_to_ptde.push_back({to, std::vector<uint8_t>(data + 1, data + size)});
+        } else {
+            g_control_out.push_back({to, data[0], std::vector<uint8_t>(data + 1, data + size)});
+        }
         ReleaseSRWLockExclusive(&g_route_lock);
         return true;
     }
@@ -7019,31 +7039,366 @@ bool send_ptde_frame(uint64_t to, const uint8_t* frame, uint32_t size, bool reli
     return steam::send_from_any_thread(to, buf.data(), static_cast<uint32_t>(buf.size()), reliable || buf.size() > 1200);
 }
 
-// A frame for our game as a DLNR packet from `from` (kind 0 on the sub-channel our game uses for its session data).
-void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
-    const uint8_t sub = g_ptde_sub.load();
-    if (sub == 0xFF || !frame || !size || size + 1 > kGameFrameMax) {
-        if (g_route_dropped.fetch_add(1) < 20) LOG_INFO("[coop] A PTDE player's frame for our game dropped (no channel yet)");
+uint8_t game_of_peer(uint64_t id);
+
+// ---------------------------------------------------------------- frames held for a member to be (game thread)
+// A player's game can send to ours before ours holds it as a member, and our game drops what a non-member sends: a
+// PTDE host runs member-joined (types 5, 23, 51, 14, 15) right behind its Welcome, long before our game has entered
+// its lobby; a fellow guest's game sends once the host's kArrived relay told it of us. Those frames are held here, in
+// order, until our game holds the player (a PTDE player: our game sent it session data, which it does as the member
+// joins; a Remastered fellow guest under a PTDE host: a frame after sync_synthetic made it a member), for at most
+// kHoldFor seconds (PTDE's crossplay.cpp holds the same way).
+struct HeldFrame {
+    double at;
+    std::vector<uint8_t> packet;  // the DLNR packet for steam::game_frame_in
+};
+std::map<uint64_t, std::deque<HeldFrame>> g_held;
+std::set<uint64_t> g_ptde_ready;            // PTDE players our game has sent session data to
+std::map<uint64_t, uint64_t> g_synth_pump;  // a synthetic member: the pump it was made in
+uint64_t g_pump = 0;                        // pump_game_frames calls
+constexpr double kHoldFor = 15.0;
+constexpr size_t kHoldMax = 512;
+
+bool member_ready(uint64_t id, bool ptde) {
+    if (ptde) return g_ptde_ready.count(id) && g_ptde_sub.load() != 0xFF;
+    const auto it = g_synth_pump.find(id);
+    return it != g_synth_pump.end() && it->second < g_pump;
+}
+
+void hold_frame(uint64_t from, std::vector<uint8_t> packet) {
+    auto& q = g_held[from];
+    if (q.empty()) {
+        LOG_INFO("[coop] %s's game sent to ours before ours holds it as a member: its frames wait (up to %.0f s)",
+                 steam::persona(from).c_str(), kHoldFor);
+    }
+    if (q.size() >= kHoldMax) {
+        if (g_route_dropped.fetch_add(1) < 20) LOG_INFO("[coop] A held frame dropped: %zu wait already", q.size());
         return;
     }
+    q.push_back({now(), std::move(packet)});
+}
+
+void flush_held(uint64_t from) {
+    const auto it = g_held.find(from);
+    if (it == g_held.end()) return;
+    LOG_INFO("[coop] %s is a member of our game's session: its %zu held frame(s) go in", steam::persona(from).c_str(),
+             it->second.size());
+    const uint8_t sub = g_ptde_sub.load();
+    for (auto& f : it->second) {
+        // A PTDE player's frame: on the sub-channel our game uses for its session data (known once it sent some).
+        if (game_of_peer(from) != kGameRemastered && sub != 0xFF) f.packet[0] = static_cast<uint8_t>(sub << 3);
+        steam::game_frame_in(from, f.packet.data(), static_cast<uint32_t>(f.packet.size()));
+    }
+    g_held.erase(it);
+}
+
+// Every frame: the held frames of players who are members now go in; those that waited too long are dropped.
+void release_held() {
+    const double t = now();
+    for (auto it = g_held.begin(); it != g_held.end();) {
+        const uint64_t id = it->first;
+        const bool ptde = game_of_peer(id) != kGameRemastered;
+        if (member_ready(id, ptde)) {
+            ++it;
+            flush_held(id);
+            continue;
+        }
+        auto& q = it->second;
+        size_t old = 0;
+        while (!q.empty() && t - q.front().at > kHoldFor) {
+            q.pop_front();
+            ++old;
+        }
+        if (old) {
+            LOG_INFO("[coop] %zu frame(s) from %s dropped: our game did not hold it as a member within %.0f s", old,
+                     steam::persona(id).c_str(), kHoldFor);
+        }
+        it = q.empty() ? g_held.erase(it) : std::next(it);
+    }
+}
+
+// A frame for our game as a DLNR packet from `from` (kind 0 on the sub-channel our game uses for its session data).
+void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
+    if (!frame || !size || size + 1 > kGameFrameMax) return;
+    const uint8_t sub = g_ptde_sub.load();
     std::vector<uint8_t> packet(size + 1);
-    packet[0] = static_cast<uint8_t>(sub << 3);
+    packet[0] = static_cast<uint8_t>((sub == 0xFF ? 0 : sub) << 3);
     std::memcpy(packet.data() + 1, frame, size);
+    if (!member_ready(from, true)) {
+        hold_frame(from, std::move(packet));
+        return;
+    }
+    flush_held(from);
     steam::game_frame_in(from, packet.data(), static_cast<uint32_t>(packet.size()));
+}
+
+// ---------------------------------------------------------------- synthetic members (D2, session-design 13)
+// A PTDE player has no DLNR of Remastered's to shake hands with, so our game's session (SteamSessionLight) is told of
+// them as Steam would tell it of a lobby member, and their side of the handshake is answered here:
+//  * in: a LobbyChatUpdate record "entered" (0x10B6B80, the session's own callback, which only queues the record
+//    under the session's lock +0x4D8) for each PTDE player of our PTC session. The session's pump (slot 35, 0x10B9F10)
+//    makes the member (0x10B7850: initial 0, host flag from GetLobbyOwner of the session's lobby +0x3F0) and starts
+//    its task: our game sends it 0xC (connect), then 0xD (its auth ticket), and waits for 0x24 and for the ticket
+//    check of theirs, or 5 s;
+//  * the fake peer: our game's control frames for a PTDE player come to route_game_frame (kinds 1 and 3) and are
+//    answered on the game thread, as a Remastered game answers them: 0xC -> 0x24 (no nonce: the session has no keys,
+//    D70), 0xF (leaving) -> 0x26, and for 0xD the ticket check's result is given as Steam gives it
+//    (ValidateAuthTicketResponse, 0x10B6E20: OK), so the member is connected at once. Then the game posts "member
+//    joined" (event 0xE) and its session manager gives the player a slot; its world sync goes to cross as kind 0;
+//  * out: a LobbyChatUpdate record "left" (change 2): the member gets the error 0x8001101F00000002 and leaves (event
+//    0xF, the game's member-left handler 0x50CA90 as in vanilla). The game's CloseP2PSessionWithUser is steam.cpp's
+//    no-op (D1).
+// A Remastered guest of a Remastered host makes the host's PTDE players its members the same way (the game's sessions
+// are a full mesh): each player's Info says its game (InfoMore6.game). A PTDE host (13.6) is not joined yet.
+constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder {object, lock} (PTDE +4)
+constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;  // DLNRD::SteamSessionLight
+constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
+constexpr uintptr_t kLightLobby = 0x3F0;               // the session's Steam lobby (the game's own)
+constexpr uintptr_t kLobbyChatUpdate = 0x10B6B80;      // (session, LobbyChatUpdate_t*): queues record kind 1
+constexpr uintptr_t kAuthResponse = 0x10B6E20;         // (session, ValidateAuthTicketResponse_t*): queues record kind 4
+constexpr uintptr_t kLobbyEntered = 0x10B8220;         // (session, LobbyEnter_t*): JoinLobby's call result (13.6)
+constexpr uintptr_t kLightState = 0xE8;                // u32: 2 once the session is established (0x108CEF0)
+constexpr uint8_t kCtlProperties = 0x04, kCtlPropertyList = 0x18;
+constexpr uint8_t kCtlConnect = 0x0C, kCtlConnectAnswer = 0x24, kCtlTicket = 0x0D, kCtlLeave = 0x0F,
+                  kCtlLeaveAnswer = 0x26;
+// A control frame: "NXRV", the version 0x0584 (big-endian), the code (13.1).
+const uint8_t kControlHead[6] = {0x4E, 0x58, 0x52, 0x56, 0x05, 0x84};
+
+#pragma pack(push, 8)
+struct LobbyChatUpdateRec {  // Steam's LobbyChatUpdate_t, as 0x10B6B80 reads it
+    uint64_t lobby;
+    uint64_t user;
+    uint64_t making;
+    uint32_t change;  // 1 entered, 2 left
+};
+struct AuthResponseRec {  // Steam's ValidateAuthTicketResponse_t
+    uint64_t id;
+    int32_t response;  // 0 k_EAuthSessionResponseOK
+    uint64_t owner;
+};
+struct LobbyEnterRec {  // Steam's LobbyEnter_t, as 0x10B8220 copies it (+0x420 .. +0x437)
+    uint64_t lobby;
+    uint32_t permissions;
+    uint32_t locked;
+    uint32_t response;  // 1 k_EChatRoomEnterResponseSuccess
+    uint32_t pad;
+};
+#pragma pack(pop)
+
+// Our game's session object, 0 when none (or not the class this build knows).
+uintptr_t dlnr_session() {
+    const uintptr_t sess = game::sess_man();
+    uintptr_t light = 0, vt = 0;
+    if (!sess || !read_ptr(sess + kSessDlnr, &light) || !light || !read_ptr(light, &vt)) return 0;
+    return vt == va(kSteamSessionLightVt) ? light : 0;
+}
+
+bool lobby_chat_update(uintptr_t light, uint64_t lobby, uint64_t user, uint32_t change) {
+    LobbyChatUpdateRec r{lobby, user, user, change};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, LobbyChatUpdateRec*)>(va(kLobbyChatUpdate))(light, &r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool auth_ok(uintptr_t light, uint64_t user) {
+    AuthResponseRec r{user, 0, user};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, AuthResponseRec*)>(va(kAuthResponse))(light, &r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// The fake peer's answer: a control frame of `code` (and its payload) from `from`, on the kind and sub-channel the
+// question came on.
+void control_answer(uint64_t from, uint8_t header, uint8_t code, const std::vector<uint8_t>& payload = {}) {
+    std::vector<uint8_t> packet(1 + sizeof(kControlHead) + 1 + payload.size());
+    packet[0] = static_cast<uint8_t>(header & 0x3F);  // never the encrypted bit
+    std::memcpy(packet.data() + 1, kControlHead, sizeof(kControlHead));
+    packet[1 + sizeof(kControlHead)] = code;
+    if (!payload.empty()) std::memcpy(packet.data() + 2 + sizeof(kControlHead), payload.data(), payload.size());
+    steam::game_frame_in(from, packet.data(), static_cast<uint32_t>(packet.size()));
+}
+
+// A PTDE host's session properties (0x18, the answer to 4), as Remastered's Create (0x50A740) publishes them: u8 count,
+// then {u32 id, u8 type 1 (u32), u8 flag, u32 value}, big-endian (13.1, 13.3): the most members, two zeros, and the
+// eight slots' 10005 .. 80005.
+std::vector<uint8_t> host_properties() {
+    std::vector<uint8_t> out;
+    auto put = [&out](uint32_t id, uint32_t value) {
+        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(id >> (8 * k)));
+        out.push_back(1);
+        out.push_back(0);
+        for (int k = 3; k >= 0; --k) out.push_back(static_cast<uint8_t>(value >> (8 * k)));
+    };
+    int32_t most = 0;
+    const uintptr_t sm = game::sess_man();
+    if (!sm || !read(sm + game::kSessMaxMembers, &most)) most = 6;
+    out.push_back(11);
+    put(0x80000001u, static_cast<uint32_t>(most > 0 ? most : 6));
+    put(0x80000002u, 0);
+    put(0x80000006u, 0);
+    for (uint32_t i = 0; i < 8; ++i) put(i, (i + 1) * 10000 + 5);
+    return out;
+}
+
+void answer_control(const ControlOut& c) {
+    const uintptr_t light = dlnr_session();
+    if (c.frame.size() < sizeof(kControlHead) + 1 || std::memcmp(c.frame.data(), kControlHead, sizeof(kControlHead))) {
+        static int told = 0;
+        if (++told <= 10) {
+            LOG_INFO("[coop] A control frame of the game's for a PTDE player is not one this build knows (%u bytes): "
+                     "dropped", static_cast<unsigned>(c.frame.size()));
+        }
+        return;
+    }
+    const uint8_t code = c.frame[sizeof(kControlHead)];
+    switch (code) {
+        case kCtlConnect:
+            control_answer(c.to, c.header, kCtlConnectAnswer);
+            break;
+        case kCtlTicket:
+            if (!light || !auth_ok(light, c.to)) {
+                LOG_ERROR("[coop] Could not give the game the ticket check of PTDE player %016llX (the member goes on "
+                          "after the game's own 5 s)", static_cast<unsigned long long>(c.to));
+            }
+            break;
+        case kCtlLeave:
+            control_answer(c.to, c.header, kCtlLeaveAnswer);
+            break;
+        case kCtlProperties:  // to a PTDE host (13.6): its session's properties
+            control_answer(c.to, c.header, kCtlPropertyList, host_properties());
+            LOG_INFO("[coop] Gave our game the PTDE host's session properties");
+            break;
+        default: {
+            static uint32_t told[8] = {};  // one line per code
+            if (!(told[code >> 5] & (1u << (code & 31)))) {
+                told[code >> 5] |= 1u << (code & 31);
+                LOG_INFO("[coop] The game sent control code 0x%02X to a PTDE player: no answer (a Remastered game's "
+                         "is not needed for a PTDE member)", code);
+            }
+            break;
+        }
+    }
+}
+
+// Fellow guests whose games joined our host's world (a guest): the host's kArrived relay named them, or their game
+// sent ours a frame. Only they become members of our game's session (a player still knocking at our host's lobby, or
+// refused, never does: PTDE's crossplay.cpp keeps the same rule, and the relay breaks any wait).
+std::set<uint64_t> g_joined;
+
+// The PTDE players our game's session holds as synthetic members, for the session object and lobby they were made in.
+std::set<uint64_t> g_synth;
+uintptr_t g_synth_light = 0;
+uint64_t g_synth_lobby = 0;
+
+// Every frame: the session's members follow the route's PTDE players.
+void sync_synthetic(const std::map<uint64_t, uint8_t>& route) {
+    const uintptr_t light = dlnr_session();
+    const int state = game::session_state();
+    uint64_t lobby = 0;
+    const bool ready = light && (state == 3 || state == 4 || state == 6) && read(light + kLightLobby, &lobby) && lobby;
+    if (!ready || light != g_synth_light || lobby != g_synth_lobby) {
+        if (!g_synth.empty()) {
+            LOG_INFO("[coop] The game's session ended or changed: its %d PTDE member(s) went with it",
+                     static_cast<int>(g_synth.size()));
+        }
+        g_synth.clear();
+        g_synth_pump.clear();
+        g_ptde_ready.clear();
+        g_synth_light = ready ? light : 0;
+        g_synth_lobby = ready ? lobby : 0;
+        if (!ready) return;
+    }
+    // A guest of a PTDE host (13.6): no Steam lobby tells our game of anyone, so every player of the route is made a
+    // member, once the join (whose roster made the members of that moment, steam.cpp) is through.
+    const bool synth = lobby == steam::synthetic_lobby();
+    uint32_t light_state = 0;
+    if (synth && (!read32(light + kLightState, &light_state) || light_state != 2)) return;
+    for (auto it = g_synth.begin(); it != g_synth.end();) {
+        const auto r = route.find(*it);
+        if (r != route.end() && (synth || r->second != kGameRemastered)) {
+            ++it;
+            continue;
+        }
+        lobby_chat_update(light, lobby, *it, 2);
+        LOG_INFO("[coop] %s left our game's session (synthetic member)", steam::persona(*it).c_str());
+        g_synth_pump.erase(*it);
+        g_ptde_ready.erase(*it);
+        it = g_synth.erase(it);
+    }
+    for (const auto& [id, game] : route) {
+        if ((!synth && game == kGameRemastered) || g_synth.count(id)) continue;
+        if (!lobby_chat_update(light, lobby, id, 1)) {
+            static int told = 0;
+            if (++told <= 10) LOG_ERROR("[coop] Could not tell the game's session of player %016llX", id);
+            continue;
+        }
+        g_synth.insert(id);
+        g_synth_pump[id] = g_pump;
+        LOG_INFO("[coop] %s (%s) is a member of our game's session now (synthetic, lobby %016llX)",
+                 steam::persona(id).c_str(), game == kGameRemastered ? "Remastered" : "Prepare to Die Edition",
+                 static_cast<unsigned long long>(lobby));
+    }
+}
+
+// A guest of a PTDE host (13.6): Steam's matchmaking answers for the host's game lobby from steam.cpp (its members:
+// the host, the players of the host's PTC lobby, us), and the game's JoinLobby is answered here with the LobbyEnter
+// result Steam would have given (0x10B8220, which takes the session's lock itself), on the frame after it asked.
+bool g_lobby_enter_due = false;
+
+bool lobby_entered(uintptr_t light, uint64_t lobby) {
+    LobbyEnterRec r{lobby, 0, 0, 1, 0};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, LobbyEnterRec*, bool)>(va(kLobbyEntered))(light, &r, false);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+void synthetic_join_tick(const std::map<uint64_t, uint8_t>& route) {
+    const uint64_t lobby = steam::synthetic_lobby();
+    if (!lobby) {
+        g_lobby_enter_due = false;
+        return;
+    }
+    const auto host = g_peer_game.find(g_host);
+    if (g_role != Role::Guest || !g_host || host == g_peer_game.end() || host->second == kGameRemastered) {
+        steam::set_synthetic_lobby(0, 0);
+        g_lobby_enter_due = false;
+        LOG_INFO("[coop] The PTDE host's game lobby is ours no more");
+        return;
+    }
+    std::vector<uint64_t> members{g_host};
+    for (const auto& [id, game] : route) {
+        if (id != g_host) members.push_back(id);
+    }
+    members.push_back(steam::self());
+    steam::set_synthetic_members(members);
+    if (steam::take_synthetic_join()) g_lobby_enter_due = true;
+    if (!g_lobby_enter_due) return;
+    const uintptr_t light = dlnr_session();
+    uint64_t joining = 0;
+    if (!light || !read(light + kLightLobby, &joining) || joining != lobby) return;  // not yet: the next frame
+    if (!lobby_entered(light, lobby)) LOG_ERROR("[coop] Could not give the game the PTDE host's lobby entry");
+    g_lobby_enter_due = false;
+    LOG_INFO("[coop] Our game entered the PTDE host's game lobby %016llx with %d member(s)",
+             static_cast<unsigned long long>(lobby), static_cast<int>(members.size()));
 }
 
 // D70: once per game session, whether it encrypts its frames: SteamSessionLight's keys (+0x4B8 / +0x4C0, set by
 // 0x10B6ED0) at the moment it first has another member. Without keys the frames for PTDE players are plaintext at the
 // tunnel; with them cross-play needs the pre-encryption send (0x10BD6D0) for PTDE players.
 void log_session_keys() {
-    constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder (PTDE +4)
-    constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;
-    constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
     static uintptr_t told = 0;
-    const uintptr_t sess = game::sess_man();
-    uintptr_t light = 0, vt = 0, a = 0, b = 0;
-    if (!sess || !read_ptr(sess + kSessDlnr, &light) || !light || light == told || game::member_count() < 2) return;
-    if (!read_ptr(light, &vt) || vt != va(kSteamSessionLightVt)) return;
+    const uintptr_t light = dlnr_session();
+    uintptr_t a = 0, b = 0;
+    if (!light || light == told || game::member_count() < 2) return;
     told = light;
     read_ptr(light + kLightKeyA, &a);
     read_ptr(light + kLightKeyB, &b);
@@ -7051,15 +7406,237 @@ void log_session_keys() {
              a && b ? "set" : "not set");
 }
 
+// ---------------------------------------------------------------- the online extras (D4, online-extras-design.md)
+// Remastered hands four of its network databases' items to FromSoftware's server to relay (the multiplayer events,
+// bonfire kindling, resonance rings, vagrants): each sender (0x7AB620 events, 0x7A3440 bonfires, 0x7B0CE0 resonance,
+// 0x7AC740 / 0x7ACC30 vagrants) builds a request { u32 a, u32 kind, vector<u8> [kind][2][payload][CRC32] } and queues
+// it with 0x0FF550([[0x1C8B038] + 0x58], &req), then kicks the send (0x7F82F0). The server is cut off (D50), so the
+// queue's one entry point is detoured: a request of kind 0..3 is taken by Prepare to Co-op and never queued. The items
+// go to the games we are linked with (linked_nodes) as NetExtra, in PTDE's layout where PTDE has the database (D2):
+//  * events (kind 0, payload the u32 id): to every linked game, passed on twice (hops 2); a PTDE player gets
+//    bells::canonical_id's id, a Remastered one ours (D30);
+//  * vagrants (kind 3, payload Remastered's 0x24 bytes): to one linked game (hops 0), as PTDE's 32 bytes
+//    (vagrants::to_ptde); with no linked game it waits (at most kVagrantsHeld) for one;
+//  * bonfire kindling (1) and resonance rings (2): their payload layouts are not compared with PTDE's yet, so they go
+//    to Remastered games only, as the relay's own bytes (kind | kExtraRaw).
+// What comes in goes to the log first (netlog::extra, which also rings the bells); then a vagrant to the game's list
+// (vagrants::received), a raw bonfire or resonance item to its database's push handler as the server's push does
+// (0x7F96D0: handler(db, &{0, vector}) with the db at [0x1C8A9A0] + 0xB68 / 0xB88).
+constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
+constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
+constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
+constexpr uintptr_t kBonfirePush = 0x7A4C30, kResonancePush = 0x7B1540;
+constexpr uintptr_t kBonfireDb = 0xB68, kResonanceDb = 0xB88;
+const uint8_t kRelayQueueCode[15] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+                                     0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF};
+constexpr uint8_t kRelayEvent = 0, kRelayBonfire = 1, kRelayResonance = 2, kRelayVagrant = 3;
+constexpr uint8_t kPtdeKindEvent = 0, kPtdeKindVagrant = 2;  // FrpgNetDbPacket +4 on PTDE
+constexpr uint8_t kExtraRaw = 0x80;  // NetExtraMsg.kind: Remastered's relay bytes, not PTDE's layout
+constexpr size_t kVagrantsHeld = 16;
+
+struct RelayRequest {
+    uint32_t a;
+    uint32_t kind;
+    uint8_t* begin;
+    uint8_t* end;
+    uint8_t* cap;
+};
+struct RelayVector {  // a push entry as 0x7F96D0 hands it: { object, vector<u8> }
+    void* obj;
+    const uint8_t* begin;
+    const uint8_t* end;
+    const uint8_t* cap;
+};
+
+using RelayQueueFn = void (*)(uintptr_t, RelayRequest*);
+RelayQueueFn g_relay_queue_orig = nullptr;
+SRWLOCK g_extra_lock = SRWLOCK_INIT;
+std::vector<std::vector<uint8_t>> g_relay_out;  // under g_extra_lock: our game's relay bytes, for the game thread
+std::deque<std::vector<uint8_t>> g_vagrants_held;  // game thread: vagrants (PTDE layout) waiting for a linked game
+uint32_t g_extra_seq = 0;
+std::set<std::pair<uint64_t, uint32_t>> g_extra_seen;  // (origin, seq) of the last kExtraSeen items
+std::deque<std::pair<uint64_t, uint32_t>> g_extra_order;
+constexpr size_t kExtraSeen = 1024;
+size_t g_vagrant_next = 0;  // round robin over the linked games
+
+void hk_relay_queue(uintptr_t queue, RelayRequest* req) {
+    uintptr_t mgr = 0, ours = 0;
+    const bool relay = read_ptr(va(kNetMgrVar), &mgr) && mgr && read_ptr(mgr + 0x58, &ours) && queue == ours;
+    if (!relay || !req || req->kind > kRelayVagrant || !req->begin || req->end <= req->begin ||
+        req->end - req->begin > kNetExtraMax) {
+        g_relay_queue_orig(queue, req);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_extra_lock);
+    if (g_relay_out.size() < 64) g_relay_out.emplace_back(req->begin, req->end);
+    ReleaseSRWLockExclusive(&g_extra_lock);
+}
+
+bool install_extras() {
+    void* orig =
+        detour(kRelayQueue, kRelayQueueCode, sizeof(kRelayQueueCode), reinterpret_cast<void*>(&hk_relay_queue));
+    if (!orig) {
+        LOG_ERROR("[coop] Online extras: the game's relay queue (0x%llX) does not match this build (%s); events, "
+                  "vagrants, bonfires and resonance rings stay in this game",
+                  static_cast<unsigned long long>(kRelayQueue), last_error());
+        return false;
+    }
+    g_relay_queue_orig = reinterpret_cast<RelayQueueFn>(orig);
+    LOG_INFO("[coop] Online extras: the game's relayed items (multiplayer events, vagrants, bonfire kindling, "
+             "resonance rings) go to the Prepare to Co-op games we are linked with");
+    return true;
+}
+
+// One NetExtra for `to`.
+void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint32_t seq, uint8_t hops, const uint8_t* data,
+                size_t size) {
+    std::vector<uint8_t> buf(sizeof(NetExtraMsg) + size);
+    NetExtraMsg m{};
+    fill_header(&m, static_cast<MsgType>(kNetExtra));
+    m.db = db;
+    m.kind = kind;
+    m.size = static_cast<uint16_t>(size);
+    m.origin = origin;
+    m.seq = seq;
+    m.hops = hops;
+    std::memcpy(buf.data(), &m, sizeof(m));
+    if (size) std::memcpy(buf.data() + sizeof(m), data, size);
+    steam::send(to, buf.data(), static_cast<uint32_t>(buf.size()), true);
+}
+
+uint8_t game_of_peer(uint64_t id) {
+    const auto it = g_peer_game.find(id);
+    return it == g_peer_game.end() ? static_cast<uint8_t>(kGameRemastered) : it->second;
+}
+
+bool extra_seen(uint64_t origin, uint32_t seq) {
+    if (!g_extra_seen.insert({origin, seq}).second) return true;
+    g_extra_order.push_back({origin, seq});
+    if (g_extra_order.size() > kExtraSeen) {
+        g_extra_seen.erase(g_extra_order.front());
+        g_extra_order.pop_front();
+    }
+    return false;
+}
+
+// An event to every linked game but `except`, its id in each game's numbering.
+void spread_event(int32_t id, uint64_t origin, uint32_t seq, uint8_t hops, uint64_t except) {
+    for (uint64_t to : linked_nodes()) {
+        if (to == except || to == origin) continue;
+        const int32_t sent = game_of_peer(to) == kGameRemastered ? id : bells::canonical_id(id);
+        send_extra(to, kDbEventMeddle, kPtdeKindEvent, origin, seq, hops, reinterpret_cast<const uint8_t*>(&sent), 4);
+    }
+}
+
+void spread_raw(uint8_t db, uint8_t relay_kind, const std::vector<uint8_t>& bytes, uint64_t origin, uint32_t seq,
+                uint8_t hops, uint64_t except) {
+    for (uint64_t to : linked_nodes()) {
+        if (to == except || to == origin || game_of_peer(to) != kGameRemastered) continue;
+        send_extra(to, db, static_cast<uint8_t>(relay_kind | kExtraRaw), origin, seq, hops, bytes.data(), bytes.size());
+    }
+}
+
+// Game thread: our game's captured items out, and the held vagrants to a linked game once there is one.
+void carry_extras() {
+    std::vector<std::vector<uint8_t>> out;
+    AcquireSRWLockExclusive(&g_extra_lock);
+    out.swap(g_relay_out);
+    ReleaseSRWLockExclusive(&g_extra_lock);
+    const uint64_t me = steam::self();
+    for (const auto& bytes : out) {
+        // [kind][2][payload][CRC32]
+        if (bytes.size() < 6) continue;
+        const uint8_t kind = bytes[0];
+        const uint8_t* payload = bytes.data() + 2;
+        const size_t size = bytes.size() - 6;
+        const uint32_t seq = ++g_extra_seq;
+        if (kind == kRelayEvent && size >= 4) {
+            int32_t id = 0;
+            std::memcpy(&id, payload, 4);
+            netlog::extra(true, kDbEventMeddle, kPtdeKindEvent, reinterpret_cast<const uint8_t*>(&id), 4, 0);
+            spread_event(id, me, seq, 2, 0);
+        } else if (kind == kRelayVagrant && size >= vagrants::kDataSize) {
+            std::vector<uint8_t> ptde(vagrants::kPtdeDataSize);
+            vagrants::to_ptde(payload, ptde.data());
+            vagrants::handed_off(payload);
+            netlog::extra(true, kDbItemVagrant, kPtdeKindVagrant, ptde.data(), ptde.size(), 0);
+            if (g_vagrants_held.size() < kVagrantsHeld) {
+                g_vagrants_held.push_back(std::move(ptde));
+            } else {
+                LOG_INFO("[coop] Online extras: %zu vagrants already wait for a linked game; this one is lost",
+                         g_vagrants_held.size());
+            }
+        } else if (kind == kRelayBonfire || kind == kRelayResonance) {
+            const uint8_t db = kind == kRelayBonfire ? kDbBonfire : kDbResonanceMagic;
+            netlog::extra(true, db, kind | kExtraRaw, bytes.data(), bytes.size(), 0);
+            spread_raw(db, kind, bytes, me, seq, 2, 0);
+        }
+    }
+    if (g_vagrants_held.empty()) return;
+    const std::vector<uint64_t> links = linked_nodes();
+    if (links.empty()) return;
+    while (!g_vagrants_held.empty()) {
+        const uint64_t to = links[g_vagrant_next++ % links.size()];
+        send_extra(to, kDbItemVagrant, kPtdeKindVagrant, me, ++g_extra_seq, 0, g_vagrants_held.front().data(),
+                   g_vagrants_held.front().size());
+        LOG_INFO("[coop] Online extras: a vagrant went to %s", steam::persona(to).c_str());
+        g_vagrants_held.pop_front();
+    }
+}
+
+bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& bytes) {
+    uintptr_t dbs = 0, db = 0;
+    if (!read_ptr(va(kNetDbsVar), &dbs) || !dbs || !read_ptr(dbs + db_at, &db) || !db) return false;
+    RelayVector e{nullptr, bytes.data(), bytes.data() + bytes.size(), bytes.data() + bytes.size()};
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, RelayVector*)>(va(handler))(db, &e);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// A NetExtra from a linked game (game thread).
+void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
+    NetExtraMsg m{};
+    if (size < sizeof(m)) return;
+    std::memcpy(&m, data, sizeof(m));
+    if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
+    if (extra_seen(m.origin, m.seq)) return;
+    const uint8_t* body = data + sizeof(m);
+    if (!netlog::extra(false, m.db, m.kind, body, m.size, from)) return;
+    if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
+        int32_t id = 0;
+        std::memcpy(&id, body, 4);  // netlog::extra rang the bells (bells::received)
+        if (m.hops > 0) spread_event(id, m.origin, m.seq, static_cast<uint8_t>(m.hops - 1), from);
+    } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= vagrants::kPtdeDataSize) {
+        if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
+                                                steam::persona(from).c_str());
+    } else if ((m.kind & kExtraRaw) && (m.db == kDbBonfire || m.db == kDbResonanceMagic)) {
+        const std::vector<uint8_t> bytes(body, body + m.size);
+        const bool bonfire = m.db == kDbBonfire;
+        if (!push_raw(bonfire ? kBonfirePush : kResonancePush, bonfire ? kBonfireDb : kResonanceDb, bytes)) {
+            LOG_ERROR("[coop] Online extras: could not give the game a %s",
+                      bonfire ? "bonfire kindling" : "resonance ring");
+        }
+        if (m.hops > 0) {
+            spread_raw(m.db, static_cast<uint8_t>(m.kind & ~kExtraRaw), bytes, m.origin, m.seq,
+                       static_cast<uint8_t>(m.hops - 1), from);
+        }
+    }
+}
+
 // The game thread, every frame: who the game's frames may go to and come from (the host: the players it let in; a
 // guest or invader: its host and the players in its host's lobby), the PTDE players' frames both ways, and the
 // players gone since the last frame.
 void pump_game_frames() {
+    ++g_pump;
     static bool tunnel = false;
     if (!tunnel) {
         tunnel = true;
         steam::tunnel_game_frames(&route_game_frame);
         crossplay::set_frame_sender(&send_ptde_frame);
+        install_extras();
     }
     std::map<uint64_t, uint8_t> next;
     auto game_of = [](uint64_t id) {
@@ -7082,18 +7659,35 @@ void pump_game_frames() {
         if (next.count(id)) continue;
         crossplay::peer_gone(id);
         g_peer_game.erase(id);
+        g_joined.erase(id);
+        g_held.erase(id);
+    }
+    if (g_role != Role::Guest) g_joined.clear();
+    // Who may be a member of our game's session: the host's admitted players; a guest's host and the fellow guests
+    // whose games joined (g_joined).
+    std::map<uint64_t, uint8_t> members;
+    for (const auto& [id, game] : next) {
+        if (g_role != Role::Guest || id == g_host || g_joined.count(id)) members.emplace(id, game);
     }
     std::vector<PtdeFrameOut> out;
+    std::vector<ControlOut> control;
     AcquireSRWLockExclusive(&g_route_lock);
     if (next != g_route) g_route = next;
     out.swap(g_to_ptde);
+    control.swap(g_control_out);
     ReleaseSRWLockExclusive(&g_route_lock);
+    synthetic_join_tick(members);
+    sync_synthetic(members);
     before = std::move(next);
+    for (const auto& c : control) answer_control(c);
     for (const auto& f : out) {
+        g_ptde_ready.insert(f.to);
         crossplay::from_game(f.to, f.frame.data(), static_cast<uint32_t>(f.frame.size()), &frame_to_game);
     }
     crossplay::drain_to_game(&frame_to_game);
+    release_held();
     crossplay::tick();
+    carry_extras();
     log_session_keys();
 }
 
@@ -7147,6 +7741,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         return;
     }
     switch (h.type) {
+        case kNetExtra:
+            on_extra(from, data, size);
+            break;
         case kGameFrame: {
             // The game's own session (D1): only from a player of ours, whose game it says.
             GameFrameMsg m{};
@@ -7161,7 +7758,18 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 return;
             }
             const uint8_t* body = data + sizeof(m);
+            if (g_role == Role::Guest && from != g_host && g_joined.insert(from).second) {
+                LOG_INFO("[coop] %s's game is in our host's world (its first frame came)",
+                         steam::persona(from).c_str());
+            }
             if (game == kGameRemastered) {
+                // A fellow guest under a PTDE host is a synthetic member of our game's session (13.6): until it is
+                // one, its frames wait.
+                if (g_role == Role::Guest && from != g_host && steam::synthetic_lobby() && !member_ready(from, false)) {
+                    hold_frame(from, std::vector<uint8_t>(body, body + m.size));
+                    break;
+                }
+                flush_held(from);
                 steam::game_frame_in(from, body, m.size);
             } else {
                 crossplay::on_game_frame(from, m.game, m.kind, m.sub, m.flags, body, m.size);
@@ -7181,27 +7789,37 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 show_hello_mismatch(from, m, them);
                 return;
             }
-            // Protocol 10 (D3): the joiner's game. A PTDE player joins through synthetic members (session-design
-            // 13.5), which this build does not make yet: refused until then.
+            // Protocol 10 (D3): the joiner's game. A PTDE player joins as a synthetic member of our game's session
+            // (session-design 13.5, sync_synthetic); its build echoes our translation tables' version (D48), and one
+            // that names other tables is refused.
             uint8_t game = kGamePtde;
+            uint16_t xplay = 0;
             if (size >= sizeof(HelloMore2)) {
                 HelloMore2 more2{};
                 std::memcpy(&more2, data, sizeof(more2));
                 game = more2.game;
+                xplay = more2.xplay;
             }
-            crossplay::peer_game(from, game);
-            g_peer_game[from] = game;
-            if (game != kGameRemastered) {
+            if (game != kGameRemastered && (!g_cfg.cross_play || xplay != crossplay::kXplay)) {
                 Welcome w{};
                 fill_header(&w, kWelcome);
                 w.status = kVersion;
                 send_to(from, w);
                 static int told = 0;
-                if (++told <= 20) {
-                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition: refused (joins across the two "
-                             "games are not in this build yet)", steam::persona(from).c_str());
+                if (++told <= 20 && !g_cfg.cross_play) {
+                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition: refused (CrossPlay is off)",
+                             steam::persona(from).c_str());
+                } else if (told <= 20) {
+                    LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition with translation tables %u (ours "
+                             "%u): refused", steam::persona(from).c_str(), xplay, crossplay::kXplay);
                 }
                 return;
+            }
+            crossplay::peer_game(from, game);
+            g_peer_game[from] = game;
+            if (game != kGameRemastered) {
+                LOG_INFO("[coop] %s knocks from Dark Souls: Prepare to Die Edition (translation tables %u)",
+                         steam::persona(from).c_str(), xplay);
             }
             steam::accept(from);
             unmark_lost(from);  // asking again
@@ -7238,18 +7856,33 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kWelcome: {
             WelcomeMore m{};
             if (from != g_host) return;
-            // Protocol 10 (D3): the host's game. A PTDE host is joined through the synthetic join (session-design
-            // 13.6), which this build does not make yet.
+            // Protocol 10 (D3): the host's game. A PTDE host's invitation is its game's own; ours joins the host's game
+            // lobby (WelcomeMore2.game_lobby) as a synthetic lobby instead (session-design 13.6): the invitation is
+            // made here in game::build_invitation's layout, [i32 join type][i32 flag][u64 lobby].
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
             crossplay::peer_game(from, host_game);
             g_peer_game[from] = host_game;
             if (host_game != kGameRemastered && as(&m) && m.w.status == kOk) {
-                LOG_INFO("[coop] %s hosts in Dark Souls: Prepare to Die Edition: joins across the two games are not in "
-                         "this build yet", steam::persona(from).c_str());
-                m.w.status = kVersion;
-                m.w.invitation_size = 0;
-                guest_on_welcome(m.w, 0);
+                if (!as(&m2) || !m2.game_lobby) {
+                    LOG_INFO("[coop] %s hosts in Dark Souls: Prepare to Die Edition but named no game lobby: not joining",
+                             steam::persona(from).c_str());
+                    m.w.status = kVersion;
+                    m.w.invitation_size = 0;
+                    guest_on_welcome(m.w, 0);
+                    break;
+                }
+                const int32_t type = m2.join_type ? m2.join_type : (g_invade ? -2 : -1);
+                const int32_t flag = m2.join_flag;
+                std::memset(m.w.invitation, 0, sizeof(m.w.invitation));
+                std::memcpy(m.w.invitation, &type, 4);
+                std::memcpy(m.w.invitation + 4, &flag, 4);
+                std::memcpy(m.w.invitation + 8, &m2.game_lobby, 8);
+                m.w.invitation_size = 16;
+                steam::set_synthetic_lobby(m2.game_lobby, from);
+                LOG_INFO("[coop] %s hosts in Dark Souls: Prepare to Die Edition: joining its game lobby %016llx (type "
+                         "%d)", steam::persona(from).c_str(), static_cast<unsigned long long>(m2.game_lobby), type);
+                guest_on_welcome(m.w, m.wait_s);
                 break;
             }
             if (as(&m)) {
@@ -7399,6 +8032,17 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
+            // Protocol 10: the sender's game, for a fellow guest (the host's comes with Welcome, a joiner's with Hello).
+            if (as(&more6) && g_role == Role::Guest && from != g_host) {
+                const auto known = g_peer_game.find(from);
+                if (known == g_peer_game.end() || known->second != more6.game) {
+                    g_peer_game[from] = more6.game;
+                    crossplay::peer_game(from, more6.game);
+                    if (more6.game != kGameRemastered) {
+                        LOG_INFO("[coop] %s plays Dark Souls: Prepare to Die Edition", steam::persona(from).c_str());
+                    }
+                }
+            }
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;
@@ -7473,6 +8117,10 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 return;
             }
             if (m.who == steam::self()) return;
+            if (g_role == Role::Guest && g_joined.insert(m.who).second) {
+                LOG_INFO("[coop] The host says %s arrived: a member of our game's session once it is ours",
+                         steam::persona(m.who).c_str());
+            }
             unmark_lost(m.who);
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the
@@ -10306,6 +10954,16 @@ void curse_knock_tick() {
 }
 
 void gravelord_invitation() { g_nito_seen.fetch_add(1); }
+
+std::vector<uint64_t> linked_nodes() {
+    // D31, first stage: the players of our PTC session (the game's frames' route), of either game. The up to three
+    // other PTC games found by our own lobby search (PTDE's neighbours' stand-in) are not chosen yet.
+    std::vector<uint64_t> out;
+    AcquireSRWLockShared(&g_route_lock);
+    for (const auto& [id, game] : g_route) out.push_back(id);
+    ReleaseSRWLockShared(&g_route_lock);
+    return out;
+}
 
 void test_deed(int deed, int units, bool forest) {
     if (units < 1) units = 1;

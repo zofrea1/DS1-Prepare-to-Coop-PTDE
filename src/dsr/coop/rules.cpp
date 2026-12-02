@@ -13,6 +13,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "partylist.h"
 #include "session.h"
 #include "world.h"
 
@@ -1617,14 +1618,258 @@ bool install_set_flag() {
     return hooked(g_set_flag_orig != nullptr, kSetFlag);
 }
 
+// ---------------------------------------------------------------- guests loot like a player
+// Enemy drops (0x3FC600; PTDE 0xDC80A0), object drops (0x3FC2F0; PTDE 0xDC8370) and scripted reward items
+// (GetRateItem, 0x3FC940; PTDE 0xDC9170) skip a summoned player: "SessMan state == 6" and "PartyMemberInfo+0xB0 !=
+// -1" (PTDE +0x7C) checks. A co-op guest loots like the host (each player gets their own drops); invaders keep the
+// vanilla rule.
+//
+// Remastered asks both in one call, IsClient (0x50CEA0: state 6 or the scripted-summon slot; PTDE 0xD2A430), where
+// PTDE inlined the two tests, and the item manager's other client checks call the state test (0x50CE80); every such
+// call is redirected (D10) to the answer PTDE's patched tests gave.
+uint8_t g_strict = 1;  // 0 while a co-op guest's loot rules are relaxed
+
+namespace {
+constexpr uintptr_t kStateIs6 = 0x50CE80;   // (SessMan) state == 6; PTDE inlined (cmp dword [reg+90h],6)
+constexpr uintptr_t kIsClient = 0x50CEA0;   // PTDE 0x00D2A430: state 6, or summoned by an NPC (PartyMemberInfo slot)
+constexpr int kPmiSummonSlot = 0xB0;        // PTDE 0x7C, where the party list (partylist.cpp) has it now
+using IsClientFn = bool (*)();
+
+bool state6_strict(int state) { return state == 6 && g_strict; }
+
+// PartyMemberInfo's scripted-summon slot is set (PTDE h_party_summoned without the strict part).
+bool summoned_by_npc() {
+    const uintptr_t gm = game::game_man();
+    uintptr_t party = 0;
+    uint32_t slot = 0xFFFFFFFF;
+    if (!gm || !read_ptr(gm + game::kGmParty, &party) || !party) return false;
+    return read32(party + partylist::field(kPmiSummonSlot), &slot) && slot != 0xFFFFFFFF;
+}
+
+// The state test's callers (rcx = SessMan, as 0x50CE80 reads it).
+bool h_state6(uintptr_t sess) {
+    uint32_t state = 0;
+    return read32(sess + game::kSessState, &state) && state6_strict(static_cast<int>(state));
+}
+
+// IsClient where PTDE patched only the state test (the slot test after it stayed the game's).
+bool h_client(uintptr_t) { return state6_strict(game::session_state()) || summoned_by_npc(); }
+
+// IsClient where PTDE patched both (the drops and the scripted rewards): (state 6 && strict) || (slot && strict).
+bool h_loot_client(uintptr_t) { return g_strict && game_fn<IsClientFn>(kIsClient)(); }
+}  // namespace
+
+bool install_loot() {
+    constexpr uintptr_t kEnemyDrop = 0x3FC66A;   // PTDE 0x00DC8101 / 0x00DC810B
+    constexpr uintptr_t kObjectDrop = 0x3FC363;  // PTDE 0x00DC83D1 / 0x00DC83DB
+    constexpr uintptr_t kRateItem = 0x3FC99E;    // PTDE 0x00DC91BA / 0x00DC91D3
+    int ok = 0;
+    ok += hooked(redirect_call(kEnemyDrop, kIsClient, reinterpret_cast<const void*>(&h_loot_client)), kEnemyDrop);
+    ok += hooked(redirect_call(kObjectDrop, kIsClient, reinterpret_cast<const void*>(&h_loot_client)), kObjectDrop);
+    ok += hooked(redirect_call(kRateItem, kIsClient, reinterpret_cast<const void*>(&h_loot_client)), kRateItem);
+    return 3 - ok;
+}
+
+// ---------------------------------------------------------------- the guest's own items
+// The item manager (dropped items, treasure: handles with the type in the low 4 bits and an id above; PTDE lookup
+// 0xDC4AE0) works one way for the session host or a solo player and another for a summoned client (SessMan state
+// 6): a client gives new entries no id (every handle id 0), asks the host to pick an item up (packet 0x2A) instead
+// of taking it, skips the event-script cleanup when an item goes away and takes the host's item lists. Remastered
+// Seamless Co-op answers its "is client" checks with "is invader" for these, so a co-op guest's items are its own,
+// as in single player. The drops above already followed the host's rules; with the rest still on the client's,
+// the guest's own drops all shared handle id 0 and the area unload walked a broken list (crash at PTDE 0xE94A90).
+// Every client check of the item manager follows g_strict now, and the host's item packets are dropped for a guest.
+//
+// Remastered (D10): the 22 state tests and 6 IsClient calls below are the item manager's client checks, paired with
+// PTDE's in order (likely); the item packet reader tests each packet kind (5 calls) where PTDE tested
+// once (0xDC9041), and 4 state tests have no PTDE twin (more client checks of the same item manager, which follow
+// the same rule). PTDE's area unload check (0xE94AB8) was not found statically: runtime check.
+namespace {
+struct ClientCheck {
+    uintptr_t at;
+    bool is_client;  // IsClient (0x50CEA0) rather than the state test (0x50CE80)
+};
+const ClientCheck kItemClientChecks[] = {
+    {0x3FB307, true},   // PTDE 0x00DC4BCD item owner (0x3FB2E0)
+    {0x3FB4CB, false},  // PTDE 0x00DC5E88 pickup: event flag of a treasure, item lot
+    {0x3FB544, true},   // PTDE 0x00DC64B2 item enable flag (0x3FB510)
+    {0x3F9245, true},   // PTDE 0x00DC68C9 new entry: id (0x3F9050)
+    {0x3F9903, true},   // PTDE 0x00DC6BA9 new entry: id (0x3F9720)
+    {0x3FCBA7, false},  // PTDE 0x00DC7720 removal: event-script cleanup
+    {0x3FCCE1, false},  // PTDE 0x00DC778E removal: event flag of the item
+    {0x3FCE77, false},  // PTDE 0x00DC78A9 removal (host tells its clients)
+    {0x3FD84B, false},  // PTDE 0x00DC7928 client asks the host for its list
+    {0x3F9FE5, true},   // PTDE 0x00DC7AE7 new entry: id (0x3F9DE0)
+    {0x3FA5D5, true},   // PTDE 0x00DC7C37 new entry: id (0x3FA3D0)
+    {0x3FDAC3, false},  // PTDE 0x00DC7D46 pickup
+    {0x3FDB72, false},  // PTDE 0x00DC7E0B pickup
+    {0x3FDBE3, false},  // PTDE 0x00DC7E76 pickup
+    {0x3FDCFC, false},  // PTDE 0x00DC7E9E pickup: client asks the host
+    {0x3FDDA8, false},  // PTDE 0x00DC7F7E pickup check
+    {0x3FDE07, false},  // PTDE 0x00DC8E35 item lot
+    {0x3FDE5C, false},  // PTDE 0x00DC8E86 item lot
+    {0x3FDFC8, false},  // PTDE 0x00DC8EBB item lot: client asks the host
+    {0x3FD4E4, false},  // PTDE 0x00DC9041 item packets: pickups (one test per packet kind here)
+    {0x3FD512, false},  //   "
+    {0x3FD57F, false},  //   "
+    {0x3FD5B1, false},  //   "
+    {0x3FD653, false},  //   "
+    {0x3FE0D3, false},  // Remastered only
+    {0x3FE2A0, false},  // Remastered only
+    {0x3FE304, false},  // Remastered only
+    {0x3FE37F, false},  // Remastered only
+    {0x3044EF, false},  // PTDE 0x00E94E00 area load: treasure owner (0x3044A0)
+};
+
+// The item packet reader (0x3FD43A; PTDE 0xDC8F30) pops each member's packets of type 0x2A with 0x50B540 (sess,
+// member, type, buffer, size) -> bytes (PTDE 0xD2A9B0: eax = buffer size, ecx = buffer, stdcall(session, member,
+// type)). A co-op guest reads and drops them.
+constexpr uintptr_t kPopPacket = 0x50B540;                    // PTDE 0x00D2A9B0
+constexpr uintptr_t kItemPopSites[] = {0x3FD46E, 0x3FD71E};  // PTDE 0x00DC8F87, 0x00DC90CB
+using PopPacketFn = int (*)(uintptr_t sess, uintptr_t member, int type, void* buf, uint32_t size);
+uintptr_t g_pop_packet = 0;
+
+int item_pop(uintptr_t sess, uintptr_t member, int type, void* buf, uint32_t size) {
+    const auto pop = reinterpret_cast<PopPacketFn>(g_pop_packet);
+    int n = pop(sess, member, type, buf, size);
+    if (g_strict) return n;
+    static int dropped = 0;
+    for (int guard = 0; n > 0 && guard < 256; ++guard) {
+        if (++dropped <= 20) LOG_INFO("[coop] Host item packet dropped (the guest's items are its own)");
+        n = pop(sess, member, type, buf, size);
+    }
+    return 0;
+}
+}  // namespace
+
+int install_items() {
+    int bad = 0;
+    for (const ClientCheck& site : kItemClientChecks) {
+        const bool ok = site.is_client
+                            ? redirect_call(site.at, kIsClient, reinterpret_cast<const void*>(&h_client))
+                            : redirect_call(site.at, kStateIs6, reinterpret_cast<const void*>(&h_state6));
+        if (!hooked(ok, site.at)) ++bad;
+    }
+    for (uintptr_t at : kItemPopSites) {
+        if (!hooked(redirect_call(at, kPopPacket, reinterpret_cast<const void*>(&item_pop), &g_pop_packet), at)) ++bad;
+    }
+    LOG_INFO("[coop] Item manager: PTDE's area unload check (0xE94AB8) has no Remastered site found yet (runtime check)");
+    return bad;
+}
+
+// ---------------------------------------------------------------- the guest's own item and conversation flags
+// EventFlagMan+0x28 (PTDE +0x14) is the store of the player's own world, +0x120 (PTDE +0x90) the store of the world
+// they visit, +0x218 (PTDE +0x10C) the active one. A store has ten groups (a flag's ten-millions digit; entries of
+// 0x18 here, PTDE 0xC: areas, count, bytes). The table at 0x1369FC0 (PTDE 0x1160150) gives the visited world's store no
+// area at all in group 5 (5xxxxxxx: "already obtained" for item lots and treasure) or group 7 (7xxxxxxx: NPC
+// conversations), so the block lookup (0x4F39A0; PTDE 0xD38830) finds nothing there: every such flag reads off and
+// every write is lost. A summoned phantom never loots or talks; a co-op guest does. Oscar's Estus (lot 1082) was given
+// without being marked, so his key (lot 1080) went on through lots 1081 (Big Pilgrim's Key) and 1082 (five more Estus).
+// The Asylum Demon's lot 2660 gave a second Big Pilgrim's Key (left on the floor) and went on to 2661, the Demon's
+// Great Hammer that only a kill on the first encounter unlocks (2026-10-12 test). The lookup takes a co-op guest's
+// group 5 and 7 blocks from their own world's store: their items and conversations are their own, read and kept there.
+//
+// Remastered's lookup reads the active store in two places (with and without "create", 0x4F3AD4 and 0x4F3B18: mov
+// rax,[rbx+218h], rbx = EventFlagMan, rsi = the group); a mid-hook after each puts the own store in rax.
+namespace {
+constexpr uintptr_t kFlagBlockStore = 0x4F3ADB;        // PTDE 0x00D388BA (after 0x4F3AD4's read)
+constexpr uintptr_t kFlagBlockStoreCreate = 0x4F3B1F;  // the same after 0x4F3B18's
+}  // namespace
+
+// The thread reading a flag of its own world (own_flag): every group of its reads takes the own store here, and no
+// other thread's. The getter (0x4F23D0; PTDE 0xD38C40) finds the store only at these sites. 0: none.
+volatile LONG g_own_read_thread = 0;
+
+namespace {
+void hk_flag_store(Regs& r) {
+    const uintptr_t group = r.rsi;
+    const bool own = static_cast<LONG>(GetCurrentThreadId()) == g_own_read_thread ||
+                     (!g_strict && (group == 5 || group == 7));
+    if (own) r.rax = r.rbx + kEfmOwnStore;
+}
+}  // namespace
+
+bool install_flag_store() {
+    // lea rcx,[rsi+rsi*2] ; mov r8,[rax+rcx*8]  /  lea rcx,[rsi+rsi*2] ; mov rdx,[rax+rcx*8]
+    static const uint8_t k[8] = {0x48, 0x8D, 0x0C, 0x76, 0x4C, 0x8B, 0x04, 0xC8};
+    static const uint8_t kCreate[8] = {0x48, 0x8D, 0x0C, 0x76, 0x48, 0x8B, 0x14, 0xC8};
+    const bool ok = hooked(mid_hook(kFlagBlockStore, k, sizeof(k), &hk_flag_store), kFlagBlockStore);
+    return hooked(mid_hook(kFlagBlockStoreCreate, kCreate, sizeof(kCreate), &hk_flag_store), kFlagBlockStoreCreate) &&
+           ok;
+}
+
+// ---------------------------------------------------------------- bonfires and NPCs in a session
+// HasPartyMembers (0x50BE50; PTDE 0xD2A4B0) disables bonfires (bonfire object +0x49; PTDE +0x35) and makes talk
+// scripts (ESD function 0x34) refuse service in multiplayer. Seamless co-op lifts it except while an invader is in.
+namespace {
+constexpr uintptr_t kHasParty = 0x50BE50;          // PTDE 0x00D2A4B0
+constexpr uintptr_t kHasPartyBonfire = 0x4CD653;   // PTDE 0x00D58AE4
+constexpr uintptr_t kHasPartyTalk = 0x4DA305;      // PTDE 0x00D4ABFB
+
+bool hk_has_party() {
+    if (seamless_rules()) return g_state.invader || g_state.invader_present;
+    return game_fn<bool (*)()>(kHasParty)();
+}
+}  // namespace
+
+bool install_has_party_bonfire() {
+    return hooked(redirect_call(kHasPartyBonfire, kHasParty, reinterpret_cast<const void*>(&hk_has_party)),
+                  kHasPartyBonfire);
+}
+
+bool install_has_party_talk() {
+    return hooked(redirect_call(kHasPartyTalk, kHasParty, reinterpret_cast<const void*>(&hk_has_party)), kHasPartyTalk);
+}
+
+// ---------------------------------------------------------------- NPCs are people, not ghosts
+// A map's character (PTDE made by 0xE5B620, or by 0xE66090 for those built like a player: Oscar, Solaire) becomes a
+// wandering ghost (chr type 4: a phantom with NpcParam's ghostModelId, never hit) when NpcParam's
+// isChangeWanderGhost (+0x145 bit 7, "a wandering ghost while the player is a client") is set and the game is a
+// client (SessMan state 6) or was summoned by an NPC (PartyMemberInfo+0xB0 != -1). A co-op guest met the host's
+// NPCs as phantoms it could talk to but not hurt (Remastered Seamless Co-op keeps them so); it now meets them as
+// they are, as in the seamless co-op of the later games. Invaders keep the vanilla rule.
+//
+// Remastered compares the byte (cmp byte [rax+145h],80h) and branches on the carry: at 0x34997C (jb: a person) and
+// 0x431B63 (cmovae: type 4). The mid-hooks after each compare set the carry for a co-op guest, so the game's own
+// branch keeps the NPC a person. A third copy of the test was moved by Arxan (0x26437E6, back into 0x31F7xx):
+// runtime check (D12).
+namespace {
+constexpr uintptr_t kWanderGhostSites[] = {0x34997C, 0x431B63};  // PTDE 0x00E5B90D, 0x00E6618F
+}  // namespace
+
+uint32_t g_npc_people = 0;         // NPCs kept as people (counted at creation)
+uint32_t g_npc_people_logged = 0;
+
+namespace {
+int npc_wander_ghost() {
+    // The role is set before the join's reload, so the first load into the host's world already sees it.
+    if (g_state.active && g_state.guest && !g_state.invader) {
+        ++g_npc_people;
+        return 0;
+    }
+    return 1;
+}
+
+// After the compare: carry clear = the bit is set (a wandering ghost by the game's rule).
+void hk_wander_ghost(Regs& r) {
+    if ((r.rflags & 1) == 0 && npc_wander_ghost() == 0) r.rflags |= 1;
+}
+}  // namespace
+
+int install_wander_ghost() {
+    static const uint8_t kA[7] = {0x72, 0x1E, 0xBB, 0x04, 0x00, 0x00, 0x00};        // jb ; mov ebx,4
+    static const uint8_t kB[8] = {0xB8, 0x04, 0x00, 0x00, 0x00, 0x0F, 0x43, 0xE8};  // mov eax,4 ; cmovae ebp,eax
+    int ok = 0;
+    ok += hooked(mid_hook(kWanderGhostSites[0], kA, sizeof(kA), &hk_wander_ghost), kWanderGhostSites[0]);
+    ok += hooked(mid_hook(kWanderGhostSites[1], kB, sizeof(kB), &hk_wander_ghost), kWanderGhostSites[1]);
+    LOG_INFO("[coop] NPCs are people: the Arxan-moved third NpcParam test (0x26437E6) is a runtime check, not hooked yet");
+    return 2 - ok;
+}
+
 // ================================================================ not ported yet
-// PTDE rules.cpp lines 1445-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
+// PTDE rules.cpp lines 1736-4078, still the stub's: what rules_part2.cpp takes from them does nothing yet, with PTDE's
 // initial values. Each moves up as its section is ported.
 
-uint8_t g_strict = 1;
-volatile LONG g_own_read_thread = 0;
-uint32_t g_npc_people = 0;
-uint32_t g_npc_people_logged = 0;
 std::set<uintptr_t> g_host_killed;
 ULONGLONG g_world_reset_at = 0;
 uintptr_t chr_by_entity(int) { return 0; }
@@ -1706,10 +1951,20 @@ int install_first_half() {
     failed += install_one("LuaCallStart filter", install_lua_call_start());
     failed += install_one("LockSession", install_lock_session());
     failed += install_one("event flag dual write", install_set_flag());
+    {
+        const int bad = install_loot();
+        if (bad) LOG_ERROR("[coop] %d of 3 loot rule patches did not match this build", bad);
+        failed += install_one("loot rules", bad == 0);
+    }
+    failed += install_one("guest's own items", install_items() == 0);
+    failed += install_one("guest's own item and conversation flags", install_flag_store());
+    failed += install_one("bonfire party check", install_has_party_bonfire());
+    failed += install_one("talk party check", install_has_party_talk());
+    failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);
     failed += install_one("map event working flags stay local", install_event_step());
     failed += install_one("phantom colours by role: drawn as a phantom", install_ghost_on());
     failed += install_one("phantom colours by role: the ghost shader", install_ghost_slot());
-    LOG_INFO("[coop] Rules, first half: PTDE lines 1445-4078 are not ported to Remastered yet (their hooks are not in)");
+    LOG_INFO("[coop] Rules, first half: PTDE lines 1736-4078 are not ported to Remastered yet (their hooks are not in)");
     return failed;
 }
 

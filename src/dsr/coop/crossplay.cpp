@@ -61,6 +61,22 @@ Frame make(uint32_t type, size_t size) {
     return f;
 }
 
+// Type 6's name toward Remastered (section 3.2, section 14): PTDE's wchar[22] at `from` into the zeroed wchar[24] at
+// `to`. Remastered's check 0x506CE0 refuses the whole frame (the player's data never reaches its record) for a name
+// whose NUL is not within its first 18 characters (0x182420), that holds "<?" (0x1412C8E88) or '#' (0x182480);
+// PTDE's receiver has none of these rules. So at most 17 characters are kept, '#' becomes the fullwidth U+FF03 and a
+// '<' before '?' the fullwidth U+FF1C.
+void name_to_dsr(const std::vector<uint8_t>& d, size_t from, std::vector<uint8_t>& f, size_t to) {
+    constexpr int kKept = 17, kPtdeChars = 22;
+    for (int i = 0; i < kKept; ++i) {
+        uint16_t c = rd16(d, from + i * 2);
+        if (!c) break;
+        if (c == '#') c = 0xFF03;
+        if (c == '<' && i + 1 < kPtdeChars && rd16(d, from + (i + 1) * 2) == '?') c = 0xFF1C;
+        wr16(f, to + i * 2, c);
+    }
+}
+
 const MsbRemap* find_remap(uint32_t map, int kind) {
     for (const MsbRemap& r : kMsbRemaps) {
         if (r.map == (map & 0xFFFF0000u) && r.kind == kind) return &r;
@@ -517,14 +533,25 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
         if (number > 0 && number <= 0xFFFF && !peer.number_given) peer.number = static_cast<int>(number);
         f = make(6, 0x120);
         std::memcpy(f.data.data(), d.data(), 0x50);
-        // D38: PTDE's +0x111/+0x112 (carried by PTC), else ours; +0x54/+0x58/+0x5C what our game has.
+        // Remastered's check 0x506CE0 refuses +0 outside 1..0x7FFE or equal to our own number (PTDE takes any): a
+        // joiner's frame can still carry its save's number, the 1 it had as a host, until its game takes the host's.
+        // The number our host gave it (type 5) wins, as for type 34; a PTDE host's is 1.
+        if (peer.number_given && peer.number > 0) {
+            wr32(f.data, 0, static_cast<uint32_t>(peer.number));
+        } else if (number == 0 && peer.host) {
+            wr32(f.data, 0, 1);
+        }
+        // D38: PTDE's +0x111/+0x112 (carried by PTC), else ours; +0x54/+0x5C what our game has.
         f.data[0x50] = static_cast<uint8_t>(peer.pgd111 >= 0 ? peer.pgd111 : local.pgd119);
         f.data[0x51] = static_cast<uint8_t>(peer.pgd112 >= 0 ? peer.pgd112 : local.pgd11a);
         f.data[0x52] = d[0x50];
         wr32(f.data, 0x54, local.pgd11c);
-        wr32(f.data, 0x58, local.pgd1b8);
+        // +0x58 is the sender's server player id (the login reply 0x7FE850 writes it to [0x1C8B038]+0xB0 and
+        // PlayerGameData+0x1B8), not a setting: 0x506CE0 refused every frame carrying ours, which this wrote until
+        // 2026-12-02 (section 14). A PTDE player has none: 0, an offline game's value.
+        wr32(f.data, 0x58, 0);
         f.data[0x5C] = local.b5c;
-        std::memcpy(f.data.data() + 0x60, d.data() + 0x54, 0x2C);  // name: wchar[22] -> wchar[24]
+        name_to_dsr(d, 0x54, f.data, 0x60);  // name: wchar[22] -> wchar[24]
         std::memcpy(f.data.data() + 0x90, d.data() + 0x80, 0x90);
         break;
     }
@@ -847,7 +874,6 @@ constexpr uintptr_t kPgdNumber = 0x10;   // PTDE 0x8
 constexpr uintptr_t kPgd119 = 0x119;     // PTDE 0x111
 constexpr uintptr_t kPgd11A = 0x11A;     // PTDE 0x112
 constexpr uintptr_t kPgd11C = 0x11C;     // no PTDE twin (type 6 +0x54, sender 0x505360)
-constexpr uintptr_t kPgd1B8 = 0x1B8;     // no PTDE twin (type 6 +0x58)
 constexpr uintptr_t kType6ByteVar = 0x1C8B038;  // no PTDE twin: [var]+0xB4 is type 6 +0x5C (0x505360)
 constexpr uintptr_t kType6Byte = 0xB4;
 
@@ -860,7 +886,6 @@ Local local_values() {
         read8(pgd + kPgd119, &l.pgd119);
         read8(pgd + kPgd11A, &l.pgd11a);
         read32(pgd + kPgd11C, &l.pgd11c);
-        read32(pgd + kPgd1B8, &l.pgd1b8);
     }
     uintptr_t obj = 0;
     if (read_ptr(va(kType6ByteVar), &obj) && obj) read8(obj + kType6Byte, &l.b5c);

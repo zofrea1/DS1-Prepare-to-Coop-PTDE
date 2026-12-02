@@ -103,14 +103,27 @@ void test_type6_10() {
     const Frame& d = o.frames[0];
     check(d.data[0x50] == 7 && d.data[0x51] == 9 && d.data[0x52] == p.data[0x50] && u32(d, 0x54) == 0x11223344,
           "type 6 Remastered-only fields from the peer, else ours (D38)");
-    check(u16(d, 0x60) == 'A' && u16(d, 0x60 + 20 * 2) == 'A' + 20 && u16(d, 0x60 + 21 * 2) == 0, "type 6 name moved");
+    // Remastered's check 0x506CE0 wants the NUL within 18 characters: 17 kept, the rest zero.
+    bool tail_zero = true;
+    for (int i = 17; i < 24; ++i) tail_zero = tail_zero && u16(d, 0x60 + i * 2) == 0;
+    check(u16(d, 0x60) == 'A' && u16(d, 0x60 + 16 * 2) == 'A' + 16 && tail_zero, "type 6 name moved, 17 characters kept");
+    check(u32(d, 0x58) == 0, "type 6 +0x58 (the sender's server id) 0, never ours");
     check(std::memcmp(d.data.data() + 0x90, p.data.data() + 0x80, 0x90) == 0, "type 6 face block moved");
     Out back;
     check(r.to_ptde(d, back) == Verdict::Ok && back.frames[0].data.size() == 0x110, "type 6 -> 0x110");
     Frame expect = p;
     std::memset(expect.data.data() + 0x51, 0, 3);  // PTDE's padding after the summon type
+    std::memset(expect.data.data() + 0x54 + 17 * 2, 0, (22 - 17) * 2);  // the name as Remastered keeps it
     back.frames[0].data[0x51] = back.frames[0].data[0x52] = back.frames[0].data[0x53] = 0;
     check(back.frames[0].data == expect.data, "type 6 round trip");
+    // '#' and "<?" are refused by Remastered (0x182480, 0x1412C8E88): fullwidth forms instead.
+    Frame n = frame(6, 0x110);
+    const uint16_t name[] = {'a', '#', 'b', '<', '?', '<', 'c', 0};
+    for (int i = 0; i < 22; ++i) put16(n, 0x54 + i * 2, i < 8 ? name[i] : 0);
+    Out on;
+    check(r.to_dsr(n, on) == Verdict::Ok && u16(on.frames[0], 0x60 + 2) == 0xFF03 && u16(on.frames[0], 0x60 + 6) == 0xFF1C &&
+              u16(on.frames[0], 0x60 + 8) == '?' && u16(on.frames[0], 0x60 + 10) == '<' && u16(on.frames[0], 0x60 + 14) == 0,
+          "type 6 name: '#' and the '<' of \"<?\" become fullwidth");
 
     Frame e = frame(10, 0x70);
     std::memset(e.data.data() + 0x58, 0, 4);
@@ -209,6 +222,15 @@ void test_type34_numbers() {
           "type 5 to a PTDE joiner gives its number");
     Out o6b;
     check(g.to_dsr(d6, o6b) == Verdict::Ok && g.peer.number == 4, "a later type 6 does not override the type 5 number");
+    check(u32(o6b.frames[0], 0) == 4, "type 6 +0 toward Remastered: the number our host gave");
+    Frame z6 = frame(6, 0x110);
+    put32(z6, 0, 0);
+    Out oz, oh;
+    check(g.to_dsr(z6, oz) == Verdict::Ok && u32(oz.frames[0], 0) == 4, "type 6 +0 of 0: the given number");
+    check(h.to_dsr(z6, oh) == Verdict::Ok && u32(oh.frames[0], 0) == 1, "type 6 +0 of 0 from a PTDE host: 1");
+    Run j;
+    Out oj;
+    check(j.to_dsr(d6, oj) == Verdict::Ok && u32(oj.frames[0], 0) == 3, "type 6 +0 kept when nothing was given");
 }
 
 // Type 14: PTDE's INFE block carries its index in section 0's entry too; Remastered's check wants 0 there.

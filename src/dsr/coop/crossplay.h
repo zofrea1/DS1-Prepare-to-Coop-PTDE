@@ -59,7 +59,6 @@ struct Local {
     int number = -1;          // our player number (PlayerGameData +0x10), for type 76 -> 34
     uint8_t pgd119 = 0, pgd11a = 0;   // fallback for type 6 +0x50/+0x51 while the peer's are unknown
     uint32_t pgd11c = 0;      // type 6 +0x54
-    uint32_t pgd1b8 = 0;      // type 6 +0x58
     uint8_t b5c = 0;          // type 6 +0x5C
 };
 

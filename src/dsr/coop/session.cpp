@@ -11596,9 +11596,20 @@ void note_respawn_went(bool kept) {
 
 // PTDE: FrpgMenuDlgFloatingPCGauge::update (0xFA8C90, vtable 0x011CAFEC) reads the companion's name from the menu
 // slot and sets it on both name widgets (0xFA8BAB and 0xFA8BDF call 0x789050); those two calls were retargeted to
-// nameplate_for. Remastered: the gauge's update and its two name calls have no twins mapped yet (runtime check:
-// install_nameplate says so and the bars keep the game's names). The name itself is 16 wide characters; the longer
-// line lives in our buffers.
+// nameplate_for. The name itself is 16 wide characters; the longer line lives in our buffers.
+// Remastered (2026-12-02): the gauge (vtable 0x13C8928) updates its bar in 0x6F5D80 (PTDE 0xFA89C0), called from its
+// update 0x6F5B10 (vtable slot 16, PTDE 0xFA8C90). Its slot's record is [0x1C88D98] + 0x908 + 0x28 * slot (0x71C780;
+// PTDE MenuMan+0x8F4 + 0x20 * slot), seven of them, filled by 0x670010 (PTDE 0x1012C30) from party entry `slot`: +0x10
+// the name, +0x20 the remote dark spirit's flag (PTDE +0x1C). The name goes to the gauge's two text widgets (+0x220,
+// +0x228) by 0xEDBD90 at 0x6F6089 and 0x6F60BE (PTDE 0x789050 at 0xFA8BAB / 0xFA8BDF), with rdx the text and rsi the
+// record: mid-hooks there hand nameplate_for both.
+constexpr uintptr_t kBarMenuVar = 0x1C88D98;  // PTDE MenuMan
+constexpr uintptr_t kBarRecords = 0x908;      // PTDE 0x8F4
+constexpr uintptr_t kBarRecordSize = 0x28;    // PTDE 0x20
+constexpr uintptr_t kBarRecordCount = 7;
+constexpr uintptr_t kBarRecDark = 0x20;       // PTDE 0x1C
+constexpr uintptr_t kNameSetA = 0x6F6089;     // PTDE 0x00FA8BAB
+constexpr uintptr_t kNameSetB = 0x6F60BE;     // PTDE 0x00FA8BDF
 // Three buffers per companion. One update sets two widgets, and a setter that keeps the pointer must see a
 // different buffer on the next update or the soul level and ping stay at whatever the first frame copied.
 wchar_t g_nameplate[kMaxSessionPlayers][3][96] = {};
@@ -11624,12 +11635,22 @@ bool utf8_is(const wchar_t* shown, const std::string& utf8) {
     return n > 1 && wcscmp(shown, buf) == 0;
 }
 
+// The slot of a floating bar's record: players.cpp's (its own array with more bars), else the game's array's.
+int bar_slot_of(uintptr_t rec) {
+    const int slot = players::bar_slot(rec);
+    if (slot >= 0) return slot;
+    uintptr_t menu = 0;
+    if (!read_ptr(va(kBarMenuVar), &menu) || !menu || rec < menu + kBarRecords) return -1;
+    const uintptr_t d = rec - (menu + kBarRecords);
+    return d % kBarRecordSize == 0 && d / kBarRecordSize < kBarRecordCount ? static_cast<int>(d / kBarRecordSize) : -1;
+}
+
 // The character of a floating bar's slot record (MenuMan+0x8F4 + 0x20 * slot, or players.cpp's own array with more
 // bars; filled by 0x1012C30 from PartyMemberInfo entry `slot`, or from players::bar_list), or 0.
 uintptr_t chr_of_bar(uintptr_t rec) {
     uintptr_t gm = game::game_man(), party = 0;
     uint32_t handle = 0xFFFFFFFF;
-    const int slot = players::bar_slot(rec);
+    const int slot = bar_slot_of(rec);
     if (slot < 0) return 0;
     // With more players the bars are fed from every other player's character (players.cpp), not party entry `slot`.
     if (players::bars_fed()) return players::bar_chr(slot);
@@ -11696,7 +11717,7 @@ const wchar_t* nameplate_for(const wchar_t* shown, uintptr_t rec) {
     // Which of the HUD's bars draw (for sessions of more than four: players.cpp feeds them all), each the first time.
     static bool drawn[players::kMaxBars] = {};
     static int drawn_count = 0;
-    const int bar = players::bar_slot(rec);
+    const int bar = bar_slot_of(rec);
     if (bar >= 0 && bar < players::kMaxBars && !drawn[bar]) {
         drawn[bar] = true;
         ++drawn_count;
@@ -11733,11 +11754,21 @@ const wchar_t* nameplate_for(const wchar_t* shown, uintptr_t rec) {
     return nullptr;
 }
 
+// rdx is the name's text, rsi the bar's slot record (PTDE: the one stack argument, and ebp).
+void hk_floating_name(Regs& r) {
+    const wchar_t* text = nameplate_for(reinterpret_cast<const wchar_t*>(r.rdx), r.rsi);
+    if (text) r.rdx = reinterpret_cast<uintptr_t>(text);
+}
+
 bool install_nameplate() {
-    LOG_INFO("[coop] OverheadPlayerDisplay: not on Remastered yet (the floating bar's name calls, PTDE 0xFA8BAB / "
-             "0xFA8BDF, have no Remastered twins mapped); the bars show the game's names");
-    (void)&nameplate_for;
-    return false;
+    // call 0xEDBD90 (the text widget's set), at each of the two
+    static const uint8_t kA[5] = {0xE8, 0x02, 0x5D, 0x7E, 0x00};
+    static const uint8_t kB[5] = {0xE8, 0xCD, 0x5C, 0x7E, 0x00};
+    const bool a = mid_hook(kNameSetA, kA, sizeof(kA), &hk_floating_name);
+    const bool b = mid_hook(kNameSetB, kB, sizeof(kB), &hk_floating_name);
+    if (!a || !b) return false;
+    LOG_INFO("[coop] Companion names on the floating health bar can show more (OverheadPlayerDisplay)");
+    return true;
 }
 
 // The floating health bars of the other players (0xFA89C0, one widget per slot, data at MenuMan+0x8F4 + 0x20 *
@@ -11745,13 +11776,19 @@ bool install_nameplate() {
 // invaders see no bars at all. The host and its guests see each other's, so an invader now sees theirs too: the
 // test at 0xFA8A11 skips the hide while we invade. A remote dark spirit's bar stays hidden (the slot's own flag at
 // +0x1C), as in vanilla.
-// Remastered: the test (PTDE 0xFA8A11) has no twin mapped yet.
+// Remastered: the test is 0x6F5E28 (`cmp eax, 2 ; jz` on our chr type, then the same for 0xC; the hide at 0x6F5E3A).
+constexpr uintptr_t kBarTypeTest = 0x6F5E28;  // PTDE 0x00FA8A11
+constexpr uintptr_t kBarTypeHide = 0x6F5E3A;  // PTDE 0x00FA8A1E: xor r15b, r15b (no bars)
+constexpr uintptr_t kBarTypeNext = 0x6F5E3D;  // PTDE 0x00FA8A24: the next test (chr type 0xD)
 
 // An invader's floating bar (with its name, soul level and ping): vanilla hides it from the host and the guests (the
 // slot's +0x1C, set for a remote dark spirit, tested at 0xFA89E8). Everyone sees everyone's bar now, invaders
 // included. A player under Chameleon has none on anyone's screen: their own report (InfoMore4.disguised) or the
 // effect on their character here says so. Slot i is the party's entry i (0x1012C30 fills it from PartyMemberInfo).
-// Remastered: the slot test (PTDE 0xFA89E8) has no twin mapped yet; bar_answer is what its hook will ask.
+// Remastered: the slot test is 0x6F5DE0 (`cmp [rax+20h], bl ; jz`, rax the record, bl 0).
+constexpr uintptr_t kBarDarkTest = 0x6F5DE0;  // PTDE 0x00FA89E8
+constexpr uintptr_t kBarDarkOn = 0x6F5DED;    // PTDE 0x00FA8A00: the bar goes on to the game's other tests
+constexpr uintptr_t kBarDarkOff = 0x6F5DE5;   // PTDE 0x00FA8AC0: no bar
 
 // 0 the game's own answer, 1 shown, 2 hidden.
 int bar_answer(uintptr_t rec) {
@@ -11777,14 +11814,35 @@ int bar_answer(uintptr_t rec) {
     if (now() - seen->second < 1.0) return 0;
     if (world::has_effect(chr, kChameleonEffect)) return 2;
     uint8_t dark = 0;
-    return read8(rec + 0x1C, &dark) && dark ? 1 : 0;
+    return read8(rec + kBarRecDark, &dark) && dark ? 1 : 0;
+}
+
+void hk_bar_dark(Regs& r) {
+    const int answer = bar_answer(r.rax);
+    uint8_t dark = 0;
+    const bool off = answer == 2 || (answer == 0 && read8(r.rax + kBarRecDark, &dark) && dark);
+    jump_rva(r, off ? kBarDarkOff : kBarDarkOn);
+}
+
+// eax is our own character's type (the game asks again for 0xC; the answer is the same).
+void hk_bar_type(Regs& r) {
+    const uint32_t type = static_cast<uint32_t>(r.rax);
+    const bool dark = type == 2 || type == 0xC;
+    jump_rva(r, dark && !g_invader_bars ? kBarTypeHide : kBarTypeNext);
 }
 
 bool install_invader_bars() {
-    LOG_INFO("[coop] Invaders' health bars: not on Remastered yet (the floating bars' dark-spirit tests, PTDE 0xFA8A11 / "
-             "0xFA89E8, have no Remastered twins mapped); the game's own rule applies");
-    (void)&bar_answer;
-    return false;
+    static const uint8_t kDark[5] = {0x38, 0x58, 0x20, 0x74, 0x08};  // cmp [rax+20h], bl ; jz +8
+    if (mid_hook(kBarDarkTest, kDark, sizeof(kDark), &hk_bar_dark)) {
+        LOG_INFO("[coop] The host and guests see invaders' health bars; Chameleon hides anyone's");
+    } else {
+        LOG_ERROR("[coop] Invaders' health bars stay hidden from the host and guests (code does not match this build: "
+                  "%s)", last_error());
+    }
+    static const uint8_t kType[5] = {0x83, 0xF8, 0x02, 0x74, 0x0D};  // cmp eax, 2 ; jz +0Dh
+    if (!mid_hook(kBarTypeTest, kType, sizeof(kType), &hk_bar_type)) return false;
+    LOG_INFO("[coop] Invaders see the host's and guests' health bars");
+    return true;
 }
 
 std::vector<std::wstring> panel_lines(int mode) {

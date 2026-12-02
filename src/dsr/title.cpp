@@ -26,8 +26,15 @@
 // Every other language's Menu14 is its own picture and keeps its death text, as on PTDE.
 //
 // The title movie (D21): movww/frpg_title.bik through binkw64!BinkOpen (slot RVA 0x20185BC). Its opens are counted
-// (title_entries: session.cpp ends a session at the title); the movie itself still ends on "REMASTERED", and the
-// logo texture takes over when it ends.
+// (title_entries: session.cpp ends a session at the title). The movie (Bink 1, 1920 x 1080, 293 frames, grey) ends on
+// the logo texture's picture, and from frame 159 fades "REMASTERED" in. No new movie is made (D21: no proprietary
+// tools): the game opens it without Bink's own frame buffers (0x400), registers its own set
+// (BinkRegisterFrameBuffers), and its player (0x10578A0) waits for each frame's decode (BinkDoFrameAsyncWait), moves
+// on, starts the next decode and only then uploads the decoded Y, Cr and Cb planes (UpdateSubresource, the texture
+// class's method +0x38). In the wait's hook, as each frame's decode is done, its Y plane gets REMASTERED's rows painted
+// over with the edition line at REMASTERED's own fade, scale and drift for that frame (tools/title_movie_dsr.py,
+// title_logo.inc), so the movie ends on the logo the texture then shows. Anything that does not look as expected (the
+// imports, the movie's size or frame count, the frame buffers' layout) leaves the movie as it is, logged.
 #include "title.h"
 
 #include "coop/startlog.h"
@@ -38,6 +45,8 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -61,9 +70,14 @@ struct TexturePatch {
     const unsigned char* blocks;  // 16 bytes each
 };
 constexpr uint32_t kKeep = 0, kCopy = 1, kFill = 2;
+// One frame of the title movie's edition line (tools/title_movie_dsr.py): a texture point t of the line lands on movie
+// pixel scale * t + (dx, dy), at alpha of its brightness.
+struct MovieStep {
+    float alpha, scale, dx, dy;
+};
 
-// The logo's patches (D20; the three word spaces alike, D73). A tree without title_logo.inc builds and keeps the game's
-// logo.
+// The logo's patches (D20; the three word spaces alike, D73) and the title movie's line (D21). A tree without
+// title_logo.inc builds and keeps the game's logo and movie.
 #if __has_include("title_logo.inc")
 #include "title_logo.inc"           // kTitleLocal, kTitleMenu0
 #define PTC_TITLE_ART 1
@@ -73,19 +87,55 @@ constexpr uint32_t kKeep = 0, kCopy = 1, kFill = 2;
 
 constexpr uintptr_t kCreateDeviceSlot = 0x20185CC;  // the game's import of d3d11!D3D11CreateDevice
 constexpr uintptr_t kBinkOpenSlot = 0x20185BC;      // binkw64!BinkOpen
+constexpr uintptr_t kBinkWaitSlot = 0x201855C;      // binkw64!BinkDoFrameAsyncWait
+constexpr uintptr_t kBinkRegisterSlot = 0x20185AC;  // binkw64!BinkRegisterFrameBuffers
+constexpr uintptr_t kBinkCloseSlot = 0x2018534;     // binkw64!BinkClose
 constexpr int kCreateTexture2D = 5;                 // ID3D11Device's vtable
 
 using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*,
                                                       const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
 using BinkOpenFn = void*(__cdecl*)(const char*, uint32_t);
 
+// Bink's own structures as the game uses them (RAD's public bink.h; checked against the game's binkw64.dll and its
+// player, 0x1059120 / 0x1058810): a BINK starts with its size, frame count and the frame just decoded (1-based); the
+// frame buffers hold up to three sets of four planes (Y, Cr, Cb, A; the game's object keeps them from + 0x68 to its
+// textures at + 0x140), `total` of them in use (two for this movie), `current` the set the last decode went into.
+struct BinkHead {
+    uint32_t width, height, frames, frame_num;
+};
+struct BinkPlane {
+    void* buffer;
+    int32_t allocate;
+    uint32_t pitch;
+};
+struct BinkFrameBuffers {
+    int32_t total;
+    uint32_t ya_width, ya_height, c_width, c_height;
+    uint32_t current;
+    BinkPlane sets[3][4];
+};
+static_assert(sizeof(BinkPlane) == 16 && offsetof(BinkFrameBuffers, sets) == 0x18 &&
+                  offsetof(BinkFrameBuffers, current) == 0x14 && sizeof(BinkFrameBuffers) == 0xD8,
+              "the frame buffers as the game lays them out (its object + 0x68; + 0x7C current, + 0x80 the sets)");
+using BinkWaitFn = int32_t(__cdecl*)(void*, int32_t);
+using BinkRegisterFn = void(__cdecl*)(void*, BinkFrameBuffers*);
+using BinkCloseFn = void(__cdecl*)(void*);
+
 PFN_D3D11_CREATE_DEVICE g_create_device = nullptr;
 CreateTexture2DFn g_create_texture = nullptr;
 void** g_device_vtable = nullptr;
 std::mutex g_device_mutex;
 BinkOpenFn g_bink_open = nullptr;
+BinkWaitFn g_bink_wait = nullptr;
+BinkRegisterFn g_bink_register = nullptr;
+BinkCloseFn g_bink_close = nullptr;
 bool g_device_hooked = false;   // the D3D11CreateDevice import
 bool g_movie_hooked = false;    // the BinkOpen import
+bool g_paint_hooked = false;    // the imports the movie's painting needs (wait, register, close)
+std::atomic<void*> g_title_bink{nullptr};                // the open title movie
+std::atomic<BinkFrameBuffers*> g_title_fb{nullptr};      // its frame buffers, as the game registered them
+std::atomic<LONG> g_movie_painted{0};
+std::atomic<bool> g_movie_refused{false};                // something did not match: the movie is left alone
 std::atomic<bool> g_texture_hooked{false};
 std::atomic<LONG> g_patched{0};
 volatile LONG g_title_entries = 0;
@@ -421,12 +471,144 @@ bool is_title_movie(const char* path) {
     }
 }
 
+// ---------------------------------------------------------------- the title movie's line (D21)
+#ifdef PTC_TITLE_MOVIE
+// The line (0..219 before the fade), unpacked from kMovieLine's zero runs; empty if the data does not add up.
+const std::vector<uint8_t>& movie_line() {
+    static const std::vector<uint8_t> line = [] {
+        std::vector<uint8_t> out;
+        out.reserve(static_cast<size_t>(kMovieLineW) * kMovieLineH);
+        for (size_t i = 0; i < sizeof(kMovieLine); ++i) {
+            if (kMovieLine[i] != 0) {
+                out.push_back(kMovieLine[i]);
+            } else if (i + 1 < sizeof(kMovieLine)) {
+                out.insert(out.end(), kMovieLine[++i], 0);
+            }
+        }
+        if (out.size() != static_cast<size_t>(kMovieLineW) * kMovieLineH) out.clear();
+        return out;
+    }();
+    return line;
+}
+
+// Paints frame FRAME (1-based) of the movie's Y plane Y (rows PITCH bytes apart): inside kMoviePaint, black (16) with
+// the line at that frame's step, sampled bilinearly (tools/title_movie_dsr.py paint() makes the same pixels).
+void paint_title_frame(uint32_t frame, uint8_t* y, uint32_t pitch, const std::vector<uint8_t>& line) {
+    constexpr uint32_t kSteps = sizeof(kMovieSteps) / sizeof(kMovieSteps[0]);
+    const MovieStep& st = kMovieSteps[frame - kMovieFirst < kSteps ? frame - kMovieFirst : kSteps - 1];
+    const double inv = 1.0 / st.scale;
+    const double alpha = st.alpha;
+    for (int row = kMoviePaint[1]; row < kMoviePaint[3]; ++row) {
+        uint8_t* out = y + static_cast<size_t>(row) * pitch;
+        const double v = (row - static_cast<double>(st.dy)) * inv - kMovieLineY;
+        if (v < 0.0 || v > kMovieLineH - 1) {
+            std::memset(out + kMoviePaint[0], 16, kMoviePaint[2] - kMoviePaint[0]);
+            continue;
+        }
+        const int v0 = static_cast<int>(v);
+        const int v1 = v0 + 1 < kMovieLineH ? v0 + 1 : v0;
+        const double fv = v - v0;
+        const uint8_t* r0 = line.data() + static_cast<size_t>(v0) * kMovieLineW;
+        const uint8_t* r1 = line.data() + static_cast<size_t>(v1) * kMovieLineW;
+        for (int col = kMoviePaint[0]; col < kMoviePaint[2]; ++col) {
+            const double u = (col - static_cast<double>(st.dx)) * inv - kMovieLineX;
+            double val = 0.0;
+            if (u >= 0.0 && u <= kMovieLineW - 1) {
+                const int u0 = static_cast<int>(u);
+                const int u1 = u0 + 1 < kMovieLineW ? u0 + 1 : u0;
+                const double fu = u - u0;
+                val = (r0[u0] * (1.0 - fu) + r0[u1] * fu) * (1.0 - fv) + (r1[u0] * (1.0 - fu) + r1[u1] * fu) * fv;
+            }
+            const double px = std::floor(16.0 + alpha * val + 0.5);
+            out[col] = static_cast<uint8_t>(px < 16.0 ? 16.0 : px > 235.0 ? 235.0 : px);
+        }
+    }
+}
+
+void movie_refuse(const char* why) {
+    if (!g_movie_refused.exchange(true)) {
+        coop::startlog::error("[coop] Title movie: %s; it plays as it is (REMASTERED), the logo after it is ours", why);
+    }
+}
+
+// Why the decoded frame cannot be painted (null when it can); *Y / *PITCH: its Y plane.
+const char* movie_check(const BinkHead* head, const BinkFrameBuffers* fb, uint8_t** y, uint32_t* pitch) {
+    if (head->width != kMovieWidth || head->height != kMovieHeight || head->frames != kMovieFrameCount) {
+        return "frpg_title.bik is not the movie the line was made for (size or frame count)";
+    }
+    if (!fb) return "its frame buffers were not seen (BinkRegisterFrameBuffers)";
+    if (fb->total < 1 || fb->total > 3 || fb->current >= static_cast<uint32_t>(fb->total) ||
+        fb->ya_width != kMovieWidth || fb->ya_height != kMovieHeight) {
+        return "its frame buffers are not laid out as expected";
+    }
+    const BinkPlane& plane = fb->sets[fb->current][0];
+    if (!plane.buffer || plane.pitch < kMovieWidth) return "its Y plane is not laid out as expected";
+    *y = static_cast<uint8_t*>(plane.buffer);
+    *pitch = plane.pitch;
+    return nullptr;
+}
+
+// The decode of BINK's current frame is done (the game's thread, before the planes are uploaded).
+void paint_movie(void* bink, const std::vector<uint8_t>& line) {
+    if (g_movie_refused.load()) return;
+    const char* why = nullptr;
+    uint8_t* y = nullptr;
+    uint32_t pitch = 0, frame = 0;
+    __try {
+        const auto* head = static_cast<const BinkHead*>(bink);
+        why = movie_check(head, g_title_fb.load(), &y, &pitch);
+        frame = head->frame_num;
+        if (!why && frame >= kMovieFirst && frame <= kMovieFrameCount) paint_title_frame(frame, y, pitch, line);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        why = "painting it faulted";
+    }
+    if (why) {
+        movie_refuse(why);
+    } else if (frame == kMovieFrameCount && g_movie_painted.fetch_add(1) < 4) {
+        coop::startlog::info("[coop] Title movie: ended on PREPARE TO CO-OP EDITION (frames %u-%u painted)", kMovieFirst,
+                             kMovieFrameCount);
+    }
+}
+#endif
+
 void* __cdecl hk_bink_open(const char* path, uint32_t flags) {
     constexpr uint32_t kFileHandle = 0x00800000;  // BINKFILEHANDLE: `path` is a file handle
-    if (path && !(flags & kFileHandle) && is_title_movie(path)) {
-        InterlockedIncrement(&g_title_entries);  // the title screen begins (session.cpp ends a session there)
+    const bool title = path && !(flags & kFileHandle) && is_title_movie(path);
+    if (title) InterlockedIncrement(&g_title_entries);  // the title screen begins (session.cpp ends a session there)
+    void* bink = g_bink_open(path, flags);
+    if (title && bink) {
+        g_title_fb = nullptr;
+        g_title_bink = bink;
     }
-    return g_bink_open(path, flags);
+    return bink;
+}
+
+void __cdecl hk_bink_register(void* bink, BinkFrameBuffers* fb) {
+    g_bink_register(bink, fb);
+    if (bink && bink == g_title_bink.load()) g_title_fb = fb;
+}
+
+int32_t __cdecl hk_bink_wait(void* bink, int32_t us) {
+    const int32_t done = g_bink_wait(bink, us);
+#ifdef PTC_TITLE_MOVIE
+    if (done && bink && bink == g_title_bink.load()) {
+        const std::vector<uint8_t>& line = movie_line();
+        if (line.empty()) {
+            movie_refuse("the line's data does not add up");
+        } else {
+            paint_movie(bink, line);
+        }
+    }
+#endif
+    return done;
+}
+
+void __cdecl hk_bink_close(void* bink) {
+    if (bink && bink == g_title_bink.load()) {
+        g_title_bink = nullptr;
+        g_title_fb = nullptr;
+    }
+    g_bink_close(bink);
 }
 
 }  // namespace
@@ -449,6 +631,27 @@ void title_install_early() {
         }
         g_movie_hooked = swap_slot(slot, reinterpret_cast<void*>(&hk_bink_open), reinterpret_cast<void**>(&g_bink_open));
     }
+#ifdef PTC_TITLE_MOVIE
+    // The movie's painting relies on the player this game version has (0x10578A0): its imports where they are expected,
+    // or none of them hooked and the movie left alone.
+    void** wait = import_slot("binkw64.dll", "BinkDoFrameAsyncWait");
+    void** reg = import_slot("binkw64.dll", "BinkRegisterFrameBuffers");
+    void** close = import_slot("binkw64.dll", "BinkClose");
+    if (!g_movie_hooked || !wait || !reg || !close || rva_of(wait) != kBinkWaitSlot ||
+        rva_of(reg) != kBinkRegisterSlot || rva_of(close) != kBinkCloseSlot) {
+        coop::startlog::error("[coop] Title movie: binkw64's imports are not where this game version has them (wait "
+                              "0x%llX, register 0x%llX, close 0x%llX); the movie plays as it is",
+                              static_cast<unsigned long long>(wait ? rva_of(wait) : 0),
+                              static_cast<unsigned long long>(reg ? rva_of(reg) : 0),
+                              static_cast<unsigned long long>(close ? rva_of(close) : 0));
+        return;
+    }
+    // the close and the frame buffers' registration first: the wait paints only for a movie both have seen
+    g_paint_hooked = swap_slot(close, reinterpret_cast<void*>(&hk_bink_close), reinterpret_cast<void**>(&g_bink_close)) &&
+                     swap_slot(reg, reinterpret_cast<void*>(&hk_bink_register),
+                               reinterpret_cast<void**>(&g_bink_register)) &&
+                     swap_slot(wait, reinterpret_cast<void*>(&hk_bink_wait), reinterpret_cast<void**>(&g_bink_wait));
+#endif
 }
 
 bool title_install(bool coop) {
@@ -469,7 +672,9 @@ bool title_install(bool coop) {
                   "the death text keep the game's art");
     }
     if (g_movie_hooked) {
-        LOG_INFO("Title: the title movie's opens are watched (BinkOpen); it still ends on the game's REMASTERED");
+        LOG_INFO("Title: the title movie's opens are watched (BinkOpen); %s",
+                 g_paint_hooked ? "it ends on PREPARE TO CO-OP EDITION (painted in as it decodes)"
+                                : "it still ends on the game's REMASTERED");
     } else {
         LOG_ERROR("Title: the game's BinkOpen import could not be hooked; a return to the title is not seen");
     }

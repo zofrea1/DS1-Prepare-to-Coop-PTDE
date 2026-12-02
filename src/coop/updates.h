@@ -3,8 +3,8 @@
 #pragma once
 
 // The update check (CheckForUpdates): once per start, the latest release on Prepare to Co-op's GitHub Releases page
-// is compared with this build's version, and a newer one is announced in a box on the title screen (overlay.h's
-// notice) until a character is loaded. Releases keep the same co-op protocol as long as they can, so an older build
+// is compared with this build's version, and a newer one that carries a PTDE zip is announced in a box on the title
+// screen (overlay.h's notice) until a character is loaded. Releases keep the same co-op protocol as long as they can, so an older build
 // still plays with a newer one: nothing in a session tells anyone to update.
 
 namespace coop::updates {

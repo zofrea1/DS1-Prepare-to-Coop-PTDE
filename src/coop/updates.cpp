@@ -15,6 +15,7 @@
 #pragma comment(lib, "winhttp.lib")
 
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -28,6 +29,11 @@ constexpr wchar_t kHost[] = L"api.github.com";
 constexpr wchar_t kPath[] = L"/repos/zofrea1/DS1-Prepare-to-Coop-PTDE/releases/latest";
 constexpr wchar_t kReleasesPage[] = L"github.com/zofrea1/DS1-Prepare-to-Coop-PTDE/releases";
 constexpr wchar_t kNexusPage[] = L"nexusmods.com/darksouls/mods/1980";
+// This game's zip, after the version (package_release.bat). From v2.9.0 one release holds both games' zips (D76): a
+// newer release counts only when it carries this game's, so one made for Remastered alone announces nothing here
+// (every release before v2.9.0 has its -PTDE.zip).
+constexpr char kAssetPrefix[] = "Prepare-to-Coop-v";
+constexpr char kAssetSuffix[] = "-PTDE.zip";
 constexpr DWORD kTimeoutMs = 5000;
 constexpr size_t kMaxBody = 512 * 1024;
 
@@ -35,6 +41,8 @@ enum State : int { kPending, kCurrent, kNewer, kFailed };
 std::atomic<int> g_state{kPending};
 std::string g_latest;  // the release's version (no "v"); written by the thread before g_state
 std::string g_why;     // why the check failed (for the log)
+std::string g_asset;   // this game's zip in the latest release; written by the thread before g_state
+bool g_no_asset = false;  // the latest release is newer but has no zip for this game (written before g_state)
 std::string g_ours = PREPARE_TO_COOP_VERSION;  // what it is compared with (set before the thread starts)
 
 // "1.10.2" -> {1, 10, 2}; anything after the numbers ("-beta") is ignored.
@@ -135,7 +143,14 @@ DWORD WINAPI check_thread(void*) {
         return 0;
     }
     g_latest = tag[0] == 'v' || tag[0] == 'V' ? tag.substr(1) : tag;
-    g_state.store(newer(latest, parse_version(g_ours)) ? kNewer : kCurrent);
+    // This game's zip among the release's assets (their names, and their download addresses, are in the answer).
+    g_asset = std::string(kAssetPrefix) + g_latest + kAssetSuffix;
+    std::string lower = body, asset = g_asset;
+    for (char& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (char& c : asset) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    const bool is_newer = newer(latest, parse_version(g_ours));
+    g_no_asset = is_newer && lower.find(asset) == std::string::npos;
+    g_state.store(is_newer && !g_no_asset ? kNewer : kCurrent);
     return 0;
 }
 
@@ -172,6 +187,9 @@ void tick() {
         g_reported = true;
         if (state == kFailed) {
             LOG_INFO("[coop] Update check: no answer from GitHub (%s)", g_why.c_str());
+        } else if (g_no_asset) {
+            LOG_INFO("[coop] Update check: the latest release is %s, this is %s: it has no %s, nothing to announce",
+                     g_latest.c_str(), g_ours.c_str(), g_asset.c_str());
         } else {
             LOG_INFO("[coop] Update check: the latest release is %s, this is %s%s", g_latest.c_str(), g_ours.c_str(),
                      state == kNewer ? ": a newer one is out" : "");

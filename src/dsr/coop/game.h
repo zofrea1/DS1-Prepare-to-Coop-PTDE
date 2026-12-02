@@ -77,7 +77,7 @@ void test_wear_ring(int id);
 constexpr int kRingDarkmoonBlade = 102;  // Darkmoon Blade Covenant Ring
 constexpr int kRingCatCovenant = 103;    // Cat Covenant Ring
 int chr_type();                // PlayerIns+0xD4 (PTDE +0x70): 0 human, 1 white, 2 black, 8 hollow, 12 intruder
-int map_id();                  // PTDE PlayerIns+0x444; not found on Remastered yet: -1
+int map_id();                  // PlayerIns+0x5D0 (PTDE +0x444): (area << 24) | (block << 16); -1 without a player
 bool position(Vec3* pos, float* angle);
 // Another character's position (ChrIns: +0x68 ChrCtrl, its +0x28 the physics body, +0x10 position; PTDE +0x28, +0x1C,
 // +0x10).
@@ -105,8 +105,7 @@ std::vector<uintptr_t> remote_player_chrs();
 // hooks.
 bool is_remote_player(uintptr_t chr);
 // A character's current animation on layer 0 or 1, packed as the network samples carry it (PTDE 0xE2C030: anim id in
-// the low 16 bits), 0xFFFFFFFF none. Not found on Remastered yet (its player-state packet is 0x28 bytes, PTDE's 0x1C):
-// 0xFFFFFFFF.
+// the low 16 bits), 0xFFFFFFFF none. Remastered 0x3853C0([[chr+0x68]+0x48], layer), the same packing.
 uint32_t anim_state(uintptr_t chr, int layer);
 // A character's controller manipulators (PTDE ChrCtrl +0x54 its own, +0x244 an override). Not found on Remastered yet:
 // 0.

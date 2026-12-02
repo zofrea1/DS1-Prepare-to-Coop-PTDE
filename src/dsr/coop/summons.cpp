@@ -33,7 +33,8 @@ constexpr uintptr_t kChrHandle = 0x8;   // PTDE 0x4
 constexpr uintptr_t kChrType = 0xD4;    // PTDE 0x70
 // 0xE407F0: edx = handle, stdcall(type, kind): the character becomes a phantom of that type (+0x70, team through
 // 0xE66AB0), or 0 when it cannot (vt+0x9C). Remastered: (rcx WorldChrMan, edx handle, r8d type, r9b kind). Its entry
-// is an Arxan stub in the file (runtime check, D12): called, never hooked.
+// is a jump into Arxan's section, in the unwrapped image too (D12): called, never hooked. Its body there confirms the
+// arguments (r9b kept as the kind, r8d as the type, edx = -1 turned down, the handle's 14-bit index checked).
 constexpr uintptr_t kMakePhantom = 0x371990;  // PTDE 0x00E407F0
 // 0xEA2510: stdcall(party, handle, chr type, 2 = NPC, f1, f2, f3). f3 < 0 (a live summon: the sign table 0x12DED30
 // gives -1 for a white sign, -3 for a black one) is state 1: the summon-in event animation 6951/6952 (0xE69590) and
@@ -65,9 +66,10 @@ constexpr uintptr_t kSendHome = 0x2EA350;  // PTDE 0x00EA2E90: (rcx party, edx h
 constexpr uintptr_t kEntries = 0x1C, kEntrySize = 0x14;  // PTDE 0x18
 constexpr uintptr_t kPartyCount = 0x14;                  // PTDE 0x10: the party's members
 constexpr uintptr_t kNpcHandles = 0x94, kNpcHandlesEnd = 0xA4, kNpcCount = 0xA8;  // PTDE 0x68, 0x70, 0x74
-// The scripted summon's slot (PTDE +0x7C, written by 0xEA1F40): not matched on Remastered yet (TODO runtime check);
-// 0 = unknown, and the sweep below then runs as with no scripted summon.
-constexpr uintptr_t kScriptedSlot = 0;  // PTDE 0x7C
+// The scripted summon's slot (PTDE +0x7C, written by 0xEA1F40): Remastered +0xB0, written by its twin (0x2E9D28: the
+// party's +0x18 at most 1 and +0xB0 at -1, then +0xAC = 1, +0xB0 the entity, +0xB4, +0xB8 as PTDE's +0x78..+0x84);
+// read as PTDE's by 0x2EA0C0 (PTDE 0xEA1880) and 0x2EA1C0, cleared by 0x2E9A80.
+constexpr uintptr_t kScriptedSlot = 0xB0;  // PTDE 0x7C
 constexpr uint32_t kTypeNpc = 2;
 // The packet loop (0xEE2F8B, the in-game step): packet 48 = {handle, f1, f2, chr type, f3} -> 0xE407F0 at kRecvMake,
 // then 0xEA2510 with the character it returned (read without a check: the crash). Packet 49 = {handle, value} ->
@@ -257,7 +259,7 @@ bool entry_waits(uint32_t state, uint32_t handle) {
 
 // At kUpdateState (a mid-hook; PTDE a call in place of `mov eax,[ebp] ; dec eax ; cmp eax,5`): rdi = the entry,
 // edx = its handle. Waiting goes on with the next entry; otherwise the state switch runs as it was.
-const uint8_t kUpdateStateBytes[6] = {0x8B, 0x4F, 0x08, 0x83, 0xE9, 0x01};  // mov ecx,[rdi+8] ; sub ecx,1
+static const uint8_t kUpdateStateBytes[6] = {0x8B, 0x4F, 0x08, 0x83, 0xE9, 0x01};  // mov ecx,[rdi+8] ; sub ecx,1
 void hk_update_state(Regs& r) {
     uint32_t state = 0;
     if (!read32(r.rdi + 8, &state)) return;
@@ -439,7 +441,7 @@ uint32_t our_handle(uint32_t host_handle) {
 // At kRecvMake (a mid-hook on the call; PTDE redirected it): edx = the host's handle, r8d = type, r9d = kind,
 // rcx = WorldChrMan. The call is made here with our handle; with no character the packet is dropped and the loop
 // goes on (the game reads the character unchecked after the call).
-const uint8_t kRecvMakeBytes[5] = {0xE8, 0xA8, 0x4B, 0x0E, 0x00};  // call 0x371990
+static const uint8_t kRecvMakeBytes[5] = {0xE8, 0xA8, 0x4B, 0x0E, 0x00};  // call 0x371990
 void hk_recv_make(Regs& r) {
     const uint32_t h = our_handle(static_cast<uint32_t>(r.rdx));
     uintptr_t chr = 0;
@@ -925,7 +927,7 @@ void note_host_list(const std::vector<Phantom>& list) {
 // Our own world: an NPC entry whose character is no longer a phantom goes. The party is kept through our own loads
 // in a session (rules.cpp keeps it for the guests), and a load makes the NPC anew, unsummoned: after the host's death
 // Solaire's entry would have stayed with his health bar while he stood at his sign again. Vanilla clears the party
-// at that load. The scripted summon (+0x7C, 0xEA1F40) keeps its own type and is left alone.
+// at that load. The scripted summon (+0xB0, PTDE +0x7C) keeps its own type and is left alone.
 void own_world_sweep() {
     own_refresh();
     static double last = 0;

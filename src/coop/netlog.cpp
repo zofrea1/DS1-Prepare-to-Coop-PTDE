@@ -79,6 +79,7 @@ bool g_on = false;
 volatile LONG g_map = -1;  // the local player's map (tick), for the lines
 uint32_t g_receive[kTypeCount] = {};
 volatile LONG g_since[kTypeCount] = {};  // since the last summary
+volatile LONG g_since_remastered = 0;    // of them, from Remastered games (D77, extra_arrived)
 volatile LONG g_total[kTypeCount] = {};
 volatile LONG g_lines = 0;
 constexpr LONG kMaxLines = 600;  // a session's lines of each-packet kinds, all together
@@ -345,6 +346,40 @@ __declspec(naked) void hk_trigger() {
     }
 }
 
+// EMEVD 3[09] IF Multiplayer Event: the condition (0xBB6170, its vtable slot at 0x11DD9A0) calls 0xFA0AA0 with the id
+// in edi, true while the event database holds that id ready (+8 set). An item, ours or a linked game's (0xFA0E60),
+// lives for two of the database's ticks (0xFA0B90): the first sets +8, the second takes it away. Each true is one run
+// of the map event waiting for it: the Undead Parish's bell, m10_01 event 11015170, tolls three times on it, then
+// restarts. Logged, so a test sees the bell toll here, and how often, whichever way the event came.
+constexpr uint32_t kEventCheckCall = 0x00BB6177;
+constexpr uint32_t kEventCheck = 0x00FA0AA0;
+uint32_t g_event_check = kEventCheck;
+
+void __cdecl note_event_heard(int id) {
+    static LONG lines = 0;
+    if (!g_on || InterlockedIncrement(&lines) > 100) return;
+    char where[24];
+    map_text(where, sizeof(where));
+    const char* what = id == 10010 ? "the Undead Parish's bell tolls here (m10_01 event 11015170, three tolls)"
+                                   : "the map event waiting for it runs";
+    LOG_INFO("[net] Our game's map script took shared event %d: %s; we are %s", id, what, where);
+}
+
+__declspec(naked) void hk_event_check() {
+    __asm {
+        call dword ptr [g_event_check]
+        test al, al
+        jz done
+        pushad
+        push edi
+        call note_event_heard
+        add esp, 4
+        popad
+    done:
+        ret
+    }
+}
+
 // The game's lobbies hold Steam ids as two "I<int64>" halves of the id's hex text: its owner in 2000000E + 2000000F,
 // three of its links in 20000015 + 20000017, 20000018 + 20000019 and 2000001A + 2000001B. Those three are only the
 // ones it advertises (its node has up to 20 links, read below); up to 2026-11-25 they were logged as "the game's
@@ -553,6 +588,9 @@ const char* kind_of(uint64_t id) {
     std::lock_guard<std::mutex> lock(g_ptc_lock);
     const auto it = g_ptc.find(id);
     if (it != g_ptc.end() && GetTickCount64() - it->second < 15 * 60000) return "Prepare to Co-op";
+    // A Remastered Prepare to Co-op game (a cross-play player of our session, or a link of the online extras, D77):
+    // its lobby is not among the ones searched above.
+    if (session::remastered_ptc(id)) return "Prepare to Co-op on Remastered";
     return g_ptc_searched ? "not a Prepare to Co-op game: unmodded on Spacewar?" : "not searched yet";
 }
 
@@ -636,9 +674,23 @@ void install(bool on) {
              "arrive (%d of %d kinds; bells, vagrants, miracle resonance, Gravelord, bonfire kindling, "
              "arena each, the rest summed up every 5 minutes)%s",
              hooked, kTypeCount, trigger ? "" : "; the bell's sending is not logged (its site does not match)");
+    if (!redirect_call(kEventCheckCall, kEventCheck, reinterpret_cast<void*>(&hk_event_check))) {
+        LOG_ERROR("[net] NetworkEventLog: the map scripts' multiplayer event check (0x%08X) does not match this build; "
+                  "a bell tolling here is not logged", kEventCheckCall);
+    }
 }
 
 void trace_messages(int lines) { InterlockedExchange(&g_trace_left, lines); }
+
+void extra_arrived(const char* type) {
+    if (!g_on || !type) return;
+    for (int i = 0; i < kTypeCount; ++i) {
+        if (std::strcmp(kTypes[i].name, type) != 0) continue;
+        InterlockedIncrement(&g_since[i]);
+        InterlockedIncrement(&g_since_remastered);
+        return;
+    }
+}
 
 int link_count() {
     uint32_t n = 0;
@@ -681,6 +733,12 @@ void tick() {
         if (!n) continue;
         char b[96];
         std::snprintf(b, sizeof(b), "%s%s %ld", s.empty() ? "" : ", ", kTypes[i].what, n);
+        s += b;
+    }
+    const LONG remastered = InterlockedExchange(&g_since_remastered, 0);
+    if (remastered) {
+        char b[96];
+        std::snprintf(b, sizeof(b), " (%ld of them from Remastered games, Prepare to Co-op's links)", remastered);
         s += b;
     }
     const std::string links = links_text();

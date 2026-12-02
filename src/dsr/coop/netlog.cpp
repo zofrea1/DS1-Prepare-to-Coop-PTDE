@@ -20,6 +20,7 @@
 
 #include "bells.h"
 #include "game.h"
+#include "hook.h"
 #include "log.h"
 #include "session.h"
 #include "vagrants.h"
@@ -275,6 +276,32 @@ std::string links_text() {
     return std::to_string(link_count()) + " other game(s) (Prepare to Co-op's links)";
 }
 
+// EMEVD 3[09] IF Multiplayer Event (PTDE 0xBB6170 -> 0xFA0AA0): the condition 0x7E1100 calls 0x7AB6D0 (ecx the id),
+// true while the event database holds that id ready (item +0xC set; PTDE +8); 0x7E0FD0 asks it the same way. Each true
+// is one run of the map event waiting for it: on 10010 m10_01 event 11015170 and Blighttown's 11415170 toll the bell
+// three times, then restart. Logged, so a test sees the bell toll here, and how often, whichever way the event came.
+constexpr uintptr_t kEventCheck = 0x7AB6D0;      // PTDE 0x00FA0AA0
+constexpr uintptr_t kEventCheckSite = 0x7E110C;  // PTDE 0x00BB6177
+constexpr uintptr_t kEventCheckSite2 = 0x7E1028;
+using EventCheckFn = bool (*)(int);
+EventCheckFn g_event_check = nullptr;
+
+void note_event_heard(int id) {
+    static LONG lines = 0;
+    if (!g_on || InterlockedIncrement(&lines) > 100) return;
+    char where[24];
+    map_text(where, sizeof(where));
+    const char* what = id == 10010 ? "the bell tolls here (m10_01 event 11015170 or Blighttown's 11415170, three tolls)"
+                                   : "the map event waiting for it runs";
+    LOG_INFO("[net] Our game's map script took shared event %d: %s; we are %s", id, what, where);
+}
+
+bool hk_event_check(int id) {
+    const bool ready = g_event_check(id);
+    if (ready) note_event_heard(id);
+    return ready;
+}
+
 }  // namespace
 
 void install(bool on) {
@@ -282,6 +309,17 @@ void install(bool on) {
     if (!on) {
         LOG_INFO("[net] NetworkEventLog: off (the online extras' carrier still hands the bells their events)");
         return;
+    }
+    uintptr_t old = 0;
+    if (redirect_call(kEventCheckSite, kEventCheck, reinterpret_cast<const void*>(&hk_event_check), &old)) {
+        g_event_check = reinterpret_cast<EventCheckFn>(old);
+        if (!redirect_call(kEventCheckSite2, kEventCheck, reinterpret_cast<const void*>(&hk_event_check))) {
+            LOG_ERROR("[net] NetworkEventLog: the map scripts' second multiplayer event check does not match this "
+                      "build");
+        }
+    } else {
+        LOG_ERROR("[net] NetworkEventLog: the map scripts' multiplayer event check does not match this build (%s); a "
+                  "bell tolling here is not logged", last_error());
     }
     LOG_INFO("[net] NetworkEventLog: the online extras other Prepare to Co-op players' games send are logged as they "
              "arrive (bells, vagrants, miracle resonance, Gravelord, bonfire kindling, arena each, the rest summed up "

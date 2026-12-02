@@ -4,9 +4,8 @@
 
 // Remastered port of src/coop/world.cpp (FOUNDATION.md): the same rules, structure and comments; what the x64 game
 // forces is changed and its PTDE value kept in a comment. Addresses and offsets: ds1sc-re/remastered-port/
-// map-world.md (and map-rules*.md, map-feat.md, map-ui.md for the fields they verified). Not ported yet: the player
-// param row guard (its site is in Arxan's obfuscated code), the air-pose diagnostic and the death state in the
-// low-HP line (fields not mapped); each says so where it was.
+// map-world.md (and map-rules*.md, map-feat.md, map-ui.md for the fields they verified). Not ported yet: the air-pose
+// diagnostic and the death state in the low-HP line (fields not mapped); each says so where it was.
 
 #include "deadlist.h"
 #include "farenemies.h"
@@ -2652,9 +2651,82 @@ void share_lights(const std::vector<RemoteLight>& peers) {
 // 20 times a second from then on (1000 faults in a minute) and by every other reader of the field too. Another
 // player's character in that state loses the dangling floor (0, which the game treats as standing on no
 // collision until it lands on new ground); for our own character the lookup is only skipped.
-// Remastered: not guarded. The update's lookup (PTDE 0xE730C7, its result in PlayerIns+0x2AA; the floor piece is
-// chr+0x370, PTDE +0x29C) is in Arxan's own obfuscated code (the +0x2AA write at 0x142E100CB in the unwrapped image),
-// where no hook can be placed by its bytes (install logs it).
+// Remastered (D67): the update is 0x32DE80 (called by the ChrCtrl update at 0x3793B9, rcx = [ChrCtrl+0x10], as PTDE
+// 0xE39703), plain code. It clears PlayerIns+0x2AA bit 2 (PTDE +0x202), then reads the floor piece chr+0x370 (PTDE
+// +0x29C) and, when it is set, asks 0x3E2940 (rcx = piece+0x10) for the flag: the part row through the param getter
+// 0x51F7C0 (the table [piece+0x10], kind 5, the s16 index [piece+0x18]: count s32 [table+0x218], first s32
+// [table+0x21C], data [table+0x48], the row data + s32 [data + (first + index) * 4 + 0xC], 0 for an offset of 0), then
+// [row + s32 [row+0x5C]] + 0x27 == 1, with no null test on either. The hook at the floor read does those four
+// instructions itself and goes on to the call with a piece whose row and flag can be read, else to the update's own
+// skip for no piece (0x32DF0E, bit 2 left clear). (The +0x2AA write at 0x142E100CB that the first look found is
+// another bit, 1.)
+constexpr uintptr_t kParamLookup = 0x32DEE7;  // PTDE 0x00E730C7: mov rcx,[rcx+370h] (rcx = rdi = the character)
+constexpr uintptr_t kParamFlagCall = 0x32DEF7;  // call 0x3E2940 (rcx = the piece + 0x10)
+constexpr uintptr_t kParamSkip = 0x32DF0E;      // PTDE 0x00E730FB: the lookup skipped
+constexpr uintptr_t kChrFloorPiece = 0x370;     // PTDE 0x29C
+
+// The piece's flag can be read the way 0x3E2940 reads it.
+static bool piece_readable(uintptr_t piece, uintptr_t* table_out) {
+    uintptr_t table = 0, data = 0;
+    int16_t index = -1;
+    int32_t count = 0, first = 0, off = 0, inner = 0;
+    uint8_t flag = 0;
+    *table_out = 0;
+    if (!read_ptr(piece + 0x10, &table)) return false;
+    *table_out = table;
+    return read(piece + 0x18, &index) && index >= 0 && table >= 0x10000 && read(table + 0x218, &count) &&
+           index < count && read(table + 0x21C, &first) && read_ptr(table + 0x48, &data) && data >= 0x10000 &&
+           read(data + (static_cast<intptr_t>(first) + index) * 4 + 0xC, &off) && off != 0 &&
+           read(data + off + 0x5C, &inner) && inner != 0 && read8(data + off + inner + 0x27, &flag);
+}
+
+static void hk_param_row(Regs& r) {
+    const uintptr_t player = r.rdi;
+    uintptr_t piece = 0, table = 0;
+    read_ptr(r.rcx + kChrFloorPiece, &piece);
+    r.rcx = piece;
+    if (!piece) {
+        jump_rva(r, kParamSkip);  // the game's own skip (test rcx,rcx ; je)
+        return;
+    }
+    static uintptr_t bad_obj = 0, bad_table = 0;
+    uintptr_t now_table = 0;
+    read_ptr(piece + 0x10, &now_table);
+    if (piece == bad_obj && now_table == bad_table) {  // the same dangling floor: skip without touching it
+        jump_rva(r, kParamSkip);
+        return;
+    }
+    if (piece_readable(piece, &table)) {
+        r.rcx = piece + 0x10;  // add rcx,10h
+        jump_rva(r, kParamFlagCall);
+        return;
+    }
+    bad_obj = piece;
+    bad_table = table;
+    const bool ours = player == game::player();
+    uintptr_t floor = 0;
+    if (!ours && player && read_ptr(player + kChrFloorPiece, &floor) && floor == piece) {
+        *ptr<uintptr_t>(player + kChrFloorPiece) = 0;
+    }
+    static int logged = 0;
+    if (logged < 12) {
+        ++logged;
+        int16_t index = -1;
+        read(piece + 0x18, &index);
+        LOG_INFO("[coop] Player param row skipped (struct %llX index %d table %llX, %s character %llX%s)",
+                 static_cast<unsigned long long>(piece), index, static_cast<unsigned long long>(table),
+                 ours ? "our" : "another player's", static_cast<unsigned long long>(player),
+                 ours ? "" : ": its dangling floor is cleared");
+    }
+    jump_rva(r, kParamSkip);
+}
+
+bool install_param_guard() {
+    // mov rcx,[rcx+370h] ; test rcx,rcx ; je 0x32DF0E ; add rcx,10h
+    static const uint8_t k[16] = {0x48, 0x8B, 0x89, 0x70, 0x03, 0x00, 0x00, 0x48,
+                                  0x85, 0xC9, 0x74, 0x1B, 0x48, 0x83, 0xC1, 0x10};
+    return mid_hook(kParamLookup, k, sizeof(k), &hk_param_row);
+}
 
 // ---------------------------------------------------------------- a kill by a player the session does not list
 // Our character killed by another player (0xD5BDE0): the game finds the killer's character (0xE3DA00), its session
@@ -2864,7 +2936,10 @@ static void reset_tick() {
 
 bool install() {
     int failed = 0;
-    LOG_INFO("[coop] Remastered: the player param row guard is not ported (its site is in Arxan obfuscated code)");
+    if (!install_param_guard()) {
+        ++failed;
+        LOG_ERROR("[coop] Player param lookup guard did not match this build: %s", last_error());
+    }
     if (!install_kill_record_guard()) {
         ++failed;
         LOG_ERROR("[coop] The guard of a kill by an unlisted player (0x4C99CE) did not match this build: %s",

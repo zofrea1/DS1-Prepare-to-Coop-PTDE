@@ -1,7 +1,8 @@
 """Paints the Death Knell's item icon: an old iron bell on a frayed cord with a tail of barred feathers, in the manner of
 the game's own goods icons (80 x 90, a soft shadow at the lower right). Painted at 4x and scaled down.
 
-usage: paint_death_knell.py <out.png> [preview.png]   (the shipped art is assets/DeathKnell.png)
+usage: paint_death_knell.py [--scale 2] <out.png> [preview.png]   (the shipped art is assets/DeathKnell.png)
+--scale 2 makes Remastered's 160 x 180 icon (assets/DeathKnell-2x.png, tools/build_icons_dsr.py) from the same painting.
 Then run build_icons.py and rebuild. Needs numpy, scipy and Pillow.
 """
 # SPDX-License-Identifier: GPL-3.0-or-later
@@ -14,6 +15,11 @@ from scipy.ndimage import gaussian_filter, zoom
 
 S = 4
 W, H = 80 * S, 90 * S
+K = 1  # the icon's size: 80 x 90 times K (Remastered's icons are twice PTDE's)
+if '--scale' in sys.argv:
+    i = sys.argv.index('--scale')
+    K = int(sys.argv[i + 1])
+    del sys.argv[i:i + 2]
 rng = np.random.default_rng(1431)
 
 
@@ -269,13 +275,13 @@ canvas = over(canvas, np.asarray(ro2.filter(ImageFilter.GaussianBlur(0.5))).asty
 # ---------------------------------------------------------------- the whole: a little contrast, then down to 80 x 90
 out = (np.clip(canvas, 0, 1) * 255).astype(np.uint8)
 big = Image.fromarray(out, 'RGBA')
-small = big.resize((80, 90), Image.LANCZOS)
+small = big.resize((80 * K, 90 * K), Image.LANCZOS)
 # the game's icons are crisp: a light unsharp mask on the colour
-rgb = small.convert('RGB').filter(ImageFilter.UnsharpMask(radius=1.2, percent=70, threshold=2))
+rgb = small.convert('RGB').filter(ImageFilter.UnsharpMask(radius=1.2 * K, percent=70, threshold=2))
 small = Image.merge('RGBA', (*rgb.split(), small.split()[3]))
 small.save(sys.argv[1])
 if len(sys.argv) > 2:
-    prev = Image.new('RGBA', (80 * 2 + 30, 90), (30, 28, 26, 255))
+    prev = Image.new('RGBA', (80 * K * 2 + 30, 90 * K), (30, 28, 26, 255))
     prev.alpha_composite(small, (5, 0))
     prev = prev.resize((prev.width * 4, prev.height * 4), Image.NEAREST)
     big2 = Image.new('RGBA', big.size, (30, 28, 26, 255))

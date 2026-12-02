@@ -6300,6 +6300,13 @@ uint32_t chr_of_handle(uint32_t handle) {
         }
     }
     const uint32_t index = (handle >> 14) & 0x3F, slot = handle & 0x3FFF;
+    // The game's own bound on the table (inline at 0xE0CED5, 0xE0CF74, 0xC0EC93): index < [[WorldChrMan+0x10]+0xC] + 2.
+    // A stale or foreign handle past it has no character here (it used to read past the tables).
+    uint32_t sets = 0, set_count = 0;
+    if (!read32(wcm + 0x10, &sets) || !sets || !read32(sets + 0xC, &set_count) ||
+        static_cast<int32_t>(index) >= static_cast<int32_t>(set_count) + 2) {
+        return 0;
+    }
     if (!read32(wcm + 0x240 + index * 4, &table) || !table || !read32(table, &count) || slot >= count ||
         !read32(table + 4, &entries) || !read32(entries + slot * 0x20, &chr)) {
         return 0;

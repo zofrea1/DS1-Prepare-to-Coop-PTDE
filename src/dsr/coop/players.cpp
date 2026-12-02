@@ -303,6 +303,14 @@ bool install_early(int max_players) {
         LOG_INFO("[coop] More players: MaxPlayers %d is held at %d on Remastered (GameDataMan's inline bytes hold "
                  "eight players)", g_asked, kWideMax);
     }
+    // Every player needs a party entry (the party's own bookkeeping, the floating bars): more than the game's six
+    // only with the list widened (partylist.cpp, D5).
+    if (g_max > kGameMax && (!partylist::widened() || partylist::entries() < g_max)) {
+        LOG_INFO("[coop] More players: MaxPlayers %d is held at %d (%d waits for the party list)", g_asked, kGameMax,
+                 g_max);
+        g_max = kGameMax;
+        g_remote = kGameRemote;
+    }
     if (g_max == kGameMax) return true;
     const int failed = install_all();
     if (failed != 0) {

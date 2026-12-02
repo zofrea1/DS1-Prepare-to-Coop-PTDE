@@ -194,7 +194,139 @@ void* hk_server_address(void* /*login*/, void* out) {
     return out;
 }
 
+// ------------------------------------------------------------------ 5. no login at boot (D64)
+// The boot flow is a step machine (constructor 0x801990) that runs table[step](flow) from a table at 0x1C8B080, filled
+// by a static initializer (0x371B0) during the CRT's start-up. Step 45 (0x803D80) decides whether to log in: with
+// the launch setting (network options +0x3F) at Start Offline it calls 0x2CB0C0(0) (GameMan+0xB7D, the game's
+// online flag, read through 0x2CB0E0 by ~40 sites: the title menu, item use, talk, the session's event handler
+// 0x50E472, the Lua environment ...), clears byte +0xA of [0x1C8A9A0] and goes to step 0x3B; otherwise it goes to the
+// login (0x2E). The login's failure paths (0x8046C0, 0x80482E, 0x8048E4: the dialog's Cancel) make the same three
+// writes, so the game the co-op has always run in after Cancel is this offline state. Here the launch setting is put
+// at Start Offline before the game's step 45 runs, as the FPS Unlock's StartOffline does: the game takes its own
+// offline path, with no login task and nothing sent. (Making the three writes with the setting left at Start Online
+// shows "Game will start in offline mode." at the title.) The setting lives in the co-op's own save (.ptc), and the
+// Network settings menu shows it.
+// The offline path then shows "Game will start in offline mode." (step 0x3F, 0x804C60: message 0xC545, one button;
+// step 0x40 waits for the title menu (0x681EA0) and the dialog, then sets flow+0xC0 = 1 and goes to the title, 0xA).
+// PTDE shows nothing: step 0x3F is replaced by step 0x40's outcome without the dialog.
+// The login's success path (0x8049A0: 1, 1, 0x3B) answered locally was tried (2026-12-01) and rejected: the game
+// then finds it has no server connection once in the world ("The connection to the DARK SOULS: REMASTERED game
+// server was lost. Returning to Title Menu.").
+constexpr uintptr_t kLaunchStepSlot = 0x1C8B1E8;  // table entry 45
+constexpr uintptr_t kLaunchStep = 0x803D80;
+constexpr uintptr_t kSetOnline = 0x2CB0C0;
+constexpr uintptr_t kNetworkOptions = 0x755D40;  // [[GameDataMan 0x1C8A530]+0x58]
+constexpr size_t kLaunchSetting = 0x3F;          // 1 Start Online, 0 Start Offline
+// push rbx ; sub rsp,20h ; mov rbx,rcx ; call 0x755D40 ; cmp byte ptr [rax+3Fh],0 ; jne +1F ; xor ecx,ecx ;
+// call 0x2CB0C0 ; mov rax,[rip -> 0x1C8A9A0] ; mov byte ptr [rax+0Ah],0 ; mov dword ptr [rbx+10h],3Bh
+const uint8_t kLaunchStepCode[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0xE8, 0xB2, 0x1F, 0xF5,
+                                   0xFF, 0x80, 0x78, 0x3F, 0x00, 0x75, 0x1F, 0x33, 0xC9, 0xE8, 0x25, 0x73, 0xAC,
+                                   0xFF, 0x48, 0x8B, 0x05, 0xFE, 0x6B, 0x48, 0x01, 0xC6, 0x40, 0x0A, 0x00, 0xC7,
+                                   0x43, 0x10, 0x3B, 0x00, 0x00, 0x00};
+constexpr uintptr_t kNoticeStepSlot = 0x1C8B278;  // table entry 0x3F
+constexpr uintptr_t kNoticeStep = 0x804C60;
+constexpr uintptr_t kNoticeWait = 0x804CC9;       // step 0x40: call 0x681EA0 (the title menu is free)
+constexpr uintptr_t kMenuFree = 0x681EA0;
+constexpr uintptr_t kNoticeClosed = 0x804CF6;     // step 0x40: mov dword [rbx+0C0h],1 ; mov dword [rbx+10h],0Ah
+constexpr uintptr_t kSetTip = 0x692A50;           // step 0x3F's first call, with 0
+// step 0x3F: push rbx ; sub rsp,50h ; mov rbx,rcx ; mov dword [rsp+60h],0 ; lea rcx,[rsp+60h] ; call 0x692A50 ;
+// lea rcx,[rsp+20h] ; call 0x686BC0 ; xor r9d,r9d ; lea rcx,[rsp+20h] ; mov edx,0C545h ; lea r8d,[r9+1] ;
+// call 0x686C20 ; lea rcx,[rsp+20h] ; call 0x686F30 ; mov dword [rbx+10h],40h ; add rsp,50h ; pop rbx ; ret
+const uint8_t kNoticeStepCode[] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0xD9, 0xC7, 0x44, 0x24, 0x60, 0x00, 0x00, 0x00, 0x00, 0x48,
+    0x8D, 0x4C, 0x24, 0x60, 0xE8, 0xD5, 0xDD, 0xE8, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0xE8, 0x3B, 0x1F, 0xE8,
+    0xFF, 0x45, 0x33, 0xC9, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0xBA, 0x45, 0xC5, 0x00, 0x00, 0x45, 0x8D, 0x41, 0x01,
+    0xE8, 0x85, 0x1F, 0xE8, 0xFF, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0xE8, 0x8B, 0x22, 0xE8, 0xFF, 0xC7, 0x43, 0x10,
+    0x40, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x50, 0x5B, 0xC3};
+const uint8_t kNoticeWaitCode[] = {0xE8, 0xD2, 0xD1, 0xE7, 0xFF, 0x84, 0xC0};  // call 0x681EA0 ; test al,al
+const uint8_t kNoticeClosedCode[] = {0xC7, 0x83, 0xC0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                                     0xC7, 0x43, 0x10, 0x0A, 0x00, 0x00, 0x00};
+// mov rax,[rip -> GameMan 0x1C74E08] ; mov byte ptr [rax+0B7Dh],cl ; ret
+const uint8_t kSetOnlineCode[] = {0x48, 0x8B, 0x05, 0x41, 0x9D, 0x9A, 0x01, 0x88, 0x88, 0x7D, 0x0B, 0x00, 0x00, 0xC3};
+// mov rax,[rip -> GameDataMan 0x1C8A530] ; mov rax,[rax+58h] ; ret
+const uint8_t kNetworkOptionsCode[] = {0x48, 0x8B, 0x05, 0xE9, 0x47, 0x53, 0x01, 0x48, 0x8B, 0x40, 0x58, 0xC3};
+
+std::atomic<int> g_launch_answered{0};
+
+uint64_t hk_launch_step(void* flow) {
+    uint8_t* options = reinterpret_cast<uint8_t* (*)()>(image() + kNetworkOptions)();
+    const uint8_t was = options ? options[kLaunchSetting] : 0;
+    if (options) options[kLaunchSetting] = 0;
+    const uint64_t r = reinterpret_cast<uint64_t (*)(void*)>(image() + kLaunchStep)(flow);
+    if (g_launch_answered.exchange(1) == 0) {
+        startlog::info("[coop] FromSoftware server cut-off: the game starts offline without trying its login (launch "
+                       "setting %s -> Start Offline; no dialog, nothing sent)", was ? "Start Online" : "Start Offline");
+    }
+    return r;
+}
+
+std::atomic<int> g_notice_skipped{0};
+
+uint64_t hk_notice_step(void* flow) {
+    int zero = 0;
+    reinterpret_cast<void (*)(int*)>(image() + kSetTip)(&zero);
+    if (!reinterpret_cast<bool (*)()>(image() + kMenuFree)()) return 0;  // step 0x40's wait: again next update
+    auto* f = static_cast<uint8_t*>(flow);
+    *reinterpret_cast<int*>(f + 0xC0) = 1;
+    *reinterpret_cast<int*>(f + 0x10) = 0xA;
+    if (g_notice_skipped.exchange(1) == 0) {
+        startlog::info("[coop] FromSoftware server cut-off: \"Game will start in offline mode.\" not shown");
+    }
+    return 0;
+}
+
+bool swap_entry(uintptr_t slot_rva, void* expected, void* replacement) {
+    auto** slot = reinterpret_cast<void**>(image() + slot_rva);
+    if (*reinterpret_cast<void* volatile*>(slot) != expected) return false;
+    DWORD old = 0, ignored = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slot), replacement);
+    VirtualProtect(slot, sizeof(void*), old, &ignored);
+    return true;
+}
+
+DWORD WINAPI launch_step_thread(void*) {
+    auto** slot = reinterpret_cast<void**>(image() + kLaunchStepSlot);
+    void* const step = reinterpret_cast<void*>(image() + kLaunchStep);
+    // The table is filled by a static initializer during the CRT's start-up, before the window exists; step 45 runs
+    // only after the title screen's button. Wait for the entry, then swap it.
+    for (int i = 0; i < 6000 && *reinterpret_cast<void* volatile*>(slot) != step; ++i) Sleep(10);
+    if (*reinterpret_cast<void* volatile*>(slot) != step) {
+        startlog::error("[coop] FromSoftware server cut-off: the boot flow's login step was not found (table entry "
+                        "%p): the game will show its login dialog (the login itself stays blocked)", *slot);
+        return 0;
+    }
+    if (!bytes_match(kLaunchStep, kLaunchStepCode, sizeof(kLaunchStepCode)) ||
+        !bytes_match(kSetOnline, kSetOnlineCode, sizeof(kSetOnlineCode)) ||
+        !bytes_match(kNetworkOptions, kNetworkOptionsCode, sizeof(kNetworkOptionsCode))) {
+        startlog::error("[coop] FromSoftware server cut-off: the boot flow's login step is not the expected code: the "
+                        "game will show its login dialog (the login itself stays blocked)");
+        return 0;
+    }
+    if (!swap_entry(kLaunchStepSlot, step, reinterpret_cast<void*>(&hk_launch_step))) {
+        startlog::error("[coop] FromSoftware server cut-off: the boot flow's table could not be written (%s)",
+                        last_error());
+        return 0;
+    }
+    startlog::info("[coop] FromSoftware server cut-off: no login at start-up (boot step 45, 0x803D80, goes offline "
+                   "here)");
+    if (!bytes_match(kNoticeStep, kNoticeStepCode, sizeof(kNoticeStepCode)) ||
+        !bytes_match(kNoticeWait, kNoticeWaitCode, sizeof(kNoticeWaitCode)) ||
+        !bytes_match(kNoticeClosed, kNoticeClosedCode, sizeof(kNoticeClosedCode)) ||
+        !swap_entry(kNoticeStepSlot, reinterpret_cast<void*>(image() + kNoticeStep),
+                    reinterpret_cast<void*>(&hk_notice_step))) {
+        startlog::error("[coop] FromSoftware server cut-off: the offline notice's step (0x804C60) is not the expected "
+                        "one: \"Game will start in offline mode.\" will show");
+        return 0;
+    }
+    return 0;
+}
+
 }  // namespace
+
+void install_launch_step() {
+    if (HANDLE t = CreateThread(nullptr, 0, &launch_step_thread, nullptr, 0, nullptr)) CloseHandle(t);
+}
 
 bool install_before_neuter(uint32_t app_id) {
     g_why = "";

@@ -54,3 +54,4 @@ src\dsr\coop\farenemies.cpp
 src\dsr\coop\stress.cpp
 src\dsr\coop\handout.cpp
 src\dsr\coop\aimsync.cpp
+src\dsr\coop\crossplay.cpp

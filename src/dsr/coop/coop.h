@@ -28,3 +28,10 @@ void coop_install_early(const CoopConfig& config);
 void coop_install(const CoopConfig& config);
 // True while seamless co-op is switched on (settings), for other modules.
 bool coop_enabled();
+
+// Remastered (D33): what the game must not see of the controller and the keyboard while a co-op view of its own is
+// open (knell's): `fn` is asked on every one of the game's input reads, from whatever thread reads, and returns the
+// buttons and keys to hide or nullptr for none; it must be quick and must not block. The co-op reads the real state
+// itself. DsrInputMask: fps-unlock/src/dsr/extension.h. nullptr: nothing hidden.
+struct DsrInputMask;
+void coop_set_input_mask(const DsrInputMask* (*fn)());

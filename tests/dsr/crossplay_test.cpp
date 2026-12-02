@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+//
+// Offline test of the cross-play translation (src/dsr/coop/crossplay.cpp built with CROSSPLAY_OFFLINE): every
+// conversion of crossplay-design.md sections 3-4 against hand-made frames, both directions, and the generated tables.
+// Built and run by tests\dsr\build_crossplay_test.bat; exit code 0 when every check passes.
+#include "crossplay.h"
+
+#include <cstdio>
+#include <cstring>
+
+using namespace coop::crossplay;
+
+namespace {
+
+int g_failed = 0;
+int g_passed = 0;
+
+void check(bool ok, const char* what) {
+    std::printf("%s  %s\n", ok ? "PASS" : "FAIL", what);
+    ok ? ++g_passed : ++g_failed;
+}
+
+Frame frame(uint32_t type, size_t size, uint8_t fill_from = 1) {
+    Frame f;
+    f.type = type;
+    f.data.resize(size);
+    for (size_t i = 0; i < size; ++i) f.data[i] = static_cast<uint8_t>(fill_from + i);
+    return f;
+}
+uint32_t u32(const Frame& f, size_t at) {
+    uint32_t v = 0;
+    std::memcpy(&v, f.data.data() + at, 4);
+    return v;
+}
+uint16_t u16(const Frame& f, size_t at) {
+    uint16_t v = 0;
+    std::memcpy(&v, f.data.data() + at, 2);
+    return v;
+}
+void put32(Frame& f, size_t at, uint32_t v) { std::memcpy(f.data.data() + at, &v, 4); }
+void put16(Frame& f, size_t at, uint16_t v) { std::memcpy(f.data.data() + at, &v, 2); }
+
+// A world with m13_00 (block 3) and m10_01 (block 1) loaded.
+World world_with_catacombs() {
+    World w;
+    w.map_of_block = [](int block) -> uint32_t {
+        if (block == 1) return 0x0A010000u;
+        if (block == 3) return 0x0D000000u;
+        return 0;
+    };
+    return w;
+}
+
+struct Run {
+    Translator t{world_with_catacombs()};
+    Peer peer;
+    Local local;
+    Verdict to_dsr(const Frame& in, Out& out, const char** why = nullptr) {
+        const char* w = nullptr;
+        Verdict v = t.to_dsr(in, peer, local, out, &w);
+        if (why) *why = w;
+        return v;
+    }
+    Verdict to_ptde(const Frame& in, Out& out, const char** why = nullptr) {
+        const char* w = nullptr;
+        Verdict v = t.to_ptde(in, peer, local, out, &w);
+        if (why) *why = w;
+        return v;
+    }
+};
+
+void test_type1() {
+    Run r;
+    r.peer.gait = 2;
+    for (size_t size : {size_t(0x1C), size_t(0x24)}) {
+        Frame p = frame(1, size);
+        Out o;
+        check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x28,
+              "type 1 PTDE -> Remastered is 0x28");
+        const Frame& d = o.frames[0];
+        check(std::memcmp(d.data.data(), p.data.data(), 0x18) == 0, "type 1 position, anims, HP copied");
+        check(d.data[0x18] == 2 && d.data[0x19] == (size == 0x24 ? 1 : 0), "type 1 gait from kGait, lock flag");
+        check(std::memcmp(d.data.data() + 0x1C, p.data.data() + 0x18, size - 0x18) == 0, "type 1 facing / lock-on moved");
+        Out back;
+        check(r.to_ptde(d, back) == Verdict::Ok && back.frames.size() == 1 && back.frames[0].data == p.data,
+              "type 1 round trip");
+    }
+    Out o;
+    check(r.to_dsr(frame(1, 0x20), o) == Verdict::Drop, "type 1 odd size dropped");
+}
+
+void test_type6_10() {
+    Run r;
+    r.peer.pgd111 = 7;
+    r.local.pgd11a = 9;
+    r.local.pgd11c = 0x11223344;
+    Frame p = frame(6, 0x110);
+    // A 21-character name and its NUL.
+    for (int i = 0; i < 22; ++i) put16(p, 0x54 + i * 2, i < 21 ? static_cast<uint16_t>('A' + i) : 0);
+    Out o;
+    check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x120, "type 6 -> 0x120");
+    const Frame& d = o.frames[0];
+    check(d.data[0x50] == 7 && d.data[0x51] == 9 && d.data[0x52] == p.data[0x50] && u32(d, 0x54) == 0x11223344,
+          "type 6 Remastered-only fields from the peer, else ours (D38)");
+    check(u16(d, 0x60) == 'A' && u16(d, 0x60 + 20 * 2) == 'A' + 20 && u16(d, 0x60 + 21 * 2) == 0, "type 6 name moved");
+    check(std::memcmp(d.data.data() + 0x90, p.data.data() + 0x80, 0x90) == 0, "type 6 face block moved");
+    Out back;
+    check(r.to_ptde(d, back) == Verdict::Ok && back.frames[0].data.size() == 0x110, "type 6 -> 0x110");
+    Frame expect = p;
+    std::memset(expect.data.data() + 0x51, 0, 3);  // PTDE's padding after the summon type
+    back.frames[0].data[0x51] = back.frames[0].data[0x52] = back.frames[0].data[0x53] = 0;
+    check(back.frames[0].data == expect.data, "type 6 round trip");
+
+    Frame e = frame(10, 0x70);
+    std::memset(e.data.data() + 0x58, 0, 4);
+    Out o10, b10;
+    check(r.to_dsr(e, o10) == Verdict::Ok && o10.frames[0].data.size() == 0x6C, "type 10 -> 0x6C");
+    check(u32(o10.frames[0], 0x58) == u32(e, 0x5C), "type 10 tail moved by 4");
+    check(r.to_ptde(o10.frames[0], b10) == Verdict::Ok && b10.frames[0].data == e.data, "type 10 round trip");
+}
+
+void test_type34_76_35() {
+    Run r;
+    r.peer.number = 3;
+    r.local.number = 2;
+    // Character in m13_00 (block 3), place 5: Remastered inserted one enemy at 4, so place 6 there.
+    Frame p = frame(34, 12);
+    put32(p, 0, (3u << 11) | 5u);
+    put32(p, 4, 7000);
+    put32(p, 8, 1234);
+    Out o;
+    check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].type == 34 &&
+              o.frames[0].data.size() == 8, "type 34 -> 8 bytes");
+    uint64_t v = 0;
+    std::memcpy(&v, o.frames[0].data.data(), 8);
+    check((v & 0xFFFF) == ((3u << 11) | 6u) && ((v >> 16) & 1) == 0 && ((v >> 17) & 0x1FFFF) == 7000 && (v >> 34) == 1234,
+          "type 34 repacked, place remapped 5 -> 6 in m13_00");
+    Out b;
+    check(r.to_ptde(o.frames[0], b) == Verdict::Ok && b.frames[0].data == p.data, "type 34 round trip");
+
+    // The sender's own player (flag 1, its number) -> 76; another player's -> drop.
+    Frame own = frame(34, 12);
+    put32(own, 0, 0x10000u | 3u);
+    put32(own, 4, 100);
+    put32(own, 8, 50);
+    Out o76;
+    check(r.to_dsr(own, o76) == Verdict::Ok && o76.frames.size() == 1 && o76.frames[0].type == 76 &&
+              u32(o76.frames[0], 0) == 100 && u32(o76.frames[0], 4) == 50, "type 34 flag 1 (sender's own) -> 76");
+    put32(own, 0, 0x10000u | 4u);
+    Out od;
+    check(r.to_dsr(own, od) == Verdict::Drop, "type 34 flag 1 for another player dropped");
+    Frame d76 = frame(76, 8);
+    put32(d76, 0, 100);
+    put32(d76, 4, 50);
+    Out p34;
+    check(r.to_ptde(d76, p34) == Verdict::Ok && p34.frames[0].type == 34 && u32(p34.frames[0], 0) == (0x10000u | 2u) &&
+              u32(p34.frames[0], 4) == 100, "type 76 -> 34 with our number");
+    put32(d76, 0, 7502);  // Remastered-only SpEffect
+    Out p34b;
+    check(r.to_ptde(d76, p34b) == Verdict::Drop, "Remastered-only SpEffect dropped toward PTDE");
+
+    Frame p35 = frame(35, 4);
+    r.local.aim[1] = 1.5f;
+    Out o35, b35;
+    check(r.to_dsr(p35, o35) == Verdict::Ok && o35.frames[0].data.size() == 0x10, "type 35 -> 0x10");
+    check(r.to_ptde(o35.frames[0], b35) == Verdict::Ok && b35.frames[0].data == p35.data, "type 35 round trip");
+}
+
+void test_type47() {
+    Run r;
+    auto ev = [](uint32_t event, uint16_t pc) {
+        Frame f = frame(47, 0x1C, 0);
+        put16(f, 0, 0);
+        put16(f, 2, 2);
+        put32(f, 4, 0xC);
+        put32(f, 8, event);
+        put32(f, 0x10, 10001);
+        put16(f, 0x18, pc);
+        return f;
+    };
+    Out o;
+    check(r.to_dsr(ev(11005030, 8), o) == Verdict::Ok && u16(o.frames[0], 0x18) == 9,
+          "type 47 PC of 11005030: PTDE 8 -> Remastered 9 (inserted Multiplayer Count)");
+    Out b;
+    check(r.to_ptde(ev(11005030, 8), b) == Verdict::Ok && u16(b.frames[0], 0x18) == 8,
+          "type 47 inserted Remastered instruction 8 -> PTDE 8 (the next one PTDE runs)");
+    Out d1, d2, d3, p1;
+    check(r.to_dsr(ev(11005033, 3), d1) == Verdict::Drop, "type 47 reordered event dropped");
+    check(r.to_dsr(ev(50, 3), d2) == Verdict::Drop, "type 47 event 50 dropped (no map id)");
+    check(r.to_ptde(ev(11005029, 3), d3) == Verdict::Drop, "type 47 Remastered-only event dropped");
+    check(r.to_dsr(ev(11000000, 4), p1) == Verdict::Ok && u16(p1.frames[0], 0x18) == 4, "type 47 same event passes");
+}
+
+void test_type15() {
+    Run r;
+    // " JBO" with m13_00 (346 objects, object 2 inserted in Remastered) and "CHR " with m13_00 (116 places).
+    auto bits = [](uint32_t count, std::initializer_list<int> set) {
+        std::vector<uint8_t> b((count + 7) / 8, 0);
+        for (int i : set) b[i / 8] |= static_cast<uint8_t>(1 << (i % 8));
+        return b;
+    };
+    auto block = [&](uint64_t magic, uint32_t map, uint32_t count, std::initializer_list<int> set) {
+        std::vector<uint8_t> v(8);
+        std::memcpy(v.data(), &magic, 8);
+        std::vector<uint8_t> b = bits(count, set);
+        uint32_t hdr[3] = {map, static_cast<uint32_t>(12 + b.size()), count};
+        v.insert(v.end(), reinterpret_cast<uint8_t*>(hdr), reinterpret_cast<uint8_t*>(hdr) + 12);
+        v.insert(v.end(), b.begin(), b.end());
+        uint32_t end[3] = {0xFFFFFFFFu, 0, 0};
+        v.insert(v.end(), reinterpret_cast<uint8_t*>(end), reinterpret_cast<uint8_t*>(end) + 12);
+        return v;
+    };
+    std::vector<uint8_t> jbo = block(0x100512004F424A20ull, 0x0D000000u, 346, {0, 1, 2, 345});
+    std::vector<uint8_t> chr = block(0x1008030043485220ull, 0x0D000000u, 116, {3, 4, 115});
+    Frame f;
+    f.type = 15;
+    uint32_t n1 = static_cast<uint32_t>(jbo.size()), n2 = static_cast<uint32_t>(chr.size());
+    f.data.insert(f.data.end(), reinterpret_cast<uint8_t*>(&n1), reinterpret_cast<uint8_t*>(&n1) + 4);
+    f.data.insert(f.data.end(), jbo.begin(), jbo.end());
+    f.data.insert(f.data.end(), reinterpret_cast<uint8_t*>(&n2), reinterpret_cast<uint8_t*>(&n2) + 4);
+    f.data.insert(f.data.end(), chr.begin(), chr.end());
+    Out o;
+    check(r.to_dsr(f, o) == Verdict::Ok && o.frames.size() == 1, "type 15 parsed");
+    const Frame& d = o.frames[0];
+    const uint32_t m1 = u32(d, 0);
+    check(u32(d, 4 + 8 + 8) == 347, "type 15 m13_00 objects 346 -> 347");
+    auto bit = [&](size_t bits_at, int i) { return (d.data[bits_at + i / 8] >> (i % 8)) & 1; };
+    const size_t ob = 4 + 8 + 12;
+    check(bit(ob, 0) && bit(ob, 1) && !bit(ob, 2) && bit(ob, 3) && bit(ob, 346), "type 15 object bits moved past 2");
+    const size_t cb = 4 + m1 + 4 + 8 + 12;
+    check(u32(d, 4 + m1 + 4 + 8 + 8) == 117 && bit(cb, 3) && !bit(cb, 4) && bit(cb, 5) && bit(cb, 116),
+          "type 15 m13_00 places 116 -> 117, bits moved past 4");
+    Out b;
+    check(r.to_ptde(d, b) == Verdict::Ok && b.frames[0].data == f.data, "type 15 round trip");
+    Frame bad = f;
+    bad.data.pop_back();
+    Out ob2;
+    check(r.to_dsr(bad, ob2) == Verdict::Drop, "type 15 truncated dropped");
+}
+
+void test_type40_41() {
+    Run r;
+    Frame f = frame(40, 8 + 3 * 2, 0);
+    put16(f, 0, 0);
+    put16(f, 2, 3);
+    put32(f, 4, 0x10000000u);  // m16_00: object 64 inserted in Remastered
+    put16(f, 8, 10);
+    put16(f, 10, 64);
+    put16(f, 12, 124);
+    Out o;
+    check(r.to_dsr(f, o) == Verdict::Ok && u16(o.frames[0], 8) == 10 && u16(o.frames[0], 10) == 65 &&
+              u16(o.frames[0], 12) == 125, "type 40 m16_00 indices remapped");
+    Frame d = frame(40, 8 + 2 * 2, 0);
+    put16(d, 2, 2);
+    put32(d, 4, 0x10000000u);
+    put16(d, 8, 64);  // Remastered-only object
+    put16(d, 10, 65);
+    Out b;
+    check(r.to_ptde(d, b) == Verdict::Ok && u16(b.frames[0], 2) == 1 && u16(b.frames[0], 8) == 64 &&
+              b.frames[0].data.size() == 10, "type 40 Remastered-only object left out toward PTDE");
+    Frame a = frame(41, 8 + 8, 0);
+    put16(a, 2, 1);
+    put32(a, 4, 0x10000000u);
+    put32(a, 8, 0x80000000u | (25u << 12) | 70u);
+    put32(a, 12, 1234);
+    Out o41;
+    check(r.to_dsr(a, o41) == Verdict::Ok && u32(o41.frames[0], 8) == (0x80000000u | (25u << 12) | 71u) &&
+              u32(o41.frames[0], 12) == 1234, "type 41 index remapped, time and state kept");
+}
+
+void test_type42() {
+    Run r;
+    Frame e = frame(42, 4 + 0x90, 0);
+    put16(e, 0, 1);
+    put16(e, 2, 4);
+    put32(e, 4, 0x51);         // handle (kind 1)
+    put32(e, 4 + 0x2C, 2);     // two items
+    put32(e, 4 + 0x30, 0x40000123);
+    Out o;
+    check(r.to_dsr(e, o) == Verdict::Ok && o.frames[0].data.size() == 4 + 0x9C, "type 42/4 entry 0x90 -> 0x9C");
+    Out b;
+    check(r.to_ptde(o.frames[0], b) == Verdict::Ok && b.frames[0].data == e.data, "type 42/4 round trip");
+    // Our Remastered client asks the PTDE host (5), the host gives (6 with items) -> our game gets {handle}.
+    Frame ask = frame(42, 8, 0);
+    put16(ask, 0, 1);
+    put16(ask, 2, 5);
+    put32(ask, 4, 0x51);
+    Out oa;
+    check(r.to_ptde(ask, oa) == Verdict::Ok, "type 42/5 to the PTDE host passes");
+    Frame give = frame(42, 4 + 0x64, 0);
+    put16(give, 0, 1);
+    put16(give, 2, 6);
+    Out og;
+    check(r.to_dsr(give, og) == Verdict::Ok && og.frames[0].data.size() == 8 && u32(og.frames[0], 4) == 0x51,
+          "type 42/6 from a PTDE host -> {handle} of our pickup");
+    // Our Remastered host gives a PTDE client: {handle} -> the items of that entry.
+    Frame dgive = frame(42, 8, 0);
+    put16(dgive, 0, 1);
+    put16(dgive, 2, 6);
+    put32(dgive, 4, 0x51);
+    Out pg;
+    check(r.to_ptde(dgive, pg) == Verdict::Ok && pg.frames[0].data.size() == 4 + 0x64 && u32(pg.frames[0], 4) == 2 &&
+              u32(pg.frames[0], 8) == 0x40000123, "type 42/6 from our host -> the entry's items for PTDE");
+}
+
+void test_sp_list() {
+    Run r;
+    Frame f58 = frame(58, 8, 0);
+    put32(f58, 0, 3);
+    put32(f58, 4, 77);
+    Out o1;
+    check(r.to_ptde(f58, o1) == Verdict::Ok && o1.frames.empty(), "type 58 held until its 59s arrive");
+    Frame f59 = frame(59, 12, 0);
+    put32(f59, 0, (100u << 15) | 5);
+    put32(f59, 4, (7502u << 15) | 6);  // Remastered-only
+    put32(f59, 8, (200u << 15) | 7);
+    Out o2;
+    check(r.to_ptde(f59, o2) == Verdict::Ok && o2.frames.size() == 2 && o2.frames[0].type == 58 &&
+              u32(o2.frames[0], 0) == 2 && u32(o2.frames[0], 4) == 77 && o2.frames[1].data.size() == 8 &&
+              u32(o2.frames[1], 4) == ((200u << 15) | 7), "types 58/59: Remastered-only entry left out, count 2");
+}
+
+void test_misc() {
+    Run r;
+    r.peer.host = true;
+    Out o;
+    check(r.to_dsr(frame(5, 4), o) == Verdict::Ok && o.frames.size() == 2 && o.frames[1].type == 68 &&
+              o.frames[1].data.size() == 0x19, "type 5 from a PTDE host: an empty 68 follows");
+    Out o2;
+    check(r.to_dsr(frame(5, 4), o2) == Verdict::Ok && o2.frames.size() == 1, "type 68 only once");
+    Out q;
+    check(r.to_ptde(frame(75, 1), q) == Verdict::Ok && q.frames.empty() && q.replies.size() == 1 &&
+              q.replies[0].type == 74 && q.replies[0].data.size() == 8 && u32(q.replies[0], 0) == 0,
+          "type 75 to a PTDE member answered here with 74 {0}");
+    for (uint32_t t : {13u, 18u, 32u, 36u}) {
+        Out a, b;
+        check(r.to_dsr(frame(t, 4), a) == Verdict::Drop && r.to_ptde(frame(t, 4), b) == Verdict::Drop,
+              "types 13/18/32/36 dropped both ways");
+    }
+    for (uint32_t t : {60u, 64u, 66u, 69u, 73u}) {
+        Out a;
+        check(r.to_ptde(frame(t, 4), a) == Verdict::Drop, "Remastered-only type dropped toward PTDE");
+    }
+    Out p9;
+    check(r.to_dsr(frame(9, 4), p9) == Verdict::Ok && p9.frames[0].data == frame(9, 4).data, "type 9 passes");
+    // Type 3: entries in m13_00 (block 3); the place Remastered lacks... none in PTDE->DSR; DSR place 4 -> PTDE none.
+    Frame t3 = frame(3, 0x60, 0);
+    for (int i = 0; i < 8; ++i) put32(t3, i * 12, 0xFFFFFFFFu);
+    put32(t3, 0, (3u << 11) | 4u);
+    put32(t3, 12, (3u << 11) | 7u);
+    Out o3;
+    check(r.to_ptde(t3, o3) == Verdict::Ok && u32(o3.frames[0], 0) == 0xFFFFFFFFu && u32(o3.frames[0], 12) == ((3u << 11) | 6u),
+          "type 3: Remastered-only enemy entry blanked, place 7 -> 6");
+    // Types whose handles are not decoded: pass unless a remapped map is loaded (m13_00 is).
+    Out o53;
+    check(r.to_dsr(frame(53, 8), o53) == Verdict::Drop, "type 53 dropped while m13_00 (remapped) is loaded");
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
+    Out o53b;
+    check(plain.to_dsr(frame(53, 8), o53b) == Verdict::Ok, "type 53 passes in a map without remaps");
+    check(Translator::remap_index(0x0A010000u, 2, 73, true) == 74 && Translator::remap_index(0x0A010000u, 2, 72, true) == 72 &&
+              Translator::remap_index(0x0A010000u, 2, 73, false) == -1, "collision index m10_01");
+}
+
+}  // namespace
+
+int main() {
+    test_type1();
+    test_type6_10();
+    test_type34_76_35();
+    test_type47();
+    test_type15();
+    test_type40_41();
+    test_type42();
+    test_sp_list();
+    test_misc();
+    std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}

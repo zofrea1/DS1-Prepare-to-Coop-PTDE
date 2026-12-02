@@ -14,6 +14,21 @@ $fps = [regex]::Match((Get-Content -Raw 'fps-unlock\src\common\fpsu_version.h'),
 if (-not $coop -or -not $fps) { throw "could not read the versions (Prepare to Co-op '$coop', FPS Unlock '$fps')" }
 
 $template = (Get-Content -Raw 'PrepareToCoop.ini').Replace("`r`n", "`n").Replace('@COOP@', $coop).Replace('@FPS@', $fps)
+
+# Texts Remastered forces to differ (D53), each replaced exactly once.
+function Replace-Once([string]$text, [string]$old, [string]$new) {
+    $at = $text.IndexOf($old)
+    if ($at -lt 0 -or $text.IndexOf($old, $at + 1) -ge 0) { throw "PrepareToCoop.ini: expected once: $old" }
+    return $text.Replace($old, $new)
+}
+# D63: the co-op's save is DRAKS0005.ptc on Remastered: DRAKS0005.co2 there is Yui's Seamless Co-op's save.
+$template = Replace-Once $template "# The save file's extension while Prepare to Co-op is on (vanilla: sl2).`nSaveFileExtension = co2`n" (
+    "# The save file's extension while Prepare to Co-op is on (vanilla: sl2). On Remastered it is ptc,`n" +
+    "# not co2 as on Prepare to Die Edition: DRAKS0005.co2 is Yui's Seamless Co-op's save there.`n" +
+    "SaveFileExtension = ptc`n")
+$template = Replace-Once $template "#    character, copy Documents\NBGI\DarkSouls\DRAKS0005.sl2 to DRAKS0005.co2 first." (
+    "#    character, copy DRAKS0005.sl2 to DRAKS0005.ptc first, in`n" +
+    "#    Documents\NBGI\DARK SOULS REMASTERED\<your number>.")
 $fpsIni = (Get-Content -Raw 'fps-unlock\DSR-FPS-Unlock.ini').Replace("`r`n", "`n")
 
 $coopStart = [regex]::Match($template, '(?m)^\[PrepareToCoop\]')

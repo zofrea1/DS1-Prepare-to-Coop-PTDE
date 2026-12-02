@@ -112,7 +112,9 @@ uint32_t pending_send_bytes() { return field<uint32_t>(sess_man(), 0x188, 0); }
 
 bool own_world() { return field<uint8_t>(game_man(), kGmOwnWorld, 1) != 0; }
 int chr_type() { return field<int>(player(), kChrType, -1); }
-int map_id() { return -1; }  // PTDE PlayerIns+0x444: not found on Remastered yet
+// PTDE PlayerIns+0x444. Found in the running game (2026-12-01): the player's +0x5D0 held 0x12010000 in the Asylum and
+// 0x0E000000 after a warp to Blighttown (m14_00), nothing else in the first 0x1000 bytes did.
+int map_id() { return field<int>(player(), 0x5D0, -1); }
 
 bool position(Vec3* pos, float* angle) {
     const uintptr_t p = player();
@@ -171,7 +173,22 @@ bool is_remote_player(uintptr_t chr) {
     return false;
 }
 
-uint32_t anim_state(uintptr_t, int) { return 0xFFFFFFFF; }  // PTDE 0xE2C030: not found on Remastered yet
+// PTDE 0xE2C030 (edi = layer, [ChrCtrl+0x2C]); Remastered 0x3853C0(rcx = [ChrCtrl+0x48], edx = layer), ChrCtrl =
+// chr+0x68: the layer's anim (+0x30, stride 0x20) id in the low 16 bits, 0xFFF of 0x388D30 at 16, the 3-bit field at
+// +0x40 at 28, as PTDE packs it (found by rules2; called at 0x367494 / 0x3674A2 for the player-state sample).
+static uint32_t anim_state_call(uintptr_t ac, int layer) {
+    __try {
+        return reinterpret_cast<uint32_t (*)(uintptr_t, int)>(image() + 0x3853C0)(ac, layer);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0xFFFFFFFF;
+    }
+}
+
+uint32_t anim_state(uintptr_t chr, int layer) {
+    if (layer < 0 || layer > 1) return 0xFFFFFFFF;
+    const uintptr_t ac = field<uintptr_t>(field<uintptr_t>(chr, 0x68, 0), 0x48, 0);
+    return ac ? anim_state_call(ac, layer) : 0xFFFFFFFF;
+}
 uintptr_t manipulator(uintptr_t) { return 0; }               // PTDE ChrCtrl+0x54: not found on Remastered yet
 uintptr_t override_manipulator(uintptr_t) { return 0; }      // PTDE ChrCtrl+0x244: not found on Remastered yet
 

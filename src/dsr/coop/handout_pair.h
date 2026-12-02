@@ -34,6 +34,7 @@
 
 #include <intrin.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -46,26 +47,35 @@ struct Node {
     uint32_t value;  // low 16 bits: the enemy's net handle; high 16: the bid
 };
 
-// Remastered (x64): the fields that hold addresses are pointer-wide here. The offsets in the comments, the record's
-// layout and the heap's free slot (kHeapFreeSlot) are PTDE's (32-bit): verify them on Remastered before use.
-struct Member {         // the host's record of a member (0xE561C0)
-    uint32_t id;        // +0x00 the member's id in the session (-1: gone)
-    uintptr_t heap;     // +0x04 the list's heap: vt+0x34 frees a node (thiscall)
-    uintptr_t list_8;   // +0x08
-    uintptr_t list_c;   // +0x0C
+// Remastered (x64), read in the game's own code (the remove walk 0x354660 and the pair step 0x3546D0): a node is
+// {next +0, prev +8, value +0x10 (u16 handle, u16 bid)}; a record has its heap at +8 (PTDE +4; vt+0x68 frees a node,
+// PTDE vt+0x34), its sentinel at +0x10 (as PTDE) and a 64-bit count at +0x18 (PTDE 32-bit at +0x14). PTDE's +8/+0xC
+// have no twin before the sentinel. The rules are the same: B's bid 0 skips, B's bid higher or equal with A's count
+// not below B's removes A's entry (the counts compared unsigned, as both games' counts are never negative).
+struct Member {         // the host's record of a member (PTDE 0xE561C0)
+    uint32_t id;        // +0x00 the member's id in the session (not read here)
+    uintptr_t heap;     // +0x08 the list's heap: vt+0x68 frees a node (PTDE +0x04, vt+0x34)
     Node* head;         // +0x10 sentinel
-    int32_t count;      // +0x14
+    int64_t count;      // +0x18 (PTDE +0x14, 32-bit)
 };
+static_assert(sizeof(Node) == 0x18 && offsetof(Node, value) == 0x10, "Remastered's list node");
+static_assert(offsetof(Member, heap) == 8 && offsetof(Member, head) == 0x10 && offsetof(Member, count) == 0x18,
+              "Remastered's member record");
 // PTDE: sizeof(Node) == 12, sizeof(Member) == 0x18.
 
-struct MemberNode {  // the hand-out's member list (+0x174 its sentinel)
+struct MemberNode {  // the hand-out's member list (+0x2D8 its sentinel; PTDE +0x174)
     MemberNode* next;
     MemberNode* prev;
     Member* rec;
 };
 
-using HeapFreeFn = void (*)(uintptr_t heap, void* block);
-constexpr uintptr_t kHeapFreeSlot = 0x34 / 4 * sizeof(void*);  // PTDE vt+0x34 (slot 13)
+using HeapFreeFn = void (*)(uintptr_t heap, void* block);  // Remastered: rcx heap, rdx node
+constexpr uintptr_t kHeapFreeSlot = 0x68;  // slot 13 (PTDE vt+0x34); read at 0x3546A8 and 0x35477F
+
+// A's count not below B's: Remastered compares the 64-bit counts unsigned (jb at 0x35475A; PTDE signed, jl).
+inline bool count_not_below(const Member* a, const Member* b) {
+    return static_cast<uint64_t>(a->count) >= static_cast<uint64_t>(b->count);
+}
 
 inline void erase(Member* m, Node* n) {  // the game's list erase, as inlined in 0x46FF00 / 0x46FEB0
     if (n == m->head) return;
@@ -98,7 +108,7 @@ inline void settle_pair_plain(Member* a, Member* b) {
         if (y != b->head) {
             const int32_t bid_b = static_cast<int32_t>(y->value >> 16);
             if (bid_b > 0) {
-                if (bid_b > bid_a || (bid_b == bid_a && a->count >= b->count)) {
+                if (bid_b > bid_a || (bid_b == bid_a && count_not_below(a, b))) {
                     Node* const next = x->next;
                     erase(a, x);
                     x = next;
@@ -177,7 +187,7 @@ inline void settle_pair_indexed(Member* a, Member* b, const Index& ix) {
             const int32_t bid_a = static_cast<int32_t>(x->value >> 16);
             const int32_t bid_b = static_cast<int32_t>(y->value >> 16);
             if (bid_b > 0) {
-                if (bid_b > bid_a || (bid_b == bid_a && a->count >= b->count)) {
+                if (bid_b > bid_a || (bid_b == bid_a && count_not_below(a, b))) {
                     Node* const next = x->next;
                     erase(a, x);
                     x = next;

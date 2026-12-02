@@ -8,6 +8,7 @@
 #include "crossplay.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -926,6 +927,15 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
     const Local local = local_values();
     Frame in;
     if (!parse(frame, size, &in)) {
+        // Runtime check (D70): the game's kind-0 body is one [type][size][payload] frame (crossplay-design 2).
+        static int told = 0;
+        if (told < 3) {
+            ++told;
+            char hex[3 * 24 + 1] = {};
+            for (uint32_t i = 0; i < size && i < 24; ++i) std::snprintf(hex + i * 3, 4, "%02X ", frame[i]);
+            LOG_INFO("[coop] Cross-play: a game frame for %016llx is not [type][size][payload] (%u bytes): %s",
+                     static_cast<unsigned long long>(to), size, hex);
+        }
         note_drop(true, 0, "malformed game frame");
         return true;
     }

@@ -12,6 +12,7 @@
 // PTDE<->PTDE play is the same as without this file.
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -38,7 +39,8 @@ bool is_remastered_peer(uint64_t peer);
 
 // Our game's own session lobby (the Steam lobby id SteamSessionLight keeps at +0x1A0, stored by its create and join
 // tasks), 0 outside a session: WelcomeMore2.game_lobby for a Remastered guest (session-design 13.6). Only reads.
-uint64_t game_lobby();
+// With 0, `why` (if given) says in words what is missing: the session, its SteamSessionLight, or its lobby.
+uint64_t game_lobby(std::string* why = nullptr);
 
 // ---- A Remastered host (crossplay-design 10.3, D47): our game joins its session through a lobby no Steam lobby is.
 // One of our own invitations (host_answer, while our game hosts; `self` our Steam id): logged once in hex beside

@@ -400,10 +400,27 @@ void __fastcall hk_first_step(uint32_t record, void* edx) {
     g_first_step_orig(record, edx);
 }
 
-uint32_t session_light(uint32_t sess) {
-    const uint32_t light = deref(sess + kSessLight);
+// The game's SteamSessionLight, else 0 and, when asked, why in words. The session manager keeps it in a holder
+// {object, lock} (0xD29AB7 hands sess+4 to the holder's methods 0x6FE4C0/0x6FE6D0); sess+0xFC beside it is the member
+// vector those fill (allocator +0xFC, begin +0x100, end +0x104).
+uint32_t session_light(uint32_t sess, std::string* why = nullptr) {
+    const uint32_t light = sess ? deref(sess + kSessLight) : 0;
     uint32_t vt = 0;
-    return light && read32(light, &vt) && vt == kSessLightVt ? light : 0;
+    if (light && read32(light, &vt) && vt == kSessLightVt) return light;
+    if (why) {
+        char text[200];
+        if (!sess) {
+            std::snprintf(text, sizeof(text), "our game has no session manager");
+        } else if (!light) {
+            std::snprintf(text, sizeof(text), "our game has no network session (session state %u)",
+                          deref(sess + kSessState));
+        } else {
+            std::snprintf(text, sizeof(text), "the session manager's +0x%X holds %08X (vtable %08X), not the "
+                          "SteamSessionLight (vtable %08X)", kSessLight, light, vt, kSessLightVt);
+        }
+        *why = text;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- Steam: native traffic to Remastered peers
@@ -748,15 +765,22 @@ bool chain_matchmaking() {
 void lobby_enter_tick() {
     if (!g_enter_due) return;
     const uint32_t sess = deref(kSessManVar);
-    const uint32_t light = sess ? session_light(sess) : 0;
+    std::string no_light;
+    const uint32_t light = session_light(sess, &no_light);
     uint32_t lo = 0, hi = 0;
-    const bool asked = light && read32(light + kLightLobby, &lo) && read32(light + kLightLobby + 4, &hi) &&
-                       (static_cast<uint64_t>(hi) << 32 | lo) == g_dummy;
-    if (!asked) {
+    const bool read = light && read32(light + kLightLobby, &lo) && read32(light + kLightLobby + 4, &hi);
+    const uint64_t holds = read ? static_cast<uint64_t>(hi) << 32 | lo : 0;
+    if (holds != g_dummy || !light) {
         if (GetTickCount() - g_enter_since > kEnterWaitMs) {
             g_enter_due = false;
-            LOG_ERROR("[coop] Cross-play: our game asked to join the Remastered host's session but its session holds "
-                      "another lobby; the join is left to time out");
+            if (!light) {
+                LOG_ERROR("[coop] Cross-play: our game asked to join the Remastered host's session, but %s; the join "
+                          "is left to time out", no_light.c_str());
+            } else {
+                LOG_ERROR("[coop] Cross-play: our game asked to join the Remastered host's session (synthetic lobby "
+                          "%016llx), but its session holds lobby %016llx; the join is left to time out",
+                          static_cast<unsigned long long>(g_dummy), static_cast<unsigned long long>(holds));
+            }
         }
         return;
     }
@@ -1041,12 +1065,20 @@ void tick() {
     }
 }
 
-uint64_t game_lobby() {
+uint64_t game_lobby(std::string* why) {
     const uint32_t sess = deref(kSessManVar);
-    const uint32_t light = sess ? session_light(sess) : 0;
+    const uint32_t light = session_light(sess, why);
+    if (!light) return 0;
     uint32_t lo = 0, hi = 0;
-    if (!light || !read32(light + kLightLobby, &lo) || !read32(light + kLightLobby + 4, &hi)) return 0;
-    return static_cast<uint64_t>(hi) << 32 | lo;
+    const bool read = read32(light + kLightLobby, &lo) && read32(light + kLightLobby + 4, &hi);
+    const uint64_t lobby = read ? static_cast<uint64_t>(hi) << 32 | lo : 0;
+    if (!lobby && why) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "our game's session (SteamSessionLight %08X, session state %u) has no Steam "
+                      "lobby yet", light, deref(sess + kSessState));
+        *why = text;
+    }
+    return lobby;
 }
 
 void note_invitation(const uint8_t* data, uint32_t size, uint64_t self) {

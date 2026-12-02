@@ -36,7 +36,13 @@
 //    GameDataMan+0xC8 + slot (PTDE +0x84; five bytes, the qword at +0xD0 next: three bytes of padding, room for up to
 //    eight others). Remastered's users go through GameDataMan's own getters (0x7555D0.. 0x758F80), each checking the
 //    slot against 4 or walking it to 5 (PTDE: 16 + 3 bounds, 9 block ends and 6 inline bytes spread over the game);
-//    outside them, three loops over the slots in the session manager (0x50BEEE, 0x50C0DE, 0x517FA5).
+//    outside them, two loops over the slots in the session manager (0x50BEEE, 0x50C0DE). Left at five: the walk
+//    0x517F60 (loop end 0x517FA5), which pairs slot n with dword n of a five-entry array in the session manager's
+//    object at +0x318 (0xC8 bytes, from 0x509AA0: five dwords, +0x14 an amount, +0x18 a count, five names of 0x22
+//    from +0x1C; its caller 0x4C8342 waits until every other non-invader's dword is set, then gives our character
+//    vt+0x3E8 the amount). Walked to seven it would read the amount and the count as the flags of slots 5 and 6, and
+//    the wait could hold for good; at five, slots 5 and 6 are not waited for (as its five names keep five). The
+//    array's writer is not in the dumped image's clear code (a call-time decrypted function, it seems).
 //  * WorldChrMan's player characters live in a set (+0x38 its count, +0x40 entries of 0x38; PTDE +0x24, four of 0x20),
 //    made by 0x33EE60 (from 0x36E1C6) as 6 x 0x38.
 // All of it is widened here before the game makes these objects (coop_install_early, from dearxan's callback), each
@@ -83,13 +89,13 @@ const Imm kLastSlot[] = {
     {0x758F40, {0x83, 0xF8, 0x04}, 3, 2, 1}, {0x758F90, {0x83, 0xF8, 0x04}, 3, 2, 1},
 };
 // `cmp reg, 5` before `jl`/`jb`: the slot count (the getters' searches, the free-slot search 0x7557C0, the session
-// manager's resets of every slot 0x50BEEE / 0x50C0DE and its walk 0x517FA5).
+// manager's resets of every slot 0x50BEEE / 0x50C0DE; not 0x517FA5, above).
 const Imm kSlotCount[] = {
     {0x75563D, {0x83, 0xF9, 0x05}, 3, 2, 1},       {0x7556BE, {0x83, 0xF9, 0x05}, 3, 2, 1},
     {0x7557DB, {0x48, 0x83, 0xF8, 0x05}, 4, 3, 1}, {0x758EBD, {0x83, 0xF8, 0x05}, 3, 2, 1},
     {0x758F0D, {0x83, 0xF8, 0x05}, 3, 2, 1},       {0x758F5D, {0x83, 0xF8, 0x05}, 3, 2, 1},
     {0x758FAD, {0x83, 0xF8, 0x05}, 3, 2, 1},       {0x50BEEE, {0x83, 0xFB, 0x05}, 3, 2, 1},
-    {0x50C0DE, {0x83, 0xFB, 0x05}, 3, 2, 1},       {0x517FA5, {0x83, 0xFB, 0x05}, 3, 2, 1},
+    {0x50C0DE, {0x83, 0xFB, 0x05}, 3, 2, 1},
     {0x755262, {0xBD, 0x05, 0x00, 0x00, 0x00}, 5, 1, 4},  // mov ebp,5: a walk of the records (0x754FF0)
 };
 // GameDataMan's constructor 0x754B10.

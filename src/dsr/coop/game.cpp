@@ -189,8 +189,10 @@ uint32_t anim_state(uintptr_t chr, int layer) {
     const uintptr_t ac = field<uintptr_t>(field<uintptr_t>(chr, 0x68, 0), 0x48, 0);
     return ac ? anim_state_call(ac, layer) : 0xFFFFFFFF;
 }
-uintptr_t manipulator(uintptr_t) { return 0; }               // PTDE ChrCtrl+0x54: not found on Remastered yet
-uintptr_t override_manipulator(uintptr_t) { return 0; }      // PTDE ChrCtrl+0x244: not found on Remastered yet
+// PTDE ChrCtrl +0x54 / +0x244 -> Remastered +0x88 / +0x298: the ChrCtrl update (slot 30, 0x37C2AB) takes [+0x298],
+// else [+0x88], as PTDE 0xE36940 takes +0x244, else +0x54 (found by world).
+uintptr_t manipulator(uintptr_t chr) { return field<uintptr_t>(field<uintptr_t>(chr, 0x68, 0), 0x88, 0); }
+uintptr_t override_manipulator(uintptr_t chr) { return field<uintptr_t>(field<uintptr_t>(chr, 0x68, 0), 0x298, 0); }
 
 int last_bonfire() { return field<int>(game_man(), kGmLastBonfire, -1); }
 bool loading() { return player() == 0; }

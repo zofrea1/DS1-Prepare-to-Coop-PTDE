@@ -548,7 +548,8 @@ bool move_records() {
 // initialised with (0xED4470, its vt+0x88; PTDE kept the definition +0x2C and the system +0xD4 alone), so where PTDE
 // hooked every piece's attach to learn its dialog's resource, the source gauge's own is taken here. A new HUD (every
 // load) is grown again. A bar not in use is not drawn (bit 1 of its piece's flags, tested by its draw 0xEDB6C0): each
-// drawn bar records its transforms into the menus' command buffer every frame.
+// drawn bar records its transforms into the menus' command buffer every frame. Remastered's dialog also keeps two
+// rects a piece (kRectVectors, below), sized by its init for the pieces it had: they grow with the pieces.
 constexpr uintptr_t kGaugeVtable = 0x13C8928;      // FrpgMenuDlgFloatingPCGauge (PTDE 0x11CAFAC)
 constexpr uintptr_t kGaugeUpdateSlot = 0x13C89A8;  // its vt+0x80 (0x6F5B10; PTDE vt+0x40): the update, every frame
 constexpr uintptr_t kGaugeUpdate = 0x6F5B10;
@@ -581,16 +582,56 @@ static const uint8_t kDlgObjCtorBytes[16] = {0x48, 0x89, 0x4C, 0x24, 0x08, 0x53,
                                              0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};
 constexpr uintptr_t kSetPiece = 0xEDA870;  // (dialog, piece): +0x60 (PTDE 0x783300, +0x34)
 static const uint8_t kSetPieceBytes[5] = {0x48, 0x89, 0x51, 0x60, 0xC3};
-// (memory {buffer, room, owned}, n, name, n): frees the old buffer if owned, makes 8 x n (PTDE 0x783D30, 4 x n).
+// (memory {buffer, room, owned}, n, name, n): frees the old buffer if owned, makes 8 x n (PTDE 0x783D30, 4 x n). Its
+// first bytes up to the element's size (kRectAlloc's first 16 are the same).
 constexpr uintptr_t kTymeAlloc = 0xED6EE0;
-static const uint8_t kTymeAllocBytes[16] = {0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C,
-                                            0x24, 0x20, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x38};
+static const uint8_t kTymeAllocBytes[64] = {
+    0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x38,
+    0x80, 0x79, 0x0C, 0x00, 0x48, 0x8B, 0xD9, 0x48, 0x63, 0xFA, 0x74, 0x0C, 0x48, 0x8B, 0x09, 0xE8,
+    0xF4, 0xDE, 0x20, 0x00, 0xC6, 0x43, 0x0C, 0x00, 0x33, 0xC0, 0x48, 0x89, 0x03, 0x89, 0x43, 0x08,
+    0x85, 0xFF, 0x7E, 0x25, 0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0xB8, 0x08, 0x00, 0x00, 0x00};
 constexpr uintptr_t kHeapOf = 0xCC29C0;  // (block) -> its heap (free: vt+0x68) (PTDE 0x562C30, vt+0x34)
 static const uint8_t kHeapOfBytes[16] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
                                          0xEC, 0x20, 0x48, 0x8B, 0x1D, 0x4F, 0x2C, 0xFF};
 // The gauge's property setter (its vt+0xD8, above), at its first bytes.
 static const uint8_t kGaugeSetPropBytes[16] = {0x4C, 0x89, 0x44, 0x24, 0x18, 0x57, 0x48, 0x83,
                                                0xEC, 0x40, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE};
+// Remastered's dialog also keeps two rects a piece, for its UI scale (PTDE's has neither): +0x100 a vector {+0x108 the
+// rects, +0x110 the count, +0x114 the room} of the pieces' own rects, its memory at +0x118 {buffer, +8 room, +0xC
+// owned}, and +0x128 {+0x130, +0x138, +0x13C; memory +0x140} of the rects as laid out. Its init makes them once, for
+// the pieces it has (0xED8A60, from 0xED4BB9 when +0x110 is 0: room for each, then each piece's rect, its vt+0xC0),
+// and its layout (0xED4EB0, every update) goes over every piece (+0x20): it reads +0x108's rect of each and writes
+// +0x130's (0xED560F) for each not yet laid out at the dialog's size (a new piece always). A piece added needs its two
+// rects first, or that write goes past the memory: 16 bytes a piece into the next heap block, found later when that
+// block is freed (0xC0000374 in a gauge's destructor while the HUD was torn down, 2026-12-02 xplay7/8).
+struct RectVector {
+    uint32_t data, count, room, memory;
+};
+constexpr RectVector kRectVectors[2] = {{0x108, 0x110, 0x114, 0x118}, {0x130, 0x138, 0x13C, 0x140}};
+// (memory, n, name, n): frees the old buffer if owned, makes 16 x n (the game's new), sets it owned. Its first bytes
+// up to the element's size (kTymeAlloc's first 16 are the same: one template, 8-byte elements there).
+constexpr uintptr_t kRectAlloc = 0x686640;
+static const uint8_t kRectAllocBytes[64] = {
+    0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0x53, 0x57, 0x48, 0x83, 0xEC, 0x38,
+    0x80, 0x79, 0x0C, 0x00, 0x48, 0x8B, 0xD9, 0x48, 0x63, 0xFA, 0x74, 0x0C, 0x48, 0x8B, 0x09, 0xE8,
+    0x94, 0xE7, 0xA5, 0x00, 0xC6, 0x43, 0x0C, 0x00, 0x33, 0xC0, 0x48, 0x89, 0x03, 0x89, 0x43, 0x08,
+    0x85, 0xFF, 0x7E, 0x2A, 0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF, 0xB8, 0x10, 0x00, 0x00, 0x00};
+// The init's making of the two (0xED8A60 from +0x2E): the memories +0x140 and +0x118 by kRectAlloc, each vector set to
+// its buffer, count 0 and room n (the layout above).
+constexpr uintptr_t kRectBuild = 0xED8A8E;
+static const uint8_t kRectBuildBytes[101] = {
+    0x48, 0x81, 0xC1, 0x40, 0x01, 0x00, 0x00, 0xE8, 0xA6, 0xDB, 0x7A, 0xFF, 0x33, 0xF6, 0x85, 0xFF, 0x7E,
+    0x1A, 0x48, 0x8B, 0x83, 0x40, 0x01, 0x00, 0x00, 0x48, 0x89, 0x83, 0x30, 0x01, 0x00, 0x00, 0x89, 0xB3,
+    0x38, 0x01, 0x00, 0x00, 0x89, 0xBB, 0x3C, 0x01, 0x00, 0x00, 0x8B, 0x7B, 0x20, 0x4C, 0x8D, 0x05, 0xFC,
+    0xA0, 0x4D, 0x00, 0x44, 0x8B, 0xCF, 0x48, 0x8D, 0x8B, 0x18, 0x01, 0x00, 0x00, 0x8B, 0xD7, 0xE8, 0x6B,
+    0xDB, 0x7A, 0xFF, 0x85, 0xFF, 0x7E, 0x1A, 0x48, 0x8B, 0x83, 0x18, 0x01, 0x00, 0x00, 0x48, 0x89, 0x83,
+    0x08, 0x01, 0x00, 0x00, 0x89, 0xB3, 0x10, 0x01, 0x00, 0x00, 0x89, 0xBB, 0x14, 0x01, 0x00, 0x00};
+// A piece's rect (EzMenuDlgObj's vt+0xC0, 0xEDB9F0: its shape's vt+0x50 into rdx's 16 bytes, rdx returned).
+constexpr uintptr_t kPieceRectSlot = 0x14F2468;
+constexpr uintptr_t kPieceRect = 0xEDB9F0;
+// A dialog of more than 20 pieces at its init also keeps them sorted by name at +0x38 (0xED47DA), searched over the
+// count +0x20 (0xEDA190): one more piece would be searched for past it. The HUD's has seven (+0x38 empty).
+constexpr uint32_t kSortedPieces = 0x38;
 
 using GaugeUpdateFn = void (*)(uintptr_t gauge, float dt, uintptr_t, uintptr_t);
 using GaugeNewFn = uintptr_t (*)(uintptr_t, uintptr_t context, uint8_t flag);
@@ -600,8 +641,8 @@ using AllocFn = uintptr_t (*)(uint64_t size, uint64_t align, uintptr_t heap);
 using ShapeCtorFn = uintptr_t (*)(uintptr_t shape, uintptr_t data, uintptr_t resource, uintptr_t sys, uintptr_t child);
 using DlgObjCtorFn = uintptr_t (*)(uintptr_t obj);
 using SetPieceFn = void (*)(uintptr_t dialog, uintptr_t piece);
-using TymeAllocFn = uint8_t (*)(uintptr_t memory, int32_t n, const wchar_t* name, int32_t);
 using HeapOfFn = uintptr_t (*)(uintptr_t block);
+using PieceRectFn = const uint8_t* (*)(uintptr_t piece, uint8_t* out16);
 using DtorFn = void (*)(uintptr_t obj, uint32_t flags);
 using FreeFn = void (*)(uintptr_t heap, uintptr_t block);
 struct Variant {
@@ -705,9 +746,79 @@ uintptr_t make_bar(uintptr_t dialog, uintptr_t source, uintptr_t source_gauge, i
     return obj;
 }
 
+// The dialog's two rect vectors as its init made them: a rect for each of its `count` pieces, in their memory.
+bool rects_match(uintptr_t dialog, uint32_t count) {
+    for (const RectVector& v : kRectVectors) {
+        uintptr_t data = 0, buffer = 0;
+        uint32_t n = 0, room = 0;
+        if (!read_ptr(dialog + v.data, &data) || !read32(dialog + v.count, &n) || !read32(dialog + v.room, &room) ||
+            !read_ptr(dialog + v.memory, &buffer) || !data || data != buffer || n != count || room < n) {
+            LOG_ERROR("[coop] Floating health bars: the HUD's dialog keeps %u rects at +%X for its %u pieces (room "
+                      "%u): no more bars made", n, v.data, count, room);
+            return false;
+        }
+    }
+    return true;
+}
+
+// The game's TTymeMemory {buffer, +8 room, +0xC owned} at `memory` grown to `n`, its first `keep` bytes kept, by its
+// allocation `alloc` (kTymeAlloc, kRectAlloc: it frees an owned buffer, then makes n). The new one is made apart and
+// swapped in, the old one then freed by the same (n 0), so a failure, even one thrown, leaves the memory as it was.
+struct TymeMemory {
+    uintptr_t buffer;
+    int32_t room;
+    uint8_t owned;
+    uint8_t pad[3];
+};
+using TymeMemoryAllocFn = uint8_t (*)(TymeMemory* memory, int32_t n, const wchar_t* name, int32_t);
+bool regrow(uintptr_t memory, int32_t n, size_t keep, uintptr_t alloc) {
+    static const wchar_t kName[] = L"TTymeMemory[%d]";  // the init's name (0x13B2BC0)
+    const auto fn = reinterpret_cast<TymeMemoryAllocFn>(alloc);
+    TymeMemory fresh = {};
+    if (!fn(&fresh, n, kName, n) || !fresh.buffer) return false;
+    TymeMemory* m = ptr<TymeMemory>(memory);
+    if (keep) std::memcpy(reinterpret_cast<void*>(fresh.buffer), reinterpret_cast<const void*>(m->buffer), keep);
+    TymeMemory old = {m->buffer, m->room, m->owned, {}};
+    m->buffer = fresh.buffer;
+    m->room = fresh.room;
+    m->owned = fresh.owned;
+    fn(&old, 0, kName, 0);
+    return true;
+}
+
+// Room for `grown` in both rect vectors, their rects kept.
+bool grow_rects(uintptr_t dialog, int32_t grown) {
+    for (const RectVector& v : kRectVectors) {
+        const uint32_t n = *ptr<uint32_t>(dialog + v.count);
+        if (static_cast<int32_t>(*ptr<uint32_t>(dialog + v.room)) >= grown) continue;
+        if (!regrow(dialog + v.memory, grown, static_cast<size_t>(n) * 16, va(kRectAlloc))) {
+            LOG_ERROR("[coop] Floating health bars: the HUD's dialog's rects could not grow (%d)", grown);
+            return false;
+        }
+        *ptr<uintptr_t>(dialog + v.data) = *ptr<uintptr_t>(dialog + v.memory);
+        *ptr<uint32_t>(dialog + v.room) = static_cast<uint32_t>(grown);
+    }
+    return true;
+}
+
+// A new piece's two rects, at its index `at` (the count of both): its own rect in each, as the init gives each of its
+// pieces (0xED8B10); the layout then lays it out.
+bool add_rects(uintptr_t dialog, uintptr_t piece, uint32_t at) {
+    for (const RectVector& v : kRectVectors) {
+        if (*ptr<uint32_t>(dialog + v.count) != at || *ptr<uint32_t>(dialog + v.room) <= at) return false;
+    }
+    for (const RectVector& v : kRectVectors) {
+        alignas(16) uint8_t rect[16] = {};
+        const uint8_t* got = reinterpret_cast<PieceRectFn>(va(kPieceRect))(piece, rect);
+        std::memcpy(ptr<void>(*ptr<uintptr_t>(dialog + v.data) + static_cast<uintptr_t>(at) * 16), got, 16);
+        *ptr<uint32_t>(dialog + v.count) = at + 1;
+    }
+    return true;
+}
+
 bool make_gauges(uintptr_t dialog, int want, int* made_out) {
     *made_out = 0;
-    uintptr_t arr = 0, buffer = 0;
+    uintptr_t arr = 0, buffer = 0, sorted = 0;
     uint32_t count = 0, room = 0;
     if (!read_ptr(dialog + 0x18, &arr) || !read32(dialog + 0x20, &count) || !read32(dialog + 0x24, &room) ||
         !read_ptr(dialog + 0x28, &buffer) || !arr || arr != buffer || count > 4096 || room < count) {
@@ -732,22 +843,23 @@ bool make_gauges(uintptr_t dialog, int want, int* made_out) {
         g_gauges = gauges;
         return source != 0;
     }
-    // The vector's memory, grown by the game's own allocation (which frees the old one).
+    if (!read_ptr(dialog + kSortedPieces, &sorted) || sorted) {
+        LOG_ERROR("[coop] Floating health bars: the HUD's dialog keeps its %u pieces sorted (more than 20 at its "
+                  "init): no more bars made", count);
+        return false;
+    }
+    if (!rects_match(dialog, count)) return false;
+    // The vectors' memory, grown by the game's own allocations.
     const int32_t grown = static_cast<int32_t>(count) + (want - gauges);
+    if (!grow_rects(dialog, grown)) return false;
     if (static_cast<int32_t>(room) < grown) {
-        static const wchar_t kName[] = L"TTymeMemory[%d]";
-        if (!reinterpret_cast<TymeAllocFn>(va(kTymeAlloc))(dialog + 0x28, grown, kName, grown)) {
+        if (!regrow(dialog + 0x28, grown, static_cast<size_t>(count) * 8, va(kTymeAlloc))) {
             LOG_ERROR("[coop] Floating health bars: the HUD's dialog could not grow (%d bars)", gauges);
-            *ptr<uintptr_t>(dialog + 0x18) = 0;
-            *ptr<uint32_t>(dialog + 0x20) = 0;
-            *ptr<uint32_t>(dialog + 0x24) = 0;
             return false;
         }
-        const uintptr_t fresh = *ptr<uintptr_t>(dialog + 0x28);
-        for (uint32_t i = 0; i < count; ++i) *ptr<uintptr_t>(fresh + i * 8) = pieces[i];
-        *ptr<uintptr_t>(dialog + 0x18) = fresh;
+        arr = *ptr<uintptr_t>(dialog + 0x28);
+        *ptr<uintptr_t>(dialog + 0x18) = arr;
         *ptr<uint32_t>(dialog + 0x24) = static_cast<uint32_t>(grown);
-        arr = fresh;
     }
     if (dialog != g_made_dialog || gauges <= kGameBars) {
         g_made_dialog = dialog;  // a new HUD (perhaps where the last one was)
@@ -757,6 +869,12 @@ bool make_gauges(uintptr_t dialog, int want, int* made_out) {
         const uintptr_t obj = make_bar(dialog, source, source_gauge, slot);
         if (!obj) {
             LOG_ERROR("[coop] Floating health bars: the menu did not make bar %d", slot);
+            g_gauges = gauges + *made_out;
+            return false;
+        }
+        if (!add_rects(dialog, obj, count)) {
+            LOG_ERROR("[coop] Floating health bars: no room for bar %d's rects", slot);
+            destroy(obj);  // not listed yet (its destructor takes its shape and gauge)
             g_gauges = gauges + *made_out;
             return false;
         }
@@ -849,7 +967,7 @@ void gauges_tick() {
 }
 
 bool install_gauges() {
-    uintptr_t set_prop = 0;
+    uintptr_t set_prop = 0, piece_rect = 0;
     if (!bytes_match(kGaugeNew, kGaugeNewBytes, sizeof(kGaugeNewBytes)) ||
         !bytes_match(kSetDefIndex, kSetDefIndexBytes, sizeof(kSetDefIndexBytes)) ||
         !bytes_match(kInitFromDef, kInitFromDefBytes, sizeof(kInitFromDefBytes)) ||
@@ -859,8 +977,11 @@ bool install_gauges() {
         !bytes_match(kSetPiece, kSetPieceBytes, sizeof(kSetPieceBytes)) ||
         !bytes_match(kTymeAlloc, kTymeAllocBytes, sizeof(kTymeAllocBytes)) ||
         !bytes_match(kHeapOf, kHeapOfBytes, sizeof(kHeapOfBytes)) ||
+        !bytes_match(kRectAlloc, kRectAllocBytes, sizeof(kRectAllocBytes)) ||
+        !bytes_match(kRectBuild, kRectBuildBytes, sizeof(kRectBuildBytes)) ||
         !bytes_match(kGaugeSetProp, kGaugeSetPropBytes, sizeof(kGaugeSetPropBytes)) ||
-        !read_ptr(va(kGaugeSetPropSlot), &set_prop) || set_prop != va(kGaugeSetProp)) {
+        !read_ptr(va(kGaugeSetPropSlot), &set_prop) || set_prop != va(kGaugeSetProp) ||
+        !read_ptr(va(kPieceRectSlot), &piece_rect) || piece_rect != va(kPieceRect)) {
         return false;
     }
     uintptr_t old = 0;

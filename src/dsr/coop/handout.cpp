@@ -37,7 +37,7 @@ namespace {
 constexpr uintptr_t kPassSite = 0x353FFD;  // PTDE 0xE559DD: mov rax,[rsi+2D8h]
 constexpr uintptr_t kPassEnd = 0x354047;   // PTDE 0xE55A20
 constexpr uintptr_t kMembers = 0x2D8;      // PTDE 0x174
-const uint8_t kPassCode[7] = {0x48, 0x8B, 0x86, 0xD8, 0x02, 0x00, 0x00};
+static const uint8_t kPassCode[7] = {0x48, 0x8B, 0x86, 0xD8, 0x02, 0x00, 0x00};
 // The remove walk and the pair step (0x354660..0x3546C9 and 0x3546D0..0x3547B4; PTDE 0x46FEB0..0x46FFD2 in one),
 // whose logic settle_pass repeats. Hashed apart: the bytes between them are not code.
 constexpr uintptr_t kPairCode = 0x354660, kPairCodeSize = 0x69;    // PTDE 0x46FEB0, 290 bytes, hash 0x5A208EA9

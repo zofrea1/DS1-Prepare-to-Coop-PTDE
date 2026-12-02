@@ -23,7 +23,7 @@ namespace {
 // so the groups are changed in xmm0 by a mid-hook right after the load (0x320F2A: movups xmm1,xmm0 ; movd eax,xmm1),
 // rbx = the character, instead of on the stack in place of the call.
 constexpr uintptr_t kModelGroupsSite = 0x320F2A;  // PTDE 0xE6AAF3: call 0x468DF0
-const uint8_t kModelGroupsCode[] = {0x0F, 0x10, 0xC8, 0x66, 0x0F, 0x7E, 0xC8};
+static const uint8_t kModelGroupsCode[] = {0x0F, 0x10, 0xC8, 0x66, 0x0F, 0x7E, 0xC8};
 
 constexpr int kMaxOthers = 8;
 constexpr int kMaxExtra = 192;

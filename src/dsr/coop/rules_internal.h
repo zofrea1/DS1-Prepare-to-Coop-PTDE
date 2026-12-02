@@ -140,5 +140,13 @@ int install_first_half();
 void clear_guest_item_handles();           // PTDE 4848
 int clear_visited_temporary_flags();       // PTDE 5126
 bool gauge_boss(int entity);               // PTDE 6380
+// The listeners the public setters fill (set_flag_listener, set_bonfire_*_listener, set_lever_listener; PTDE 5577,
+// 5604-5607, 8635). PTDE defines them in its first half (lines 1073, 2848-2850, 3258), where they are called; while the
+// halves are apart they are defined with their setters in rules_part2.cpp.
+extern void (*g_flag_listener)(int id, bool on);  // PTDE 1073
+extern void (*g_bonfire_warp_fn)(int bonfire);    // PTDE 2848
+extern void (*g_bonfire_lit_fn)(int bonfire);     // PTDE 2849
+extern void (*g_bonfire_kindle_fn)(int bonfire);  // PTDE 2850
+extern void (*g_lever_listener)(int objact);      // PTDE 3258
 
 }  // namespace coop::rules::detail

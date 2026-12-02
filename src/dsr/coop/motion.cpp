@@ -45,16 +45,79 @@ namespace {
 // m/s instead of the game's 6. A player walks at up to 2.2 m/s, jogs at 4.0 and sprints at 5.15 (the 2026-11-02
 // evening test, where the speeds over 6 were rolls), so at 6 no sprint would ever show. (The afternoon's build tried
 // 6, from a jog thought to reach 5.3 that was the end of a sprint.)
-// Remastered (D14): the move (0x395DB0, NetworkManipulator slot 40) takes the class the sender's own game reports
-// in its player-state packet ([[manipulator+0x270]+0x18], read by 0x504780: 1 walk, 2 run, 3 sprint, 0 stand; any
-// other value falls to the guess with Remastered's own lines, 2.0 m/s at 0x395E37 and 4.5 at 0x395E48), so neither the
-// gait stub nor the sprint and run lines are patched, and set_remote_gait keeps nothing. Two things PTDE's stubs add
-// are not native and not ported (D14; open for the leader): a frame without a step still stands the copy at once
-// (0x395E1F: under the 0.01 line al is 0 whatever was reported; the hysteresis at 0x395E64, timer +0x2E0, class
-// +0x2E4, PTDE +0x2C0/+0x2C4), and a walk's stick is 0.5 (0x395EBA, xmm3) whatever the sender's tilt.
+// Remastered (D14, D69): the move is 0x395DB0 (NetworkManipulator slot 40). Its class is the one the sender's own
+// game reports in the player-state packet ([[manipulator+0x270]+0x18], read by 0x504780: 0 stand, 1 walk, 2 run, 3
+// sprint; any other value falls to the game's guess with Remastered's own lines, 2.0 m/s at 0x395E37 and 4.5 at
+// 0x395E48), and a PTDE player's gait reaches that field through the cross layer (D37): the report and the guess's
+// lines are native and not patched. PTC's two fixes of 2026-11-21 are not native and are mid-hooks here: the
+// zero-step hold of gait_stub (PTDE 0xE1E935) at 0x395E64, where al holds the class before the 0.2 s hysteresis
+// (+0x2E0 timer, +0x2E4 current class), and walk_stick_stub (PTDE 0xE1E99E) at 0x395EBA, below.
+constexpr uintptr_t kGaitSite = 0x395E64;  // PTDE 0x00E1E935: movss xmm0, dword ptr [rbx+2E0h]  (8 bytes)
+static const uint8_t kGaitCode[8] = {0xF3, 0x0F, 0x10, 0x83, 0xE0, 0x02, 0x00, 0x00};
+constexpr uintptr_t kSampleClass = 0x18;   // [manipulator+0x270]: the sender's reported class
 constexpr uintptr_t kNetworkManipulatorVtable = 0x132ECB0;  // PTDE 0x0118DDEC
+// A character's own manipulator: ChrCtrl+0x88 (PTDE +0x54; the ChrCtrl update 0x37C2AB takes +0x298, else +0x88, as
+// PTDE 0xE36940 takes +0x244, else +0x54), a NetworkManipulator for another player's character.
+constexpr uintptr_t kCtrlManipulator = 0x88;
 
-volatile LONG g_zero_step_holds = 0;  // PTDE's count of step-less frames (no stub here: stays 0)
+struct GaitEntry {
+    uintptr_t manipulator = 0;
+    int32_t gait = -1;  // -1 none (Remastered: the hooks read the reported class itself)
+};
+// One for each other player (players::kMaxPlayers - 1); gait_stub's loop counts to the same (g_gait_entries).
+constexpr int kGaitEntries = players::kMaxPlayers - 1;
+GaitEntry g_gaits[kGaitEntries];
+int32_t g_gait_entries = kGaitEntries;
+// The walk's stick (2026-11-21). For a walk the move hands the copy a stick of 0.5 (0xE1E99E, the class 1 case of the
+// jump table at 0xE1EDAC; run and sprint 1.0). A character's walk is not one speed: past the stick's dead zone the
+// smallest tilts walk slower (measured at the Undead Burg bridge with a pad: 1.09 m/s at |stick| 0.004, 1.27 at 0.025,
+// 1.61 from 0.046 on, whatever the tilt up to a run; heavier characters and a raised shield slower still: a Steam Deck
+// player's slowest walk was 0.3 m/s), so a slow walker's copy walked at the full walk, caught up with the last
+// received position, stood (the guess's speed under 0.01) and walked again: on the other screen it walked in bursts
+// with pauses (user report 2026-11-21). Each player now also sends its stick's tilt (the PadManipulator's move vector
+// +0x10, its length), and the copy's walk gets that same tilt, so its walk is as fast as the sender's own; unknown
+// (an older version) keeps the 0.5.
+// Remastered: the class 1 case at 0x395EBA loads the 0.5 into xmm3 (the jump table at 0x395EA2); the hook loads the
+// sender's tilt instead and goes on after the load, at 0x395EC2.
+constexpr uintptr_t kWalkStickSite = 0x395EBA;  // PTDE 0x00E1E99E: movss xmm3, dword ptr [0.5]  (8 bytes)
+static const uint8_t kWalkStickCode[8] = {0xF3, 0x0F, 0x10, 0x1D, 0xA6, 0xFD, 0x27, 0x01};
+constexpr uintptr_t kWalkStickNext = 0x395EC2;
+alignas(4) float g_walk_sticks[kGaitEntries];
+const bool g_walk_sticks_set = [] {
+    for (float& s : g_walk_sticks) s = 0.5f;
+    return true;
+}();
+
+void hk_walk_stick(Regs& r) {
+    float stick = 0.5f;
+    for (int i = 0; i < g_gait_entries; ++i) {
+        if (g_gaits[i].manipulator == r.rbx) {
+            stick = g_walk_sticks[i];
+            break;
+        }
+    }
+    r.xmm3 = Xmm{};  // movss from memory clears the other lanes
+    r.xmm3.f32[0] = stick;
+    jump_rva(r, kWalkStickNext);
+}
+
+// (Remastered: the sprint and run lines are the game's own, 4.5 and 2.0 m/s; PTDE's 6.0 and 2.0 were patched to 4.5
+// and 2.6.)
+
+volatile LONG g_zero_step_holds = 0;  // frames a step-less copy kept its sender's gait (for the log)
+
+// gait_stub's zero-step hold (PTDE 0xE1E935, 2026-11-21): a frame without a step (al 0) keeps the walk, run or sprint
+// its sender reports; a reported stand, or no report (a class past 3, the game's guess), is left to the game.
+void hk_gait(Regs& r) {
+    if ((r.rax & 0xFF) != 0) return;
+    uintptr_t sample = 0;
+    uint8_t cls = 0;
+    if (!read_ptr(r.rbx + 0x270, &sample) || !sample || !read8(sample + kSampleClass, &cls) || cls < 1 || cls > 3) {
+        return;
+    }
+    r.rax = (r.rax & ~uintptr_t{0xFF}) | cls;
+    InterlockedIncrement(&g_zero_step_holds);
+}
 
 // Our own gait: the horizontal speed (smoothed over about 0.12 s), and whether the character really sprints. The
 // PadManipulator's dash flag (+0x1E4, set at 0xE17FE3) only says the button has been held a moment: with no stamina
@@ -236,12 +299,15 @@ bool synced_anim(int anim) {
 
 bool install() {
     int failed = 0;
-    // (Remastered: no gait, walk-stick, sprint or run patches; see the gait notes above.)
+    // (Remastered: the sprint and run lines are not patched; see the gait notes above.)
+    if (!mid_hook(kGaitSite, kGaitCode, sizeof(kGaitCode), &hk_gait)) ++failed;
+    if (!mid_hook(kWalkStickSite, kWalkStickCode, sizeof(kWalkStickCode), &hk_walk_stick)) ++failed;
     {
         // mov [rsp+10h],rbx ; mov [rsp+18h],rsi ; push rdi (both starts)
         static const uint8_t k[11] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57};
         g_anim_start_orig = detour(kEventAnimStart, k, sizeof(k), reinterpret_cast<void*>(&hk_anim_start));
-        g_anim_script_orig = detour(kEventAnimStartScript, k, sizeof(k), reinterpret_cast<void*>(&hk_anim_start_script));
+        g_anim_script_orig =
+            detour(kEventAnimStartScript, k, sizeof(k), reinterpret_cast<void*>(&hk_anim_start_script));
         if (!g_anim_start_orig || !g_anim_script_orig) ++failed;
         g_stop_sites = 0;
         if (redirect_call(kStopCall0, kEventAnimStop, reinterpret_cast<void*>(&hk_anim_stop))) ++g_stop_sites;
@@ -356,10 +422,37 @@ uint8_t local_walk_stick() {
     return v >= 255.0 ? 255 : v < 1.0 ? 1 : static_cast<uint8_t>(v + 0.5);
 }
 
-// Remastered (D14): the copy's gait is the class its player's game reports natively; nothing is kept here.
-void set_remote_gait(uintptr_t, Gait, int) {}
+void set_remote_gait(uintptr_t chr, Gait gait, int walk_stick) {
+    // Remastered: the manipulator from ChrCtrl+0x88 (game::manipulator is not mapped yet).
+    uintptr_t ctrl = 0, m = 0, vt = 0;
+    if (!chr || !read_ptr(chr + 0x68, &ctrl) || !ctrl || !read_ptr(ctrl + kCtrlManipulator, &m) || !m ||
+        !read_ptr(m, &vt) || vt != va(kNetworkManipulatorVtable)) {
+        return;
+    }
+    // 255 (or unknown): the full walk's 0.5; else the sender's own tilt.
+    const float stick = walk_stick > 0 && walk_stick < 255 ? static_cast<float>(walk_stick / kWalkStickScale) : 0.5f;
+    int free_slot = -1;
+    for (int i = 0; i < kGaitEntries; ++i) {
+        if (g_gaits[i].manipulator == m) {
+            g_gaits[i].gait = gait;
+            g_walk_sticks[i] = stick;
+            return;
+        }
+        if (free_slot < 0 && g_gaits[i].manipulator == 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        g_gaits[free_slot].gait = gait;
+        g_gaits[free_slot].manipulator = m;
+        g_walk_sticks[free_slot] = stick;
+    }
+}
 
 void clear_remote_gaits() {
+    for (int i = 0; i < kGaitEntries; ++i) {
+        g_gaits[i].manipulator = 0;
+        g_gaits[i].gait = -1;
+        g_walk_sticks[i] = 0.5f;
+    }
     // Every 10 s: how often a copy had no step while its player moved (each one a stand of 0.2 s or more before).
     static ULONGLONG last = 0;
     static int lines = 0;

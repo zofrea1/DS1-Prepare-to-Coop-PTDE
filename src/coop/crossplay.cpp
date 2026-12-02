@@ -32,7 +32,9 @@ namespace {
 // ---------------------------------------------------------------- game addresses (PTDE VAs)
 // FrpgSessionManagerImp ("sess"), the object every session-layer function below takes.
 constexpr uint32_t kSessManVar = 0x0137D82C;
-constexpr uint32_t kSessLight = 0xFC;          // DLNR SteamSessionLight* (vtable kSessLightVt)
+constexpr uint32_t kSessLight = 0x4;           // DLNR SteamSessionLight* (vtable kSessLightVt); +0xFC is the
+                                              // network heap 0x137F86C (seen in the game 2026-12-02: [sess+4]
+                                              // has vtable 0x11002F4 and +0x1A0 the game lobby while hosting)
 constexpr uint32_t kSessLightVt = 0x011002F4;
 constexpr uint32_t kSessMembersBegin = 0x100;  // member ids [+0x100, +0x104), 0x24 bytes each (self included)
 constexpr uint32_t kSessMembersEnd = 0x104;

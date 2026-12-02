@@ -655,6 +655,7 @@ void coop_install(const CoopConfig& config) {
     cfg.overhead_display = g_cfg.overhead_display;
     cfg.net_rate = g_cfg.net_rate;
     cfg.share_items = g_cfg.share_items;
+    cfg.cross_play = g_cfg.cross_play;
     // MaxPlayers is the session's limit (2 .. 8); the game's structures hold at least four, and more only when the
     // patches went in (players::max_players()), so a session never admits more than they hold.
     cfg.max_players = std::min(std::max(2, std::min(coop::players::kMaxPlayers, g_cfg.max_players)),
@@ -665,6 +666,8 @@ void coop_install(const CoopConfig& config) {
     cfg.test_protocol = g_cfg.test_protocol;
     cfg.test_version = g_cfg.test_version;
     coop::session::configure(cfg);
+    LOG_INFO("[coop] CrossPlay: %s", g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
+                                                    : "off (sessions with our own game only)");
     g_menu_cfg = cfg;
     settingsmenu_add_page(L"Co-op", kMenuRows, _countof(kMenuRows));
     static const char* const kOverhead[] = {"name only", "name and ping", "name and soul level", "name and deaths",

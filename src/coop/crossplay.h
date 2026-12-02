@@ -34,4 +34,8 @@ void tick();
 // True for a peer seen running Remastered (still in the session or not).
 bool is_remastered_peer(uint64_t peer);
 
+// Our game's own session lobby (the Steam lobby id SteamSessionLight keeps at +0x1A0, stored by its create and join
+// tasks), 0 outside a session: WelcomeMore2.game_lobby for a Remastered guest (session-design 13.6). Only reads.
+uint64_t game_lobby();
+
 }  // namespace coop::crossplay

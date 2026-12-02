@@ -210,9 +210,98 @@ bool create_session(int /*map: Remastered's create takes none*/, float timeout) 
     return fn<bool (*)(uintptr_t, float)>(kCreateSession)(s, timeout);
 }
 
-bool build_invitation(int, int, std::vector<uint8_t>*) { return false; }  // see game.h
 
-bool join_from_invitation(const uint8_t*, uint32_t, int, const Vec3&, float) { return false; }  // see game.h
+
+namespace {
+
+// Remastered's invitation (session-design.md 3.1, D3; agent "sess"): PTDE sends the NRSessionSearchResult blob of our
+// session; Remastered sends [i32 join type][i32 flag][u64 Steam lobby id of our DLNR session] and the guest builds
+// the search result from the lobby id, as SteamSessionLight's own 0x10B6560 does for its lobby. No serialized
+// search result is ever read (the 2022 property-list RCE path stays closed).
+constexpr uintptr_t kSessDlnr = 0x8;                // PTDE +4: the DLNR session holder {object, lock} (0x1071AD0)
+constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;  // SteamSessionLight's vtable (the holder's object)
+constexpr uintptr_t kLightLobby = 0x3F0;            // SteamSessionLight: its Steam lobby id
+constexpr uintptr_t kHandleEmpty = 0x1065ED0;       // (handle*): an empty member handle (no host)
+constexpr uintptr_t kHandleId = 0x1066280;          // (handle*, id*) -> id*: the handle's id object
+constexpr uintptr_t kHandleName = 0x1066380;        // (handle*, wstring*): the handle's name (empty for none)
+constexpr uintptr_t kHandleDtor = 0x1066010;        // (handle*)
+constexpr uintptr_t kIdDtor = 0x1067750;            // (id*)
+constexpr uintptr_t kPropsInit = 0x106A160;         // (props*) -> props*: an empty property list
+constexpr uintptr_t kResultBuild = 0x1067E50;       // (result*, props*, name*, id*, blob, blob size) -> result*
+constexpr uintptr_t kResultDtor = 0x1068270;        // (result*)  PTDE 0x6F9290
+constexpr uintptr_t kResultValid = 0x1068D60;       // (result*) -> bool: the blob (+0x58 data, +0x60 size) is set
+
+uintptr_t dlnr_session() {
+    const uintptr_t s = sess_man();
+    const uintptr_t light = s ? field<uintptr_t>(s, kSessDlnr, 0) : 0;
+    if (!light || field<uintptr_t>(light, 0, 0) != va(kSteamSessionLightVt)) return 0;  // runtime check
+    return light;
+}
+
+}  // namespace
+
+bool build_invitation(int join_type, int flag, std::vector<uint8_t>* out) {
+    if (!sess_man() || session_state() != 3) return false;
+    const uintptr_t light = dlnr_session();
+    const uint64_t lobby = light ? field<uint64_t>(light, kLightLobby, 0) : 0;
+    if (!lobby) return false;
+    out->resize(16);
+    std::memcpy(out->data(), &join_type, 4);
+    std::memcpy(out->data() + 4, &flag, 4);
+    std::memcpy(out->data() + 8, &lobby, 8);
+    return true;
+}
+
+namespace {
+
+bool join_lobby_session(uintptr_t s, uint64_t lobby) {
+    // Buffers the size the game's own builder gives them (0x10B6560's stack), zeroed, 16-aligned.
+    alignas(16) uint8_t handle[0x40] = {};
+    alignas(16) uint8_t id[0x10] = {};
+    alignas(16) uint8_t name[0x40] = {};
+    alignas(16) uint8_t props[0x20] = {};
+    alignas(16) uint8_t result[0x100] = {};
+    bool ok = false;
+    __try {
+        fn<void (*)(void*)>(kHandleEmpty)(handle);
+        fn<void* (*)(void*, void*)>(kHandleId)(handle, id);
+        fn<void (*)(void*, void*)>(kHandleName)(handle, name);
+        fn<void* (*)(void*)>(kPropsInit)(props);
+        fn<void* (*)(void*, void*, void*, void*, const void*, size_t)>(kResultBuild)(result, props, name, id, &lobby,
+                                                                                  sizeof(lobby));
+        if (fn<bool (*)(void*)>(kResultValid)(result)) ok = fn<bool (*)(uintptr_t, void*)>(kJoinSession)(s, result);
+        fn<void (*)(void*)>(kResultDtor)(result);
+        fn<void (*)(void*)>(kHandleDtor)(handle);
+        fn<void (*)(void*)>(kIdDtor)(id);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return ok;
+}
+
+}  // namespace
+
+bool join_from_invitation(const uint8_t* data, uint32_t data_size, int map, const Vec3& pos, float angle) {
+    const uintptr_t s = sess_man();
+    if (!s || !game_man() || !data || data_size < 16) return false;
+    const int st = session_state();
+    if (st != 0 && st != 2 && st != 5) return false;  // the states the vanilla guest code accepts (0x7F9AC0)
+    int join_type = -1, flag = 0;
+    uint64_t lobby = 0;
+    std::memcpy(&join_type, data, 4);
+    std::memcpy(&flag, data + 4, 4);
+    std::memcpy(&lobby, data + 8, 8);
+    if (!lobby) return false;
+    // PTDE also writes GameMan's join type and flag (+0xBE4/+0xBE8) and the summon point (+0xA80..+0xAC0) here.
+    // Their Remastered twins are not found yet (runtime check: the game's default join type and arrival point; the
+    // step 2 -> 3 move reads the join type from [WorldChrMan+0x68]+0x354, session-design 13.8).
+    (void)join_type;
+    (void)flag;
+    (void)map;
+    (void)pos;
+    (void)angle;
+    return join_lobby_session(s, lobby);
+}
 
 void leave_session() {
     const uintptr_t s = sess_man();

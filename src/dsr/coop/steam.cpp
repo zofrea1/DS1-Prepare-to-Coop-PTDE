@@ -27,12 +27,14 @@
 #include "startlog.h"
 #include "steamguard.h"  // SteamPauseGuard (Remastered: the co-op's own, D52)
 #include "steam_abi.h"
+#include "../../shared/protocol.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <atomic>
 #include <set>
@@ -600,10 +602,11 @@ namespace {
 
 // ------------------------------------------------------------------ the game's own network log (diagnostics)
 // PTDE: the game's network layer (DLNRD) writes its decisions through 0x707470 (cdecl: category, wide format,
-// va_list), formatted only when a log sink ([0x136304C]) is set; GameNetLog put our log there. Remastered's twin is not
-// found yet (its DLNR keeps wide-string formats such as the SteamSessionLight ones), so the key only says so.
+// va_list), formatted only when a log sink ([0x136304C]) is set; GameNetLog put our log there. Remastered was built
+// without that log: neither the function nor any of its format strings is in the image (map-sess.md), so the key only
+// says so.
 void install_game_net_log() {
-    coop::startlog::info("[coop] GameNetLog: the game's own network log is not hooked on Remastered yet");
+    coop::startlog::info("[coop] GameNetLog: Remastered was built without the game's own network log; nothing to show");
 }
 
 // ------------------------------------------------------------------ the game's networking object (Remastered)
@@ -617,6 +620,77 @@ void** g_net_vtable_orig = nullptr;
 NetPeerOnlyFn g_close_session_orig = nullptr;
 std::atomic<bool> g_block_close{false};
 std::atomic<int> g_blocked_closes{0};
+
+// The game's frames through our channel (D1). The game's DLNR session (SteamSessionLight) sends with SendP2PPacket on
+// channel 0 (0x10BD6D0) and reads with IsP2PPacketAvailable / ReadP2PPacket on channel 0 in its pump (slot 35
+// 0x10B9F10 -> 0x10B8750). While the tunnel is on, those three calls on channel 0 go to Prepare to Co-op instead of
+// Steam: a send goes to the router (session.cpp wraps it into a GameFrame message for that player), and the pump
+// reads the frames session.cpp took from admitted players (game_frame_in), with their Steam ids, exactly as Steam
+// would hand them over; the game's own code then dispatches them (member by Steam id, kind 0 / 1 / 3 / 2). Packets
+// that still arrive from Steam on channel 0 are read and dropped, so the game's parsers only see admitted players.
+// (session-design 2 and 13.4 placed this at the detours 0x10BD6D0 / 0x10B8750 and a pump wrapper; at the interface it
+// needs no game code patched and covers every send and read the session makes.) Other channels pass through.
+using NetSendFn = bool (*)(void*, uint64_t, const void*, uint32_t, int, int);
+using NetAvailFn = bool (*)(void*, uint32_t*, int);
+using NetReadFn = bool (*)(void*, void*, uint32_t, uint32_t*, uint64_t*, int);
+NetSendFn g_game_send_orig = nullptr;
+NetAvailFn g_game_avail_orig = nullptr;
+NetReadFn g_game_read_orig = nullptr;
+std::atomic<bool> g_tunnel{false};
+FrameRouter g_router;  // set once, before the tunnel goes on
+SRWLOCK g_frames_lock = SRWLOCK_INIT;
+struct GameFrameIn {
+    uint64_t from;
+    std::vector<uint8_t> data;
+};
+std::deque<GameFrameIn> g_frames_in;
+constexpr size_t kFramesInMax = 4096;
+std::atomic<int> g_dropped_steam{0};
+std::atomic<int> g_dropped_full{0};
+
+bool hk_game_send(void* self, uint64_t to, const void* data, uint32_t size, int type, int channel) {
+    if (channel != 0 || !g_tunnel.load()) return g_game_send_orig(self, to, data, size, type, channel);
+    const bool reliable = type == k_EP2PSendReliable || type == k_EP2PSendReliableWithBuffering;
+    return g_router && g_router(to, static_cast<const uint8_t*>(data), size, reliable);
+}
+
+bool hk_game_available(void* self, uint32_t* size, int channel) {
+    if (channel != 0 || !g_tunnel.load()) return g_game_avail_orig(self, size, channel);
+    // Whatever Steam still has on the game's channel comes from outside the tunnel: read and drop it.
+    uint32_t n = 0;
+    for (int guard = 0; guard < 64 && g_game_avail_orig(self, &n, 0); ++guard) {
+        std::vector<uint8_t> junk(n ? n : 1);
+        uint64_t from = 0;
+        uint32_t got = 0;
+        if (!g_game_read_orig(self, junk.data(), static_cast<uint32_t>(junk.size()), &got, &from, 0)) break;
+        if (g_dropped_steam.fetch_add(1) < 10) {
+            LOG_INFO("[coop] Steam: a packet from %016llx on the game's own channel dropped (the game's frames go "
+                     "through ours)", static_cast<unsigned long long>(from));
+        }
+    }
+    AcquireSRWLockShared(&g_frames_lock);
+    const bool any = !g_frames_in.empty();
+    if (any && size) *size = static_cast<uint32_t>(g_frames_in.front().data.size());
+    ReleaseSRWLockShared(&g_frames_lock);
+    return any;
+}
+
+bool hk_game_read(void* self, void* dest, uint32_t cap, uint32_t* size, uint64_t* from, int channel) {
+    if (channel != 0 || !g_tunnel.load()) return g_game_read_orig(self, dest, cap, size, from, channel);
+    AcquireSRWLockExclusive(&g_frames_lock);
+    if (g_frames_in.empty()) {
+        ReleaseSRWLockExclusive(&g_frames_lock);
+        return false;
+    }
+    GameFrameIn f = std::move(g_frames_in.front());
+    g_frames_in.pop_front();
+    ReleaseSRWLockExclusive(&g_frames_lock);
+    if (f.data.size() > cap) return false;  // as Steam: the caller's buffer comes from the size it was told
+    std::memcpy(dest, f.data.data(), f.data.size());
+    if (size) *size = static_cast<uint32_t>(f.data.size());
+    if (from) *from = f.from;
+    return true;
+}
 
 bool hk_close_session(void* self, uint64_t peer) {
     if (g_block_close.load()) {
@@ -641,6 +715,12 @@ void hook_networking_instance(void* net) {
             g_net_vtable_orig = vt;
             g_close_session_orig = reinterpret_cast<NetPeerOnlyFn>(vt[4]);
             g_net_vtable_copy[4] = reinterpret_cast<void*>(&hk_close_session);
+            g_game_send_orig = reinterpret_cast<NetSendFn>(vt[0]);
+            g_game_avail_orig = reinterpret_cast<NetAvailFn>(vt[1]);
+            g_game_read_orig = reinterpret_cast<NetReadFn>(vt[2]);
+            g_net_vtable_copy[0] = reinterpret_cast<void*>(&hk_game_send);
+            g_net_vtable_copy[1] = reinterpret_cast<void*>(&hk_game_available);
+            g_net_vtable_copy[2] = reinterpret_cast<void*>(&hk_game_read);
             *static_cast<void***>(net) = g_net_vtable_copy;
         }
     } else if (vt == g_net_vtable_orig) {
@@ -650,6 +730,24 @@ void hook_networking_instance(void* net) {
 }
 
 }  // namespace
+
+void tunnel_game_frames(FrameRouter router) {
+    if (g_tunnel.load() || !router) return;
+    g_router = std::move(router);
+    g_tunnel = true;
+    block_game_session_close(true);
+    LOG_INFO("[coop] Steam: the game's session frames go through our channel (D1)");
+}
+
+bool game_frame_in(uint64_t from, const uint8_t* data, uint32_t size) {
+    if (!g_tunnel.load() || !data || !size) return false;
+    AcquireSRWLockExclusive(&g_frames_lock);
+    const bool room = g_frames_in.size() < kFramesInMax;
+    if (room) g_frames_in.push_back({from, std::vector<uint8_t>(data, data + size)});
+    ReleaseSRWLockExclusive(&g_frames_lock);
+    if (!room && g_dropped_full.fetch_add(1) < 10) LOG_ERROR("[coop] Steam: the game's frame queue is full; a frame dropped");
+    return room;
+}
 
 void block_game_session_close(bool on) {
     if (g_block_close.exchange(on) != on) {
@@ -793,6 +891,9 @@ void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>&
                          std::function<void(std::vector<uint64_t>)> done) {
     Bypass bypass;
     if (!g_mm) return done({});
+    // Remastered (D3): only Remastered worlds until joins across the games exist (PTDE's lobbies share app 480).
+    g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
+                                          k_ELobbyComparisonEqual);
     for (const auto& kv : equal) {
         g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
     }
@@ -991,6 +1092,13 @@ void net_queue(NetCmd&& c) {
 bool send(uint64_t to, const void* data, uint32_t size, bool reliable) {
     if (!g_net || !to) return false;
     g_accepted.insert(to);
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    net_queue({NetCmd::kSend, reliable, to, std::vector<uint8_t>(bytes, bytes + size)});
+    return true;
+}
+
+bool send_from_any_thread(uint64_t to, const void* data, uint32_t size, bool reliable) {
+    if (!g_net || !to) return false;
     const auto* bytes = static_cast<const uint8_t*>(data);
     net_queue({NetCmd::kSend, reliable, to, std::vector<uint8_t>(bytes, bytes + size)});
     return true;

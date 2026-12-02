@@ -620,8 +620,9 @@ constexpr uint8_t kNetExtra = 64;   // NetExtraMsg: an item of the game's networ
 
 #pragma pack(push, 1)
 // kGameFrame. `data` follows the struct (size bytes).
-// - Between two Remastered games (D1): the game's DLNR packet as Steam would have carried it, unencrypted:
-//   [header byte: kind bits 0-2, sub-channel bits 3-5][frame]; `kind` and `sub` repeat the header's.
+// - Between two Remastered games (D1): the game's DLNR packet as Steam would have carried it (taken at the game's
+//   ISteamNetworking, steam.cpp): [header byte: kind bits 0-2, sub-channel bits 3-5, 0x40 encrypted when the
+//   session has keys][frame]; `kind` and `sub` repeat the header's.
 // - Across games (cross, D2): kind 0, sub 1 reliable / 0 unreliable (what the sending game asked for), data one
 //   canonical PTDE session frame: [u32 type][u32 size][PTDE-layout payload], size + 8 <= 0x800.
 // Sent reliable exactly when the game asked for reliable (flags kFrameReliable).
@@ -634,8 +635,8 @@ struct GameFrameMsg {
     uint32_t size;  // bytes of data behind this struct
 };
 constexpr uint8_t kFrameReliable = 0x01;
-constexpr uint32_t kGameFrameMax = 0x1000;  // a frame's data at most (Steam's unreliable limit is 1200 bytes; the
-                                            // game's reliable frames stay well below this)
+constexpr uint32_t kGameFrameMax = 0x10000;  // a frame's data at most: what Remastered's session pump reads
+                                             // (0x10B9F10); unreliable ones stay under Steam's 1200 bytes
 
 // kNetExtra (online-extras-design.md section 4). `data` follows the struct, in canonical PTDE layout (D2).
 struct NetExtraMsg {

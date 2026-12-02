@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+//
+// Cross-play translation, the Remastered half (crossplay.h; ds1sc-re/remastered-port/crossplay-design.md sections
+// 2-9). Frames of the PTDE peers arrive here canonical (PTDE layout, plaintext) and leave here canonical; nothing
+// else in either build converts a game frame. Built twice: into the dll, and with CROSSPLAY_OFFLINE into
+// tests/dsr/crossplay_test.exe (the Translator only, no game memory).
+#include "crossplay.h"
+
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+
+namespace coop::crossplay {
+
+namespace {
+
+struct PcMap {
+    uint32_t event;
+    uint16_t n_ptde, n_dsr;
+    const uint16_t* p2d;  // PTDE PC -> Remastered PC (n_ptde entries)
+    const uint16_t* d2p;  // Remastered PC -> PTDE PC (n_dsr entries)
+};
+struct MsbRemap {
+    uint32_t map;  // area << 24 | block << 16
+    uint8_t kind;  // 0 enemy, 1 object, 2 collision
+    uint16_t n_ptde, n_dsr;
+    const int16_t* p2d;
+    const int16_t* d2p;
+};
+#include "crossplay_tables.inc"
+
+uint32_t rd32(const std::vector<uint8_t>& d, size_t at) {
+    uint32_t v = 0;
+    std::memcpy(&v, d.data() + at, 4);
+    return v;
+}
+uint16_t rd16(const std::vector<uint8_t>& d, size_t at) {
+    uint16_t v = 0;
+    std::memcpy(&v, d.data() + at, 2);
+    return v;
+}
+void wr32(std::vector<uint8_t>& d, size_t at, uint32_t v) { std::memcpy(d.data() + at, &v, 4); }
+void wr16(std::vector<uint8_t>& d, size_t at, uint16_t v) { std::memcpy(d.data() + at, &v, 2); }
+
+template <size_t N>
+bool in_sorted(const uint32_t (&list)[N], uint32_t v) {
+    return std::binary_search(list, list + N, v);
+}
+
+Verdict drop(const char** why, const char* reason) {
+    if (why) *why = reason;
+    return Verdict::Drop;
+}
+
+Frame make(uint32_t type, size_t size) {
+    Frame f;
+    f.type = type;
+    f.data.assign(size, 0);
+    return f;
+}
+
+const MsbRemap* find_remap(uint32_t map, int kind) {
+    for (const MsbRemap& r : kMsbRemaps) {
+        if (r.map == (map & 0xFFFF0000u) && r.kind == kind) return &r;
+    }
+    return nullptr;
+}
+
+// Types whose net handles sit where this build has not decoded them (20/21 the enemy control table, 48/49 NPC
+// summons, 53 the enemy table message): they pass only while no map with an enemy remap is loaded.
+bool handle_layout_unknown(uint32_t type) {
+    return type == 20 || type == 21 || type == 48 || type == 49 || type == 53;
+}
+
+constexpr uint32_t kMaxCanonical = 0x7F8;  // payload: size + 8 <= 0x800 in both games
+constexpr uint32_t kHighestPtdeType = 0x3B;  // PTDE's queues hold types below 0x3C (0xD28270)
+
+}  // namespace
+
+// ---------------------------------------------------------------- tables
+
+int Translator::remap_index(uint32_t map_id, int kind, int index, bool to_dsr) {
+    const MsbRemap* r = find_remap(map_id, kind);
+    if (!r || index < 0) return index;
+    const int n_from = to_dsr ? r->n_ptde : r->n_dsr;
+    const int n_to = to_dsr ? r->n_dsr : r->n_ptde;
+    if (index < n_from) return (to_dsr ? r->p2d : r->d2p)[index];
+    return index + (n_to - n_from);  // parts made at run time follow the MSB list (likely; section 6.2)
+}
+
+int Translator::map_pc(uint32_t event, int pc, bool to_dsr) {
+    if (in_sorted(kPcDropped, event)) return -1;
+    if (to_dsr ? in_sorted(kPcPtdeOnly, event) : in_sorted(kPcDsrOnly, event)) return -1;
+    const PcMap* end = kPcMaps + sizeof(kPcMaps) / sizeof(kPcMaps[0]);
+    const PcMap* m = std::lower_bound(kPcMaps, end, event, [](const PcMap& a, uint32_t e) { return a.event < e; });
+    if (m == end || m->event != event) return pc;
+    const int n_from = to_dsr ? m->n_ptde : m->n_dsr;
+    const int n_to = to_dsr ? m->n_dsr : m->n_ptde;
+    if (pc < 0) return -1;
+    if (pc == n_from) return n_to;  // past the last instruction: the event's end
+    if (pc > n_from) return -1;
+    return (to_dsr ? m->p2d : m->d2p)[pc];
+}
+
+bool Translator::speffect_in_ptde(uint32_t id) { return !in_sorted(kDsrOnlySpEffect, id); }
+bool Translator::bullet_in_ptde(uint32_t id) { return !in_sorted(kDsrOnlyBullet, id); }
+
+bool Translator::enemy_remap_active() const {
+    if (!world_.map_of_block) return false;  // unknown world: remaps off (crossplay.h set_world)
+    for (int b = 0; b < 32; ++b) {
+        const uint32_t map = world_.map_of_block(b);
+        if (map && find_remap(map, 0)) return true;
+    }
+    return false;
+}
+
+bool Translator::remap_net(uint32_t* handle, bool to_dsr) const {
+    const uint32_t v = *handle;
+    if (v == 0xFFFFFFFFu || (v & 0xFFFF) == 0xFFFF) return true;
+    if (!world_.map_of_block) return true;
+    const int block = static_cast<int>((v >> 11) & 0x1F);
+    const uint32_t map = world_.map_of_block(block);
+    if (!map) return true;  // a player's block (the world's block count) or a block we cannot name
+    const int place = remap_index(map, 0, static_cast<int>(v & 0x7FF), to_dsr);
+    if (place < 0 || place > 0x7FF) return false;
+    *handle = (v & ~0x7FFu) | static_cast<uint32_t>(place);
+    return true;
+}
+
+bool Translator::remap_chr(uint32_t* handle, bool to_dsr) const {
+    const uint32_t v = *handle;
+    if ((v & 0xF0000000u) != 0x10000000u || !world_.map_of_block) return true;
+    const uint32_t map = world_.map_of_block(static_cast<int>((v >> 14) & 0x3FFF));
+    if (!map) return true;
+    const int place = remap_index(map, 0, static_cast<int>(v & 0x3FFF), to_dsr);
+    if (place < 0 || place > 0x3FFF) return false;
+    *handle = (v & ~0x3FFFu) | static_cast<uint32_t>(place);
+    return true;
+}
+
+// ---------------------------------------------------------------- per-type helpers
+
+// Lists of {u32 net handle, ...}: a handle with no counterpart becomes -1, as the senders mark unused entries.
+Verdict Translator::handles_u32(Frame& f, uint32_t first, uint32_t stride, bool to_dsr, const char** why) const {
+    int kept = 0, total = 0;
+    for (size_t o = first; o + 4 <= f.data.size(); o += stride) {
+        uint32_t h = rd32(f.data, o);
+        if (h == 0xFFFFFFFFu) continue;
+        ++total;
+        if (remap_net(&h, to_dsr)) {
+            ++kept;
+        } else {
+            h = 0xFFFFFFFFu;
+        }
+        wr32(f.data, o, h);
+    }
+    if (total && !kept) return drop(why, "every character is one the other game lacks");
+    return Verdict::Ok;
+}
+
+Verdict Translator::handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required, const char** why) const {
+    if (f.data.size() < at + 2) return drop(why, "too short for its handle");
+    uint32_t h = rd16(f.data, at);
+    if (h == 0xFFFF) return Verdict::Ok;
+    if (!remap_net(&h, to_dsr)) {
+        if (required) return drop(why, "a character the other game lacks");
+        h = 0xFFFF;
+    }
+    wr16(f.data, at, static_cast<uint16_t>(h));
+    return Verdict::Ok;
+}
+
+// Type 15: [u32 n1][" JBO" block][u32 n2]["CHR " block]; a block = u64 magic, entries {u32 map, u32 bytes (12 +
+// bits), u32 count, bits}, ending {-1, 0, 0}. Writers PTDE 0xE90990/0xE92080 and 0xE3E540/0xE42080 (verified).
+Verdict Translator::type15(Frame& f, bool to_dsr, const char** why) const {
+    const std::vector<uint8_t>& d = f.data;
+    std::vector<uint8_t> out;
+    size_t at = 0;
+    static const uint64_t kMagic[2] = {0x100512004F424A20ull, 0x1008030043485220ull};
+    const int kinds[2] = {1, 0};  // objects, then characters
+    for (int part = 0; part < 2; ++part) {
+        if (at + 4 > d.size()) return drop(why, "type 15 too short");
+        const uint32_t n = rd32(d, at);
+        const size_t begin = at + 4, end = begin + n;
+        if (end > d.size() || n < 8 + 12) return drop(why, "type 15 block size");
+        uint64_t magic = 0;
+        std::memcpy(&magic, d.data() + begin, 8);
+        if (magic != kMagic[part]) return drop(why, "type 15 magic");
+        std::vector<uint8_t> block(d.begin() + begin, d.begin() + begin + 8);
+        size_t o = begin + 8;
+        bool ended = false;
+        while (o + 12 <= end) {
+            const uint32_t map = rd32(d, o), bytes = rd32(d, o + 4), count = rd32(d, o + 8);
+            if (map == 0xFFFFFFFFu) {
+                block.insert(block.end(), d.begin() + o, d.begin() + o + 12);
+                o += 12;
+                ended = true;
+                break;
+            }
+            if (bytes < 12 || o + bytes > end || bytes - 12 < (count + 7) / 8) return drop(why, "type 15 entry");
+            const MsbRemap* r = find_remap(map, kinds[part]);
+            if (!r) {
+                block.insert(block.end(), d.begin() + o, d.begin() + o + bytes);
+                o += bytes;
+                continue;
+            }
+            const int n_from = to_dsr ? r->n_ptde : r->n_dsr, n_to = to_dsr ? r->n_dsr : r->n_ptde;
+            uint32_t new_count = 0;
+            if (static_cast<int>(count) >= n_from) {
+                new_count = count + static_cast<uint32_t>(n_to - n_from);
+            } else {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const int j = remap_index(map, kinds[part], static_cast<int>(i), to_dsr);
+                    if (j >= 0) new_count = std::max(new_count, static_cast<uint32_t>(j) + 1);
+                }
+            }
+            const uint32_t new_bytes = 12 + (new_count + 7) / 8;
+            const size_t base = block.size();
+            block.resize(base + new_bytes, 0);
+            wr32(block, base, map);
+            wr32(block, base + 4, new_bytes);
+            wr32(block, base + 8, new_count);
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!((d[o + 12 + i / 8] >> (i % 8)) & 1)) continue;
+                const int j = remap_index(map, kinds[part], static_cast<int>(i), to_dsr);
+                if (j < 0 || static_cast<uint32_t>(j) >= new_count) continue;
+                block[base + 12 + j / 8] |= static_cast<uint8_t>(1u << (j % 8));
+            }
+            o += bytes;
+        }
+        if (!ended || o != end) return drop(why, "type 15 list end");
+        const size_t len_at = out.size();
+        out.resize(len_at + 4);
+        wr32(out, len_at, static_cast<uint32_t>(block.size()));
+        out.insert(out.end(), block.begin(), block.end());
+        at = end;
+    }
+    if (at != d.size()) return drop(why, "type 15 trailing bytes");
+    f.data.swap(out);
+    return Verdict::Ok;
+}
+
+// Type 40: {u8 0, u8 0, u16 n, u32 map, n x u16 object index} (verified both games).
+Verdict Translator::type40(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() < 8) return drop(why, "type 40 too short");
+    const uint32_t n = rd16(f.data, 2), map = rd32(f.data, 4);
+    if (f.data.size() != 8 + n * 2) return drop(why, "type 40 size");
+    if (!find_remap(map, 1)) return Verdict::Ok;
+    std::vector<uint8_t> out(f.data.begin(), f.data.begin() + 8);
+    uint16_t kept = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const int j = remap_index(map, 1, rd16(f.data, 8 + i * 2), to_dsr);
+        if (j < 0 || j > 0xFFFF) continue;
+        out.resize(out.size() + 2);
+        wr16(out, out.size() - 2, static_cast<uint16_t>(j));
+        ++kept;
+    }
+    if (!kept) return drop(why, "objects the other game lacks");
+    wr16(out, 2, kept);
+    f.data.swap(out);
+    return Verdict::Ok;
+}
+
+// Type 41: {0, 0, u16 n, u32 map, n x {u32 index (bits 0-11) | time x 100 << 12 | stopped << 31, u32 state}}.
+Verdict Translator::type41(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() < 8) return drop(why, "type 41 too short");
+    const uint32_t n = rd16(f.data, 2), map = rd32(f.data, 4);
+    if (f.data.size() != 8 + n * 8) return drop(why, "type 41 size");
+    if (!find_remap(map, 1)) return Verdict::Ok;
+    std::vector<uint8_t> out(f.data.begin(), f.data.begin() + 8);
+    uint16_t kept = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t packed = rd32(f.data, 8 + i * 8);
+        const int j = remap_index(map, 1, static_cast<int>(packed & 0xFFF), to_dsr);
+        if (j < 0 || j > 0xFFF) continue;
+        const size_t o = out.size();
+        out.resize(o + 8);
+        wr32(out, o, (packed & ~0xFFFu) | static_cast<uint32_t>(j));
+        wr32(out, o + 4, rd32(f.data, 8 + i * 8 + 4));
+        ++kept;
+    }
+    if (!kept) return drop(why, "objects the other game lacks");
+    wr16(out, 2, kept);
+    f.data.swap(out);
+    return Verdict::Ok;
+}
+
+// Type 42, floor items (section 3.7): {u16 1, u16 subtype} + payload. Entries: PTDE 0x90 bytes, Remastered 0x9C (the
+// first 0x90 in PTDE's layout). Subtype 6 gives items: PTDE {u32 n, 6 x 16 bytes}, Remastered {u32 handle} (the
+// client gives itself its own copy's items).
+Verdict Translator::type42(const Frame& in, Peer& peer, Out& out, bool to_dsr, const char** why) {
+    const std::vector<uint8_t>& d = in.data;
+    if (d.size() < 4) return drop(why, "type 42 too short");
+    const uint16_t sub = rd16(d, 2);
+    const size_t ptde_entry = 0x90, dsr_entry = 0x9C;
+    switch (sub) {
+    case 0:
+        if (d.size() != 4) return drop(why, "type 42/0 size");
+        out.frames.push_back(in);
+        return Verdict::Ok;
+    case 1:
+    case 2:
+    case 5:
+        if (d.size() != 8) return drop(why, "type 42 size");
+        if (sub == 5 && !to_dsr) peer.pickup = rd32(d, 4);  // our game asks this PTDE host for the entry
+        out.frames.push_back(in);
+        return Verdict::Ok;
+    case 3:
+    case 4: {
+        const size_t from = 4 + (to_dsr ? ptde_entry : dsr_entry), to = 4 + (to_dsr ? dsr_entry : ptde_entry);
+        if (d.size() != from) return drop(why, "type 42 entry size");
+        Frame f = make(42, to);
+        std::memcpy(f.data.data(), d.data(), 4 + ptde_entry);
+        const uint32_t handle = rd32(d, 4);
+        Entry& e = entries_[handle];
+        std::memcpy(e.ptde, d.data() + 4, ptde_entry);
+        if (to_dsr) {
+            // Remastered's 12 extra bytes: what our game last had for this entry, else zero (meaning not read;
+            // runtime check, section 3.7).
+            if (e.has_extra) std::memcpy(f.data.data() + 4 + ptde_entry, e.extra, 12);
+        } else {
+            std::memcpy(e.extra, d.data() + 4 + ptde_entry, 12);
+            e.has_extra = true;
+        }
+        out.frames.push_back(std::move(f));
+        return Verdict::Ok;
+    }
+    case 6:
+        if (to_dsr) {
+            if (d.size() != 4 + 0x64) return drop(why, "type 42/6 size");
+            if (peer.pickup == 0xFFFFFFFFu) return drop(why, "type 42/6 with no pickup asked");
+            Frame f = make(42, 8);
+            std::memcpy(f.data.data(), d.data(), 4);
+            wr32(f.data, 4, peer.pickup);
+            peer.pickup = 0xFFFFFFFFu;
+            out.frames.push_back(std::move(f));
+            return Verdict::Ok;
+        } else {
+            if (d.size() != 8) return drop(why, "type 42/6 size");
+            auto it = entries_.find(rd32(d, 4));
+            if (it == entries_.end()) return drop(why, "type 42/6 for an entry never seen");
+            Frame f = make(42, 4 + 0x64);
+            std::memcpy(f.data.data(), d.data(), 4);
+            std::memcpy(f.data.data() + 4, it->second.ptde + 0x2C, 0x64);  // n items, 6 x {id, -1, count, durability}
+            if (rd32(f.data, 4) > 6) return drop(why, "type 42/6 item count");
+            out.frames.push_back(std::move(f));
+            return Verdict::Ok;
+        }
+    default:
+        return drop(why, "type 42 subtype unknown");
+    }
+}
+
+// Type 47 (section 3.8): {u16 0, u16 kind, u32 payload size, u32 event, u16 slot, u16, payload}; PC at 0x14 (kind 1)
+// or 0x18 (kind 2).
+Verdict Translator::type47(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() < 0x10) return drop(why, "type 47 too short");
+    const uint16_t kind = rd16(f.data, 2);
+    if (f.data.size() != 0x10 + rd32(f.data, 4)) return drop(why, "type 47 size");
+    const size_t pc_at = kind == 1 ? 0x14 : kind == 2 ? 0x18 : 0;
+    if (!pc_at || f.data.size() < pc_at + 2) return drop(why, "type 47 kind");
+    const int pc = map_pc(rd32(f.data, 8), rd16(f.data, pc_at), to_dsr);
+    if (pc < 0 || pc > 0xFFFF) return drop(why, "type 47 event the other game runs differently");
+    wr16(f.data, pc_at, static_cast<uint16_t>(pc));
+    return Verdict::Ok;
+}
+
+// Types 58/59 toward PTDE (section 3.2): 58 = {u32 count, u32 time} announces count entries that follow in 59 chunks
+// (u32 SpEffect id << 15 | remaining). Entries with a Remastered-only id are left out, so the 58 waits for its 59s.
+Verdict Translator::sp_hold(const Frame& in, Peer& peer, Out& out, const char** why) const {
+    auto flush = [&]() {
+        Frame f58 = make(58, 8);
+        wr32(f58.data, 0, static_cast<uint32_t>(peer.sp_entries.size()));
+        wr32(f58.data, 4, peer.sp_time);
+        out.frames.push_back(std::move(f58));
+        for (size_t i = 0; i < peer.sp_entries.size(); i += 127) {  // chunks of at most 0x1FC bytes
+            const size_t n = std::min<size_t>(127, peer.sp_entries.size() - i);
+            Frame f59 = make(59, n * 4);
+            std::memcpy(f59.data.data(), &peer.sp_entries[i], n * 4);
+            out.frames.push_back(std::move(f59));
+        }
+        peer.sp_holding = false;
+        peer.sp_entries.clear();
+    };
+    if (in.type == 58) {
+        if (in.data.size() != 8) return drop(why, "type 58 size");
+        if (peer.sp_holding) flush();  // the previous list never completed: send what came
+        peer.sp_count = rd32(in.data, 0);
+        peer.sp_time = rd32(in.data, 4);
+        peer.sp_seen = 0;
+        peer.sp_entries.clear();
+        peer.sp_holding = true;
+        if (peer.sp_count == 0) flush();
+        return Verdict::Ok;
+    }
+    if (in.data.size() % 4) return drop(why, "type 59 size");
+    std::vector<uint32_t> kept;
+    for (size_t o = 0; o < in.data.size(); o += 4) {
+        const uint32_t e = rd32(in.data, o);
+        if (speffect_in_ptde(e >> 15)) kept.push_back(e);
+    }
+    if (!peer.sp_holding) {
+        if (kept.empty()) return drop(why, "Remastered-only SpEffects");
+        Frame f59 = make(59, kept.size() * 4);
+        std::memcpy(f59.data.data(), kept.data(), kept.size() * 4);
+        out.frames.push_back(std::move(f59));
+        return Verdict::Ok;
+    }
+    peer.sp_entries.insert(peer.sp_entries.end(), kept.begin(), kept.end());
+    peer.sp_seen += static_cast<uint32_t>(in.data.size() / 4);
+    if (peer.sp_seen >= peer.sp_count) flush();
+    return Verdict::Ok;
+}
+
+// ---------------------------------------------------------------- PTDE -> Remastered
+
+Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out& out, const char** why) {
+    const std::vector<uint8_t>& d = in.data;
+    if (d.size() > kMaxCanonical) return drop(why, "larger than a session frame");
+    if (in.type > kHighestPtdeType) return drop(why, "no such PTDE type");
+    Frame f = in;
+    switch (in.type) {
+    case 1: {  // player state: 0x1C / 0x24 -> 0x28 (section 3.1)
+        if (d.size() != 0x1C && d.size() != 0x24) return drop(why, "type 1 size");
+        f = make(1, 0x28);
+        std::memcpy(f.data.data(), d.data(), 0x18);
+        // Movement class from PTC's kGait (D37); until the first Info, the walking class.
+        f.data[0x18] = static_cast<uint8_t>(peer.gait >= 0 && peer.gait <= 3 ? peer.gait : 1);
+        f.data[0x19] = d.size() == 0x24 ? 1 : 0;
+        std::memcpy(f.data.data() + 0x1C, d.data() + 0x18, d.size() - 0x18);
+        break;
+    }
+    case 6: {  // player data: 0x110 -> 0x120 (section 3.2)
+        if (d.size() != 0x110) return drop(why, "type 6 size");
+        f = make(6, 0x120);
+        std::memcpy(f.data.data(), d.data(), 0x50);
+        // D38: PTDE's +0x111/+0x112 (carried by PTC), else ours; +0x54/+0x58/+0x5C what our game has.
+        f.data[0x50] = static_cast<uint8_t>(peer.pgd111 >= 0 ? peer.pgd111 : local.pgd119);
+        f.data[0x51] = static_cast<uint8_t>(peer.pgd112 >= 0 ? peer.pgd112 : local.pgd11a);
+        f.data[0x52] = d[0x50];
+        wr32(f.data, 0x54, local.pgd11c);
+        wr32(f.data, 0x58, local.pgd1b8);
+        f.data[0x5C] = local.b5c;
+        std::memcpy(f.data.data() + 0x60, d.data() + 0x54, 0x2C);  // name: wchar[22] -> wchar[24]
+        std::memcpy(f.data.data() + 0x90, d.data() + 0x80, 0x90);
+        break;
+    }
+    case 10: {  // equipment: 0x70 -> 0x6C (section 3.3)
+        if (d.size() != 0x70) return drop(why, "type 10 size");
+        f = make(10, 0x6C);
+        std::memcpy(f.data.data(), d.data(), 0x58);
+        std::memcpy(f.data.data() + 0x58, d.data() + 0x5C, 0x14);
+        break;
+    }
+    case 13:
+    case 32:
+    case 36:
+        return drop(why, "no Remastered reader (section 3.11)");
+    case 18:
+        return drop(why, "type 18 layout not captured yet (D36)");
+    case 34: {  // SpEffect on a character: 12 bytes -> 8 (section 3.5), or 76 for the sender's own player
+        if (d.size() != 12) return drop(why, "type 34 size");
+        const uint32_t d0 = rd32(d, 0), id = rd32(d, 4) & 0x1FFFF, time = rd32(d, 8) & 0x3FFFFFFF;
+        if (d0 & 0x10000) {
+            if (peer.number < 0 || static_cast<int>(d0 & 0xFFFF) != peer.number) {
+                return drop(why, "type 34 on another member's player");
+            }
+            f = make(76, 8);
+            wr32(f.data, 0, id);
+            wr32(f.data, 4, time);
+            break;
+        }
+        uint32_t h = d0 & 0xFFFF;
+        if (!remap_net(&h, true)) return drop(why, "type 34 on a character Remastered lacks");
+        const uint64_t v = (h & 0xFFFFull) | (static_cast<uint64_t>(id) << 17) | (static_cast<uint64_t>(time) << 34);
+        f = make(34, 8);
+        std::memcpy(f.data.data(), &v, 8);
+        break;
+    }
+    case 35: {  // SpEffect request: 4 -> 0x10 (section 3.6)
+        if (d.size() != 4) return drop(why, "type 35 size");
+        f = make(35, 0x10);
+        std::memcpy(f.data.data(), d.data(), 4);
+        std::memcpy(f.data.data() + 4, local.aim, 12);
+        break;
+    }
+    case 42:
+        return type42(in, peer, out, true, why);
+    case 47:
+        if (type47(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 15:
+        if (type15(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 40:
+        if (type40(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 41:
+        if (type41(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 3:
+        if (d.size() != 0x60) return drop(why, "type 3 size");
+        if (handles_u32(f, 0, 12, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 4:
+        if (d.size() != 0x50) return drop(why, "type 4 size");
+        if (handles_u32(f, 0, 8, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 33:
+        if (d.size() % 12) return drop(why, "type 33 size");
+        if (handles_u32(f, 0, 12, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 11:
+        if (handle_u16(f, 2, true, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 16:
+        if (handle_u16(f, 0x20, true, true, why) == Verdict::Drop || handle_u16(f, 0x22, true, true, why) == Verdict::Drop) {
+            return Verdict::Drop;
+        }
+        break;
+    case 17:
+    case 46:
+    case 54:
+        if (handle_u16(f, 0, true, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    default:
+        if (handle_layout_unknown(in.type) && enemy_remap_active()) {
+            return drop(why, "handles not decoded while a remapped map is loaded");
+        }
+        break;
+    }
+    out.frames.push_back(std::move(f));
+    // A PTDE host never sends 68; a Remastered joiner may wait for it: an empty one right after the host's 5, the
+    // native order (section 4.1).
+    if (in.type == 5 && peer.host && !peer.sent_68) {
+        out.frames.push_back(make(68, 0x19));
+        peer.sent_68 = true;
+    }
+    return Verdict::Ok;
+}
+
+// ---------------------------------------------------------------- Remastered -> PTDE
+
+Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out& out, const char** why) {
+    const std::vector<uint8_t>& d = in.data;
+    if (d.size() > kMaxCanonical) return drop(why, "larger than a session frame");
+    Frame f = in;
+    switch (in.type) {
+    case 1: {  // 0x28 -> 0x1C / 0x24
+        if (d.size() != 0x28) return drop(why, "type 1 size");
+        const bool lock = d[0x19] != 0;
+        f = make(1, lock ? 0x24 : 0x1C);
+        std::memcpy(f.data.data(), d.data(), 0x18);
+        std::memcpy(f.data.data() + 0x18, d.data() + 0x1C, lock ? 12 : 4);
+        break;
+    }
+    case 6: {  // 0x120 -> 0x110
+        if (d.size() != 0x120) return drop(why, "type 6 size");
+        f = make(6, 0x110);
+        std::memcpy(f.data.data(), d.data(), 0x50);
+        f.data[0x50] = d[0x52];
+        std::memcpy(f.data.data() + 0x54, d.data() + 0x60, 0x2A);  // 21 characters, then the NUL
+        std::memcpy(f.data.data() + 0x80, d.data() + 0x90, 0x90);
+        break;
+    }
+    case 10: {  // 0x6C -> 0x70
+        if (d.size() != 0x6C) return drop(why, "type 10 size");
+        f = make(10, 0x70);
+        std::memcpy(f.data.data(), d.data(), 0x58);
+        std::memcpy(f.data.data() + 0x5C, d.data() + 0x58, 0x14);
+        break;
+    }
+    case 13:
+    case 32:
+    case 36:
+        return drop(why, "no Remastered sender (section 3.11)");
+    case 18:
+        return drop(why, "type 18 layout not captured yet (D36)");
+    case 34: {  // 8 -> 12
+        if (d.size() != 8) return drop(why, "type 34 size");
+        uint64_t v = 0;
+        std::memcpy(&v, d.data(), 8);
+        if ((v >> 16) & 1) return drop(why, "type 34 player flag (Remastered uses 76)");
+        const uint32_t id = static_cast<uint32_t>((v >> 17) & 0x1FFFF);
+        if (!speffect_in_ptde(id)) return drop(why, "Remastered-only SpEffect");
+        uint32_t h = static_cast<uint32_t>(v & 0xFFFF);
+        if (!remap_net(&h, false)) return drop(why, "type 34 on a character PTDE lacks");
+        f = make(34, 12);
+        wr32(f.data, 0, h & 0xFFFF);
+        wr32(f.data, 4, id);
+        wr32(f.data, 8, static_cast<uint32_t>(v >> 34) & 0x3FFFFFFF);
+        break;
+    }
+    case 76: {  // SpEffect on our own player -> 34 with the player flag and our number
+        if (d.size() != 8) return drop(why, "type 76 size");
+        const uint32_t id = rd32(d, 0);
+        if (!speffect_in_ptde(id)) return drop(why, "Remastered-only SpEffect");
+        if (local.number < 0 || local.number > 0xFFFF) return drop(why, "type 76 before our player number is known");
+        f = make(34, 12);
+        wr32(f.data, 0, 0x10000u | static_cast<uint32_t>(local.number));
+        wr32(f.data, 4, id & 0x1FFFF);
+        wr32(f.data, 8, rd32(d, 4) & 0x3FFFFFFF);
+        break;
+    }
+    case 35: {  // 0x10 -> 4
+        if (d.size() != 0x10) return drop(why, "type 35 size");
+        if (!speffect_in_ptde(rd32(d, 0))) return drop(why, "Remastered-only SpEffect");
+        f = make(35, 4);
+        std::memcpy(f.data.data(), d.data(), 4);
+        break;
+    }
+    case 75: {  // a joiner's list check: a PTDE member never answers, so answer for it: "not in my list" (4.1)
+        Frame a = make(74, 8);
+        out.replies.push_back(std::move(a));
+        return Verdict::Ok;
+    }
+    case 42:
+        return type42(in, peer, out, false, why);
+    case 47:
+        if (type47(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 15:
+        if (type15(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 40:
+        if (type40(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 41:
+        if (type41(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 58:
+    case 59:
+        return sp_hold(in, peer, out, why);
+    case 3:
+        if (d.size() != 0x60) return drop(why, "type 3 size");
+        if (handles_u32(f, 0, 12, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 4:
+        if (d.size() != 0x50) return drop(why, "type 4 size");
+        if (handles_u32(f, 0, 8, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 33:
+        if (d.size() % 12) return drop(why, "type 33 size");
+        if (handles_u32(f, 0, 12, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 11:
+        if (handle_u16(f, 2, false, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 16:
+        if (handle_u16(f, 0x20, false, true, why) == Verdict::Drop ||
+            handle_u16(f, 0x22, false, true, why) == Verdict::Drop) {
+            return Verdict::Drop;
+        }
+        break;
+    case 17:
+    case 46:
+    case 54:
+        if (handle_u16(f, 0, false, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    default:
+        if (in.type > kHighestPtdeType) return drop(why, "Remastered-only type (section 4)");
+        if (handle_layout_unknown(in.type) && enemy_remap_active()) {
+            return drop(why, "handles not decoded while a remapped map is loaded");
+        }
+        break;
+    }
+    out.frames.push_back(std::move(f));
+    return Verdict::Ok;
+}
+
+// ---------------------------------------------------------------- drop counts
+
+namespace {
+std::mutex g_drop_lock;
+std::vector<DropCount> g_drops;
+}  // namespace
+
+void note_drop(bool to_ptde, uint32_t type, const char* why) {
+    std::lock_guard<std::mutex> lock(g_drop_lock);
+    const std::string w = why ? why : "?";
+    for (DropCount& c : g_drops) {
+        if (c.to_ptde == to_ptde && c.type == type && c.why == w) {
+            ++c.count;
+            return;
+        }
+    }
+    g_drops.push_back({to_ptde, type, w, 1});
+}
+
+std::vector<DropCount> drop_counts() {
+    std::lock_guard<std::mutex> lock(g_drop_lock);
+    return g_drops;
+}
+
+}  // namespace coop::crossplay
+
+
+// ---------------------------------------------------------------- runtime (the dll only)
+#ifndef CROSSPLAY_OFFLINE
+#include "../../shared/protocol.h"
+#include "game.h"
+#include "hook.h"
+#include "log.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <deque>
+
+namespace coop::crossplay {
+
+namespace {
+
+std::mutex g_lock;  // everything below
+FrameSender g_sender = nullptr;
+std::map<uint64_t, Peer> g_peers;  // the PTDE peers of our session (Hello game 0 from a protocol-10 build)
+uint64_t g_ptde_host = 0;
+struct Pending {
+    uint64_t from;
+    std::vector<uint8_t> frame;
+};
+std::deque<Pending> g_in;
+constexpr size_t kMaxQueued = 4096;
+Translator g_xlate;
+ULONGLONG g_last_report = 0;
+uint64_t g_reported_total = 0;
+
+// PlayerGameData (GameDataMan+0x10) fields for the Remastered-only parts of type 6 and for type 76 (section 3.2).
+constexpr uintptr_t kPgdNumber = 0x10;   // PTDE 0x8
+constexpr uintptr_t kPgd119 = 0x119;     // PTDE 0x111
+constexpr uintptr_t kPgd11A = 0x11A;     // PTDE 0x112
+constexpr uintptr_t kPgd11C = 0x11C;     // no PTDE twin (type 6 +0x54, sender 0x505360)
+constexpr uintptr_t kPgd1B8 = 0x1B8;     // no PTDE twin (type 6 +0x58)
+constexpr uintptr_t kType6ByteVar = 0x1C8B038;  // no PTDE twin: [var]+0xB4 is type 6 +0x5C (0x505360)
+constexpr uintptr_t kType6Byte = 0xB4;
+
+Local local_values() {
+    Local l;
+    const uintptr_t pgd = game::player_game_data();
+    if (pgd) {
+        uint32_t n = 0;
+        if (read32(pgd + kPgdNumber, &n)) l.number = static_cast<int>(n);
+        read8(pgd + kPgd119, &l.pgd119);
+        read8(pgd + kPgd11A, &l.pgd11a);
+        read32(pgd + kPgd11C, &l.pgd11c);
+        read32(pgd + kPgd1B8, &l.pgd1b8);
+    }
+    uintptr_t obj = 0;
+    if (read_ptr(va(kType6ByteVar), &obj) && obj) read8(obj + kType6Byte, &l.b5c);
+    return l;
+}
+
+bool parse(const uint8_t* p, uint32_t n, Frame* f) {
+    if (!p || n < 8) return false;
+    uint32_t type = 0, size = 0;
+    std::memcpy(&type, p, 4);
+    std::memcpy(&size, p + 4, 4);
+    if (size + 8 != n || size > 0x7F8) return false;
+    f->type = type;
+    f->data.assign(p + 8, p + n);
+    return true;
+}
+
+std::vector<uint8_t> pack(const Frame& f) {
+    std::vector<uint8_t> b(8 + f.data.size());
+    const uint32_t size = static_cast<uint32_t>(f.data.size());
+    std::memcpy(b.data(), &f.type, 4);
+    std::memcpy(b.data() + 4, &size, 4);
+    if (size) std::memcpy(b.data() + 8, f.data.data(), size);
+    return b;
+}
+
+}  // namespace
+
+void set_frame_sender(FrameSender fn) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_sender = fn;
+}
+
+void peer_game(uint64_t peer, uint8_t game) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (game == protocol::kGamePtde) {
+        Peer& p = g_peers[peer];
+        p.host = peer == g_ptde_host;
+        LOG_INFO("[coop] Cross-play: %016llx runs PTDE; its game frames are translated here",
+                 static_cast<unsigned long long>(peer));
+    } else {
+        g_peers.erase(peer);
+    }
+}
+
+void peer_gone(uint64_t peer) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_peers.erase(peer);
+    if (g_ptde_host == peer) g_ptde_host = 0;
+    for (auto it = g_in.begin(); it != g_in.end();) it = it->from == peer ? g_in.erase(it) : it + 1;
+}
+
+void set_ptde_host(uint64_t peer) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (g_ptde_host != peer) {
+        for (auto& [id, p] : g_peers) {
+            p.host = id == peer;
+            p.sent_68 = false;
+        }
+    }
+    g_ptde_host = peer;
+}
+
+void peer_gait(uint64_t peer, int gait) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_peers.find(peer);
+    if (it != g_peers.end()) it->second.gait = gait;
+}
+
+void peer_pgd(uint64_t peer, uint8_t b111, uint8_t b112) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_peers.find(peer);
+    if (it == g_peers.end()) return;
+    it->second.pgd111 = b111;
+    it->second.pgd112 = b112;
+}
+
+void peer_number(uint64_t peer, int number) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    auto it = g_peers.find(peer);
+    if (it != g_peers.end()) it->second.number = number;
+}
+
+bool is_ptde_peer(uint64_t peer) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    return g_peers.count(peer) != 0;
+}
+
+void set_world(World world) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_xlate.set_world(std::move(world));
+}
+
+void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8_t flags, const uint8_t* data,
+                   uint32_t size) {
+    (void)sub;
+    (void)flags;
+    if (game != protocol::kGamePtde || kind != 0 || !data || size < 8 || size > 0x800) {
+        note_drop(false, 0, "GameFrame not a PTDE data frame");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (!g_peers.count(from)) {
+        note_drop(false, 0, "GameFrame from a peer not known as PTDE");
+        return;
+    }
+    if (g_in.size() >= kMaxQueued) {
+        note_drop(false, 0, "receive queue full");
+        return;
+    }
+    g_in.push_back({from, std::vector<uint8_t>(data, data + size)});
+}
+
+void drain_to_game(const std::function<void(uint64_t from, const uint8_t* frame, uint32_t size)>& deliver) {
+    const Local local = local_values();
+    std::deque<Pending> batch;
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        batch.swap(g_in);
+        for (const Pending& p : batch) {
+            Frame in;
+            if (!parse(p.frame.data(), static_cast<uint32_t>(p.frame.size()), &in)) {
+                note_drop(false, 0, "malformed canonical frame");
+                continue;
+            }
+            auto it = g_peers.find(p.from);
+            if (it == g_peers.end()) continue;
+            Out out;
+            const char* why = nullptr;
+            if (g_xlate.to_dsr(in, it->second, local, out, &why) == Verdict::Drop) {
+                note_drop(false, in.type, why);
+                continue;
+            }
+            for (const Frame& f : out.replies) ready.emplace_back(p.from, pack(f));
+            for (const Frame& f : out.frames) ready.emplace_back(p.from, pack(f));
+        }
+    }
+    for (auto& [from, bytes] : ready) deliver(from, bytes.data(), static_cast<uint32_t>(bytes.size()));
+}
+
+bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
+               const std::function<void(uint64_t from, const uint8_t* frame, uint32_t size)>& reply) {
+    const Local local = local_values();
+    Frame in;
+    if (!parse(frame, size, &in)) {
+        note_drop(true, 0, "malformed game frame");
+        return true;
+    }
+    std::vector<std::vector<uint8_t>> sends, replies;
+    FrameSender sender = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        sender = g_sender;
+        auto it = g_peers.find(to);
+        if (it == g_peers.end()) {
+            note_drop(true, in.type, "to a peer not known as PTDE");
+            return true;
+        }
+        Out out;
+        const char* why = nullptr;
+        if (g_xlate.to_ptde(in, it->second, local, out, &why) == Verdict::Drop) {
+            note_drop(true, in.type, why);
+            return true;
+        }
+        for (const Frame& f : out.frames) sends.push_back(pack(f));
+        for (const Frame& f : out.replies) replies.push_back(pack(f));
+    }
+    for (const auto& b : sends) {
+        uint32_t type = 0;
+        std::memcpy(&type, b.data(), 4);
+        if (!sender || !sender(to, b.data(), static_cast<uint32_t>(b.size()), type > 4)) {
+            note_drop(true, type, "no sender or the send failed");
+        }
+    }
+    if (reply) {
+        for (const auto& b : replies) reply(to, b.data(), static_cast<uint32_t>(b.size()));
+    }
+    return true;
+}
+
+void tick() {
+    const ULONGLONG t = GetTickCount64();
+    if (t - g_last_report < 60000) return;
+    g_last_report = t;
+    const std::vector<DropCount> drops = drop_counts();
+    uint64_t total = 0;
+    for (const DropCount& c : drops) total += c.count;
+    if (total == g_reported_total) return;
+    g_reported_total = total;
+    for (const DropCount& c : drops) {
+        LOG_INFO("[coop] Cross-play drops %s type %u: %llu (%s)", c.to_ptde ? "to PTDE" : "from PTDE", c.type,
+                 static_cast<unsigned long long>(c.count), c.why.c_str());
+    }
+}
+
+}  // namespace coop::crossplay
+#endif  // CROSSPLAY_OFFLINE

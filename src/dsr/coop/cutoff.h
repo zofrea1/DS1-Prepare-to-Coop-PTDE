@@ -14,6 +14,10 @@
 //      (tcp://fromsoftware-login-blocked.invalid:10901), so the game's own failed-login path runs (it goes on
 //      offline), and each attempt is logged.
 // extension.cpp neuters Arxan only when 1-3 are in, and turns the co-op off when 4 is not.
+// Once the co-op is on (the start-up thread):
+//   5. No login at boot (D64): the boot flow's login step takes the game's own offline path, the state the login
+//      dialog's Cancel leads to, without trying the login: no dialog, nothing sent (see install_launch_step). 4 stays
+//      as the backstop for any later login (the title menu's Log In).
 
 #include <cstdint>
 
@@ -23,6 +27,9 @@ namespace coop::cutoff {
 bool install_before_neuter(uint32_t app_id);
 // dearxan's callback, before any other hook. False when it could not go in (why()).
 bool install_after_neuter();
+// 5. The start-up thread, once the co-op is on: waits (on a thread of its own, up to 60 s) for the game's boot-flow
+// table and swaps its login step. Logs what it did; on a mismatch the step is left alone (the dialog then shows).
+void install_launch_step();
 // Why the last install failed.
 const char* why();
 // The attempts blocked so far: name lookups, and the game's logins.

@@ -7072,6 +7072,48 @@ bool member_ready(uint64_t id, bool ptde) {
     return it != g_synth_pump.end() && it->second < g_pump;
 }
 
+// A Remastered player's frames and our game's members (2026-12-02, found's Remastered <-> Remastered runs). Our game's
+// session takes a frame (kinds 0, 1 and 3) only from a member, the one whose Steam id (+0xC8) sent it, and drops the
+// rest (0x10B8750 over the members at +0x70 .. +0x78, which 0x10B7850 pushes). Each side's member task sends its
+// connect (0xC) once and waits for the answer (0x24 sets the member's +0xE8, 0x10B8380). With Steam's P2P the game
+// lets a player's packets in only after it accepted their session (0x10B6CE0: only a member of its lobby), and Steam
+// keeps them until then; through our channel (D1) a frame could come before our game made the player a member (its
+// lobby's word on Steam's callbacks is later than the frame on our channel), and the game dropped it: a host whose
+// connect was lost waited 30 s and put the guest out (the guest held at step 2), a guest whose connect was lost said
+// "Failed to connect" after 12 s (its host went on after the 5 s ticket wait). So, until our game holds the player as
+// a member for the first time since they came into the route, their frames wait (the held frames, kHoldFor). Once it
+// has, their frames go straight in again, as before.
+constexpr uintptr_t kLightMembers = 0x70, kLightMembersEnd = 0x78, kMemberSteamId = 0xC8;
+uintptr_t dlnr_session();  // below
+std::set<uint64_t> g_member_seen;  // Remastered players our game has held as a member since they came into the route
+
+// 1 when our game's session holds `id` as a member, 0 when not, -1 when there is no session object this build knows.
+int game_member(uint64_t id) {
+    const uintptr_t light = dlnr_session();
+    uintptr_t b = 0, e = 0;
+    if (!light || !read_ptr(light + kLightMembers, &b) || !read_ptr(light + kLightMembersEnd, &e) || e < b ||
+        (e - b) / sizeof(uintptr_t) > 256) {
+        return -1;
+    }
+    for (uintptr_t at = b; at < e; at += sizeof(uintptr_t)) {
+        uintptr_t member = 0;
+        uint64_t sid = 0;
+        if (read_ptr(at, &member) && member && read(member + kMemberSteamId, &sid) && sid == id) return 1;
+    }
+    return 0;
+}
+
+// Whether a Remastered player's frames may go into our game now (a fellow guest under a PTDE host also waits for
+// sync_synthetic, 13.6).
+bool remastered_frames_go(uint64_t id) {
+    if (g_role == Role::Guest && id != g_host && steam::synthetic_lobby() && !member_ready(id, false)) return false;
+    if (g_member_seen.count(id)) return true;
+    const int held = game_member(id);
+    if (held == 0) return false;
+    if (held == 1) g_member_seen.insert(id);
+    return true;
+}
+
 void hold_frame(uint64_t from, std::vector<uint8_t> packet) {
     auto& q = g_held[from];
     if (q.empty()) {
@@ -7105,7 +7147,7 @@ void release_held() {
     for (auto it = g_held.begin(); it != g_held.end();) {
         const uint64_t id = it->first;
         const bool ptde = game_of_peer(id) != kGameRemastered;
-        if (member_ready(id, ptde)) {
+        if (ptde ? member_ready(id, true) : remastered_frames_go(id)) {
             ++it;
             flush_held(id);
             continue;
@@ -7932,6 +7974,7 @@ void pump_game_frames() {
         g_peer_game.erase(id);
         g_joined.erase(id);
         g_held.erase(id);
+        g_member_seen.erase(id);
     }
     if (g_role != Role::Guest) g_joined.clear();
     // Who may be a member of our game's session: the host's admitted players; a guest's host and the fellow guests
@@ -8037,9 +8080,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                          steam::persona(from).c_str());
             }
             if (game == kGameRemastered) {
-                // A fellow guest under a PTDE host is a synthetic member of our game's session (13.6): until it is
-                // one, its frames wait.
-                if (g_role == Role::Guest && from != g_host && steam::synthetic_lobby() && !member_ready(from, false)) {
+                // Until our game holds the player as a member, its frames wait (remastered_frames_go: a joiner's
+                // connect is sent once; a fellow guest under a PTDE host is a synthetic member, 13.6).
+                if (!remastered_frames_go(from)) {
                     hold_frame(from, std::vector<uint8_t>(body, body + m.size));
                     break;
                 }

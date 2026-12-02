@@ -148,24 +148,30 @@ void ask(void* u) {
 }
 
 // Remastered: steam_api64.dll has no SteamUtils() export; ask SteamClient() for the interface (any version has
-// GetServerRealTime at slot 3).
+// GetServerRealTime at slot 3). Asked anew each time, as PTDE's canary calls SteamUtils() each time: at the game's exit
+// the Steam API shuts down (pipe 0) and steamclient64.dll is unloaded, and a pointer kept from before made the canary
+// call into unloaded code (found's xplay8, a dump at a normal close).
 void* utils_now() {
-    static void* utils = nullptr;
-    if (utils) return utils;
-    HMODULE api = GetModuleHandleW(L"steam_api64.dll");
-    if (!api) return nullptr;
     using ClientFn = void* (*)();
     using PipeFn = int (*)();
     using GetUtilsFn = void* (*)(void*, int, const char*);
-    const auto client_fn = reinterpret_cast<ClientFn>(GetProcAddress(api, "SteamClient"));
-    const auto pipe_fn = reinterpret_cast<PipeFn>(GetProcAddress(api, "SteamAPI_GetHSteamPipe"));
-    const auto utils_fn = reinterpret_cast<GetUtilsFn>(GetProcAddress(api, "SteamAPI_ISteamClient_GetISteamUtils"));
-    if (!client_fn || !pipe_fn || !utils_fn) return nullptr;
-    void* client = client_fn();
+    static ClientFn client_fn = nullptr;
+    static PipeFn pipe_fn = nullptr;
+    static GetUtilsFn utils_fn = nullptr;
+    if (!client_fn || !pipe_fn || !utils_fn) {
+        HMODULE api = GetModuleHandleW(L"steam_api64.dll");
+        if (!api) return nullptr;
+        client_fn = reinterpret_cast<ClientFn>(GetProcAddress(api, "SteamClient"));
+        pipe_fn = reinterpret_cast<PipeFn>(GetProcAddress(api, "SteamAPI_GetHSteamPipe"));
+        utils_fn = reinterpret_cast<GetUtilsFn>(GetProcAddress(api, "SteamAPI_ISteamClient_GetISteamUtils"));
+        if (!client_fn || !pipe_fn || !utils_fn) return nullptr;
+    }
+    if (!GetModuleHandleW(L"steamclient64.dll")) return nullptr;
     const int pipe = pipe_fn();
-    if (!client || !pipe) return nullptr;
-    utils = utils_fn(client, pipe, "SteamUtils006");
-    return utils;
+    if (!pipe) return nullptr;
+    void* client = client_fn();
+    if (!client) return nullptr;
+    return utils_fn(client, pipe, "SteamUtils006");
 }
 
 DWORD WINAPI canary_thread(void*) {

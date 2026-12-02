@@ -18,6 +18,7 @@ src\dsr\coop\game.cpp
 src\dsr\coop\steam.cpp
 src\dsr\coop\session.cpp
 src\dsr\coop\rules.cpp
+src\dsr\coop\rules_part2.cpp
 src\dsr\coop\text.cpp
 src\dsr\coop\items.cpp
 src\dsr\coop\world.cpp

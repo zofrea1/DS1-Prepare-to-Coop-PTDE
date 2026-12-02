@@ -5794,7 +5794,7 @@ constexpr int kSignEffect = 100;
 // the camera stays with the player for a sign).
 constexpr int kKnellSignEffect = 118;
 struct SignFx {
-    alignas(4) uint8_t handle[0x18] = {};
+    alignas(16) uint8_t handle[rules::kEffectHandleBytes] = {};  // Remastered 0x30 (PTDE 0x18), D62
     bool on = false;
     uint32_t serial = 0;
     int effect = 0;  // the effect it was drawn with

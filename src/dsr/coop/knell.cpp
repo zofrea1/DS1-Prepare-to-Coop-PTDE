@@ -1574,8 +1574,8 @@ void loading_tick() {
 // ---------------------------------------------------------------- the icons
 // PTDE paints the Death Knell's bell and the Vigil Soapstone into the menu's icon atlas (Icon21: menu/menu_4.tpf, the
 // empty cells of EquIcon_2159 and EquIcon_2160) as the game hands it to D3DX (icon_art.inc, title.cpp's hook).
-// TODO(D29): Remastered draws with Direct3D 11; agent "ui" builds the one texture path, and the icons go through it.
-// Until then the two items show the game's empty cells (note_texture and render do nothing).
+// Remastered (D68): title.cpp (ui) patches the two cells as the game creates the atlas (Direct3D 11, whole cells,
+// D22); this file has nothing to do for them.
 
 }  // namespace
 
@@ -1729,9 +1729,6 @@ void left_session(const char* why) {
     LOG_INFO("[coop] Joined: the summon arrival is dropped (%s)", why);
 }
 
-// TODO(D29): the icons (see "the icons" above).
-void note_texture(IDirect3DTexture9*, const void*, unsigned) {}
-
-void render() {}
+void render() {}  // goes with overlay.cpp's call (ui, D68)
 
 }  // namespace coop::knell

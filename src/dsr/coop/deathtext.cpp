@@ -14,6 +14,22 @@
 #include <atomic>
 #include <cstdint>
 
+// D68: title.cpp (ui) swaps the band, src/dsr/title.h: 1 the band shows it, 0 Menu14 does not exist yet (ask again
+// next frame), -1 it cannot be changed (title.cpp logged why; YOU DIED stays). Declared here until title.h has it;
+// while title.cpp does not define it the linker takes deathtext_band_missing instead (/alternatename).
+int title_death_band(bool team);
+int deathtext_band_missing(bool team);
+#pragma comment(linker, "/alternatename:?title_death_band@@YAH_N@Z=?deathtext_band_missing@@YAH_N@Z")
+
+int deathtext_band_missing(bool) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        LOG_ERROR("[coop] Death text: this build has no death band (title.cpp's title_death_band, D68); a team wipe "
+                  "shows YOU DIED");
+    }
+    return -1;
+}
+
 namespace coop::deathtext {
 
 namespace {
@@ -34,16 +50,15 @@ constexpr int kTextGhostDead = 6;
 
 using TextFn = uint64_t (*)(uintptr_t, int);
 
-std::atomic<int> g_want{0};  // 1 from a team wipe's death text until we stand again (game thread)
+std::atomic<int> g_want{0};        // 1 from a team wipe's death text until we stand again (game thread)
+std::atomic<int> g_shown{0};       // what the band holds: 0 the game's text, 1 ours (render thread)
+std::atomic<bool> g_broken{false};  // the band could not be changed: the game's text stays
 ULONGLONG g_up_since = 0;
 bool g_installed = false;
 
 // "YOU DIED" is no string but a band of the game's menu atlas (PTDE: rows 496-596 of the English Menu14, 1024 x 1024
-// DXT5, lettered anew from assets/TeamDied.png, team_died_art.inc, while the text shows).
-// TODO(D29, D22): Remastered draws with Direct3D 11. Agent "ui" builds the one texture path (the CreateTexture2D hook
-// and the writable death-text atlas behind DsrExtension, D23) and the 2x band from Remastered's own atlas (D22); the
-// band swap goes through it. Until then note_texture and render do nothing: a team wipe is decided and logged as on
-// PTDE, and the game shows YOU DIED.
+// DXT5, lettered anew from assets/TeamDied.png while the text shows, through D3DX). Remastered's atlas is a Direct3D 11
+// texture: title.cpp (ui) owns it and swaps the band (D68, title_death_band); render() asks for it.
 
 uint64_t hk_set_text_effect(uintptr_t lua, int type) {
     if (type == kTextDead || type == kTextGhostDead) {
@@ -51,9 +66,9 @@ uint64_t hk_set_text_effect(uintptr_t lua, int type) {
         g_want = wipe ? 1 : 0;
         g_up_since = 0;
         if (wipe) {
-            LOG_INFO("[coop] Death text: YOUR TEAM DIED (%s), but on Remastered the menu atlas is not changed yet (it "
-                     "waits for the Direct3D 11 texture path): the game shows YOU DIED",
-                     rules::state().invader ? "every invader of the world fell" : "a team wipe");
+            LOG_INFO("[coop] Death text: YOUR TEAM DIED (%s)%s",
+                     rules::state().invader ? "every invader of the world fell" : "a team wipe",
+                     g_broken ? ", but the menu atlas could not be changed" : "");
         }
     }
     return reinterpret_cast<TextFn>(va(kSetTextEffect))(lua, type);
@@ -72,9 +87,18 @@ bool install() {
     return true;
 }
 
-void note_texture(IDirect3DTexture9*, const void*, unsigned) {}  // PTDE's Direct3D 9 path; TODO(D29)
-
-void render() {}  // TODO(D29): the band takes the text that is asked for (g_want)
+void render() {
+    const int want = g_want.load();
+    if (want == g_shown.load() || g_broken.load()) return;
+    const int r = title_death_band(want == 1);
+    if (r == 0) return;  // Menu14 is not there yet: the next frame asks again
+    if (r < 0) {
+        g_broken = true;  // title.cpp said why
+        return;
+    }
+    g_shown = want;
+    LOG_INFO("[coop] Death text: the menu atlas shows %s", want ? "YOUR TEAM DIED" : "YOU DIED again");
+}
 
 void tick() {
     if (g_want.load() == 0) return;

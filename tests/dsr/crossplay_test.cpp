@@ -179,6 +179,39 @@ void test_type34_76_35() {
           "type 35 weapon SpEffect checked against the right hand");
 }
 
+// Type 14: PTDE's INFE block carries its index in section 0's entry too; Remastered's check wants 0 there.
+void test_type14() {
+    Run r;
+    Frame p = frame(14, 0x330);
+    put32(p, 0, 0x45464E49u);
+    put16(p, 4, 1);
+    put16(p, 6, 3);
+    put32(p, 8, 0xC);
+    const uint16_t ids[3] = {0, 1, 6};
+    const uint32_t sizes[3] = {0x140, 0x140, 0x80};
+    uint32_t at = 0x30;
+    for (int i = 0; i < 3; ++i) {
+        put32(p, 0xC + i * 12, sizes[i]);
+        put16(p, 0xC + i * 12 + 4, 7);
+        put16(p, 0xC + i * 12 + 6, ids[i]);
+        put32(p, 0xC + i * 12 + 8, at);
+        at += sizes[i];
+    }
+    Out o;
+    check(r.to_dsr(p, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x330,
+          "type 14 INFE passes at 0x330");
+    Frame expect = p;
+    put16(expect, 0xC + 4, 0);
+    check(o.frames[0].data == expect.data, "type 14 section 0 index zeroed, sections 1 and 6 keep theirs");
+    Out b;
+    check(r.to_ptde(o.frames[0], b) == Verdict::Ok && b.frames[0].data == expect.data, "type 14 toward PTDE unchanged");
+    Out d1, d2;
+    check(r.to_dsr(frame(14, 0x32C), d1) == Verdict::Drop, "type 14 of another size dropped");
+    Frame bad = p;
+    put32(bad, 0, 0);
+    check(r.to_dsr(bad, d2) == Verdict::Drop, "type 14 without INFE dropped");
+}
+
 void test_type47() {
     Run r;
     auto ev = [](uint32_t event, uint16_t pc) {
@@ -408,6 +441,7 @@ int main() {
     test_type1();
     test_type6_10();
     test_type34_76_35();
+    test_type14();
     test_type47();
     test_type15();
     test_type40_41();

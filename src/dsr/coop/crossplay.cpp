@@ -465,6 +465,31 @@ Verdict Translator::sp_hold(const Frame& in, Peer& peer, Out& out, const char** 
     return Verdict::Ok;
 }
 
+// Type 14 toward Remastered (section 3.10): the host's "INFE" block, 0x330 bytes in both games: {u32 'INFE', u16 1,
+// u16 3 sections, u32 0xC table offset}, then per section {u32 size, u16 index, u16 section, u32 offset} for sections 0
+// (0x140), 1 (0x140) and 6 (0x80). Both games write the same, except the index of section 0: PTDE's 0xD388F0 writes
+// the same index (0xDDADE0 + 1) into all three entries, Remastered's 0x1404F26E0 writes 0 for section 0. Remastered
+// checks the block before it reads it (0x1404F2E60): size, magic, counts, sizes, sections (the tables 0x14136A010 /
+// 0x14136A020), offsets, and every entry's index below its section's count ([obj + 0x128 + section * 0x18]). The
+// index it writes for section 0 is always 0, and PTDE's there failed that check, so the whole block was refused: a
+// Remastered guest of a PTDE host stayed at join step 2 (its move to step 3, 0x50E8F0, waits for a type 14 read whole,
+// session-design 13.8; run xplay6, 2026-12-02). PTDE reads section 0 without the index (0xD38076), so the other way
+// needs nothing.
+namespace {
+Verdict infe_to_dsr(Frame& f, const char** why) {
+    std::vector<uint8_t>& d = f.data;
+    if (d.size() != 0x330 || rd32(d, 0) != 0x45464E49u) return drop(why, "type 14 not the INFE block");
+    const uint16_t sections = rd16(d, 6);
+    const uint32_t table = rd32(d, 8);
+    if (sections > 8 || table + sections * 12u > d.size()) return drop(why, "type 14 section table");
+    for (uint32_t i = 0; i < sections; ++i) {
+        const size_t e = table + i * 12u;
+        if (rd16(d, e + 6) == 0) wr16(d, e + 4, 0);
+    }
+    return Verdict::Ok;
+}
+}  // namespace
+
 // ---------------------------------------------------------------- PTDE -> Remastered
 
 Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out& out, const char** why) {
@@ -509,6 +534,9 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     case 32:
     case 36:
         return drop(why, "no Remastered reader (section 3.11)");
+    case 14:
+        if (infe_to_dsr(f, why) == Verdict::Drop) return Verdict::Drop;
+        break;
     case 18:
         if (d.size() != kHit18Ptde) return drop(why, "type 18 size");
         f = hit18_to_dsr(d);

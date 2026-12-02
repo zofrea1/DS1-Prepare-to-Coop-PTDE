@@ -7800,6 +7800,32 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     }
 }
 
+// ---------------------------------------------------------------- Remastered-only rules a session of PTC's leaves out
+// PTDE is the master: a Remastered-only rule of the game must not end a session that PTDE allows.
+//  * Packet 9, a member's character type (its PlayerGameData +0xA4), is taken by 0x506980. At 0x506A69 Remastered
+//    checks it: above 13, or a zero in the table for the sender's side, and it is refused. The host's table is
+//    0x1A2B220 (types 0 and 13; the sender is the host by 0x50CE20), a guest's 0x1A2B230 (types 1, 2, 12 and 13). A
+//    refused type goes to 0x506B48: the member is reported to the network library (0x50F720 -> 0x1071C80: put out
+//    with 0xFF000019) and, when it is the host, we leave (0x50B420). PTDE's twin (0xD2FD80..0xD2FE73) has no check: it
+//    sets the type (0x455FC0), the state bit 0x10 and the character's +0x70. In PTC a host is often hollow (8) and a
+//    guest keeps its own type, so every Remastered guest of a hollow host left 75 ms after arriving, and the host put
+//    out a guest that kept its type, never setting its record's +0x611 / +0xA4 (found's run, 2026-12-02). As on PTDE,
+//    the check jumps to the accepted path (0x506ACC). The two tables have no other reader, 0x50F720 no other caller.
+constexpr uintptr_t kChrTypeCheck = 0x506A69;  // cmp dword ptr [rsp+0A8h], 0Dh ; ja 0x506B48 (refused)
+static const uint8_t kChrTypeCheckCode[8] = {0x83, 0xBC, 0x24, 0xA8, 0x00, 0x00, 0x00, 0x0D};
+static const uint8_t kChrTypeAccept[2] = {0xEB, 0x61};  // jmp 0x506ACC
+
+void install_chr_type_rule() {
+    if (bytes_match(kChrTypeCheck, kChrTypeCheckCode, sizeof(kChrTypeCheckCode)) &&
+        patch(kChrTypeCheck, kChrTypeCheckCode, kChrTypeAccept, sizeof(kChrTypeAccept))) {
+        LOG_INFO("[coop] Players of any character type stay in a session (Remastered's own check of packet 9 is off, "
+                 "as PTDE has none)");
+    } else {
+        LOG_ERROR("[coop] Remastered's character type check of packet 9 does not match this build (%s): a hollow "
+                  "host's guests may be put out", last_error());
+    }
+}
+
 // The game thread, every frame: who the game's frames may go to and come from (the host: the players it let in; a
 // guest or invader: its host and the players in its host's lobby), the PTDE players' frames both ways, and the
 // players gone since the last frame.
@@ -7811,6 +7837,7 @@ void pump_game_frames() {
         steam::tunnel_game_frames(&route_game_frame);
         crossplay::set_frame_sender(&send_ptde_frame);
         install_extras();
+        install_chr_type_rule();
     }
     std::map<uint64_t, uint8_t> next;
     auto game_of = [](uint64_t id) {

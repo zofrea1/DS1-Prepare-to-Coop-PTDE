@@ -35,7 +35,8 @@ constexpr uint32_t kSessLightVt = 0x011002F4;
 constexpr uint32_t kSessMembersBegin = 0x100;  // member ids [+0x100, +0x104), 0x24 bytes each (self included)
 constexpr uint32_t kSessMembersEnd = 0x104;
 constexpr uint32_t kMemberIdSize = 0x24;
-constexpr uint32_t kSessState = 0x194;         // 4: in a session (the senders' gate)
+constexpr uint32_t kSessState = 0x90;          // 3 hosting, 6 joined (game.h): the game's session has its lobby
+constexpr uint32_t kSessJoinStep = 0x194;      // 4: the host, or a guest arrived in the host's world (senders' gate)
 constexpr uint32_t kSessKey = 0x1F8;           // the payload key 0xBC63A0 takes
 constexpr uint32_t kSessAssess = 0x1B4;        // u32[3]*: type 32 values by slot (0xD280E0 stores, 0xD27FF0 reads)
 constexpr uint32_t kSessSlotList = 0x12C;      // list {next, prev, member id at +8, slot at +0x2C}
@@ -52,7 +53,7 @@ constexpr uint32_t kParseIn = 0x00D284E0;      // ecx = queue, eax = channel (1 
 constexpr uint32_t kMemberCopy = 0x006F80F0;   // thiscall(dst, const src*); ret 4
 constexpr uint32_t kObfBlock = 0x00BC63A0;     // eax = block; cdecl(block, key): one 16-byte block in place
 constexpr uint32_t kObfTypes = 0x00D28BA0;     // ecx = type - 1: al = 1 for the obfuscated types (a table jump)
-constexpr uint32_t kJoinTypes = 0x00D28BD0;    // ecx = type - 5: al = 1 for the types sent before state 4
+constexpr uint32_t kJoinTypes = 0x00D28BD0;    // ecx = type - 5: al = 1 for the types sent before join step 4
 constexpr uint32_t kFrameMax = 0x800;          // [type][size][payload] at most (both senders)
 constexpr uint32_t kTypesBelow = 0x3C;         // PTDE's queues hold types below 0x3C (0xD28270)
 
@@ -64,6 +65,7 @@ constexpr uint32_t kSetStep = 0x0071CBF0;      // thiscall(record, step); ret 4
 constexpr uint32_t kConnectedStep = 0x0071DD40;  // state 2, connect time, event 0xE (member connected)
 constexpr uint32_t kLeave = 0x0071E530;        // thiscall(record, flags, code); ret 8: the record's leave request
 constexpr uint32_t kLeaveCode = 0x8001101C;    // what LobbyChatUpdate passes for "left" (0x72BE50)
+constexpr uint32_t kLightLobby = 0x1A0;       // u64: the game lobby (create task 0x72C446, join 0x72C66E; 0 on leave)
 constexpr uint32_t kRecordTask = 0x14;
 constexpr uint32_t kRecordState = 0x50;
 constexpr uint32_t kRecordSteamId = 0xA0;
@@ -164,12 +166,12 @@ bool table_says(uint32_t fn, uint32_t index, uint32_t count) {
 }
 
 // What both senders check before they write a frame (0xD2D969.., 0xD2DC54..): more than one member, the size, and
-// before state 4 only the join types.
+// before join step 4 only the join types.
 bool game_would_send(uint32_t sess, uint32_t type, uint32_t size) {
     if (size + 8 > kFrameMax) return false;
     const uint32_t b = deref(sess + kSessMembersBegin), e = deref(sess + kSessMembersEnd);
     if (e <= b || (e - b) / kMemberIdSize < 2) return false;
-    if (deref(sess + kSessState) == 4) return true;
+    if (deref(sess + kSessJoinStep) == 4) return true;
     return type >= 5 && table_says(kJoinTypes, type - 5, 0x13);
 }
 
@@ -512,7 +514,10 @@ void install_hooks() {
 void manage_members(uint32_t sess) {
     const uint32_t light = session_light(sess);
     if (!light) return;
-    const bool in_session = deref(sess + kSessState) == 4;
+    // As the game's own join accepts every lobby member at once (0x72C050), a member is made as soon as our game
+    // hosts or has joined, whatever the join step.
+    const uint32_t state = deref(sess + kSessState);
+    const bool in_session = state == 3 || state == 6;
     const DWORD now = GetTickCount();
     std::vector<std::pair<uint64_t, Peer>> peers;
     AcquireSRWLockShared(&g_lock);
@@ -650,6 +655,14 @@ void tick() {
                      s[kOut], s[kIn], s[kHeldDropped], s[kBadIn], s[kSwallowed], s[kAccepts], s[kConnects], s[kLeaves]);
         }
     }
+}
+
+uint64_t game_lobby() {
+    const uint32_t sess = deref(kSessManVar);
+    const uint32_t light = sess ? session_light(sess) : 0;
+    uint32_t lo = 0, hi = 0;
+    if (!light || !read32(light + kLightLobby, &lo) || !read32(light + kLightLobby + 4, &hi)) return 0;
+    return static_cast<uint64_t>(hi) << 32 | lo;
 }
 
 bool is_remastered_peer(uint64_t peer) {

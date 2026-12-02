@@ -9,6 +9,7 @@
 #include "hook.h"
 #include "indict.h"
 #include "covenant.h"
+#include "crossplay.h"
 #include "drops.h"
 #include "netlog.h"
 #include "items.h"
@@ -377,6 +378,9 @@ std::vector<PeerInfo> g_peers;
 // Host: the players it let in (a Welcome with kOk). Steam passes on packets from anyone in the lobby, so the host
 // takes world changes only from these. Kept apart from g_peers, which also holds players not let in.
 std::vector<uint64_t> g_admitted;
+// Cross-play (protocol 10, crossplay.cpp): each player's game as they said it (a joiner's Hello, the host's Welcome, a
+// player's Info or its game's own frames); absent is PTDE, as every older game is. Game thread.
+std::map<uint64_t, uint8_t> g_peer_game;
 // Host: each co-op guest's own NPC phantoms (their kNpcSummons), until they leave.
 std::map<uint64_t, std::vector<summons::Phantom>> g_guest_npcs;
 // Host: InvasionCooldown. The invaders that arrived in our world (kArrived) until they leave it; the end of an
@@ -2431,6 +2435,10 @@ void host_open_lobby() {
         steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
         steam::set_lobby_data(lobby, "ptdesc_key", g_key.c_str());
         steam::set_lobby_data(lobby, "ptdesc_name", steam::persona(steam::self()).c_str());
+        // Cross-play (D3): which game this host runs, and the protocol it speaks with a Remastered player (PTDE
+        // players still see ptdesc_proto, so older PTDE games find and join this world as before).
+        steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionPtde);
+        steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
         // 2.8.0: the host's Steam id (Steam tells a lobby's owner only to its members): the cursed find the Gravelord
         // Servant's world by it.
         steam::set_lobby_data(lobby, "ptdesc_host", std::to_string(steam::self()).c_str());
@@ -2866,6 +2874,12 @@ void host_answer(const Pending& p) {
             w.status = kBusy;
         }
     }
+    // A Remastered joiner (protocol 10) joins our game's session through its lobby id (session-design 13.6), never
+    // through the invitation: without that id there is nothing to join yet, and it asks again.
+    const auto joiner_game = g_peer_game.find(p.from);
+    const bool remastered = joiner_game != g_peer_game.end() && joiner_game->second == kGameRemastered;
+    const uint64_t game_lobby = remastered && w.status == kOk ? crossplay::game_lobby() : 0;
+    if (remastered && w.status == kOk && !game_lobby) w.status = kBusy;
     if (w.status == kOk) {
         const auto& st = rules::state();
         // Guests arrive at the host's last bonfire (where the host last rested); invaders at a black invasion point
@@ -2913,7 +2927,16 @@ void host_answer(const Pending& p) {
     WelcomeMore more{};
     more.w = w;
     more.wait_s = wait;
-    send_to(p.from, more);
+    if (remastered) {
+        WelcomeMore2 more2{};
+        more2.more = more;
+        more2.game = kGamePtde;
+        more2.join_type = p.invade ? -2 : -1;
+        more2.game_lobby = game_lobby;
+        send_to(p.from, more2);
+    } else {
+        send_to(p.from, more);
+    }
     // The world's state and its map flags go with the welcome, so the guest's game runs our world's events on them
     // from its first frame here (and again on arrival, for what changed during the load). Until 1.4.0 the map flags
     // came on arrival only, and a guest's game ran our world's events through the load on its copy of our maps as
@@ -3690,7 +3713,8 @@ void host_tick() {
 
 // ---------------------------------------------------------------- guest
 void guest_send_hello() {
-    HelloMore more{};
+    HelloMore2 more2{};
+    HelloMore& more = more2.more;
     more.max_players = static_cast<uint8_t>(g_cfg.max_players);
     Hello& h = more.hello;
     fill_header(&h, kHello);
@@ -3702,7 +3726,17 @@ void guest_send_hello() {
     strncpy_s(h.name, utf8(own_name()).c_str(), _TRUNCATE);
     strncpy_s(h.version, g_version.c_str(), _TRUNCATE);
     steam::accept(g_host);
-    send_to(g_host, more);
+    // A Remastered host (its lobby's edition) hears protocol 10 and our game, with its own translation tables'
+    // version echoed (it refuses another); a PTDE host gets the hello it always had.
+    if (g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+        h.protocol = kProtocolCrossPlay;
+        more2.game = kGamePtde;
+        more2.xplay = static_cast<uint16_t>(
+            std::strtoul(steam::lobby_data(g_lobby, kLobbyKeyXplay).c_str(), nullptr, 10));
+        send_to(g_host, more2);
+    } else {
+        send_to(g_host, more);
+    }
     ++g_hello_tries;
     set_step(Step::Hello);
 }
@@ -6901,6 +6935,110 @@ void group_tick() {
     }
 }
 
+// ---------------------------------------------------------------- cross-play (protocol 10)
+// A Remastered player of our session becomes a member of our game's own session (crossplay.cpp: the PTDE side of
+// crossplay-design 10). Its game's frames and ours travel on our channel as kGameFrame, in PTDE's layout (the
+// Remastered build translates). Who is one: the host takes its joiners' game from their Hello and makes the member
+// when it lets them in; a guest takes another guest's from their Info (or their game's frames) and makes the member
+// once that player's game is in the session: its frames reach us, or the host tells us it arrived. One still knocking
+// (in our lobby, not let in) never becomes a member. With no Remastered player nothing here sends or calls anything.
+struct CrossOut {
+    uint64_t to;
+    bool reliable;
+    std::vector<uint8_t> msg;
+};
+SRWLOCK g_cross_lock = SRWLOCK_INIT;
+std::vector<CrossOut> g_cross_out;     // frames the game sent off the game thread, sent from it (pump_cross_play)
+DWORD g_game_thread = 0;
+std::set<uint64_t> g_cross_peers;      // the Remastered players crossplay was told of (peer_game), game thread
+std::set<uint64_t> g_cross_joined;     // guest: other guests whose game joined (its frames came, or it arrived)
+
+bool remastered_peer(uint64_t id) {
+    const auto it = g_peer_game.find(id);
+    return it != g_peer_game.end() && it->second == kGameRemastered;
+}
+
+// crossplay's sender: one canonical frame [u32 type][u32 size][payload] in a GameFrameMsg (kind 0, sub 1 reliable /
+// 0 not). The game sends on its own thread; anything sent from another one goes out on the game thread's next frame.
+bool send_cross_frame(uint64_t to, const uint8_t* frame, uint32_t size, bool reliable) {
+    if (!to || !frame || !size || size > kGameFrameMax) return false;
+    std::vector<uint8_t> buf(sizeof(GameFrameMsg) + size);
+    GameFrameMsg m{};
+    fill_header(&m, static_cast<MsgType>(kGameFrame));
+    m.game = kGamePtde;
+    m.kind = 0;
+    m.sub = reliable ? 1 : 0;
+    m.flags = reliable ? kFrameReliable : 0;
+    m.size = size;
+    std::memcpy(buf.data(), &m, sizeof(m));
+    std::memcpy(buf.data() + sizeof(m), frame, size);
+    const bool steam_reliable = reliable || buf.size() > 1200;  // Steam carries at most 1200 bytes unreliable
+    if (GetCurrentThreadId() == g_game_thread) {
+        return steam::send(to, buf.data(), static_cast<uint32_t>(buf.size()), steam_reliable);
+    }
+    AcquireSRWLockExclusive(&g_cross_lock);
+    g_cross_out.push_back({to, steam_reliable, std::move(buf)});
+    ReleaseSRWLockExclusive(&g_cross_lock);
+    return true;
+}
+
+// The Remastered players in our session now: the host's, those it let in; a guest's, its host (10.3) and the other
+// guests in our lobby whose game joined.
+std::set<uint64_t> cross_play_peers() {
+    std::set<uint64_t> out;
+    if (g_role == Role::Host) {
+        for (uint64_t id : g_admitted) {
+            if (remastered_peer(id) && !is_lost(id)) out.insert(id);
+        }
+    } else if (g_role == Role::Guest && g_host && g_lobby) {
+        if (remastered_peer(g_host)) out.insert(g_host);
+        const uint64_t me = steam::self();
+        for (uint64_t id : steam::lobby_members(g_lobby)) {
+            if (id != me && id != g_host && !is_lost(id) && remastered_peer(id) && g_cross_joined.count(id)) {
+                out.insert(id);
+            }
+        }
+    }
+    return out;
+}
+
+// Tells crossplay who came and went since the last call.
+void sync_cross_play_peers() {
+    bool any = !g_cross_peers.empty();
+    for (const auto& [id, game] : g_peer_game) any = any || game == kGameRemastered;
+    if (!any) return;  // PTDE players only: nothing to look at
+    const std::set<uint64_t> next = cross_play_peers();
+    if (next == g_cross_peers) return;
+    for (uint64_t id : g_cross_peers) {
+        if (next.count(id)) continue;
+        crossplay::peer_gone(id);
+        g_cross_joined.erase(id);
+        LOG_INFO("[coop] Cross-play: %s (Remastered) is no longer in our session", steam::persona(id).c_str());
+    }
+    for (uint64_t id : next) {
+        if (g_cross_peers.count(id)) continue;
+        crossplay::peer_game(id, kGameRemastered);
+        LOG_INFO("[coop] Cross-play: %s (Remastered) is in our session", steam::persona(id).c_str());
+    }
+    g_cross_peers = next;
+}
+
+// The game thread, every frame (after the messages): the sender, who is in, the frames sent off the game thread, and
+// crossplay's own tick.
+void pump_cross_play() {
+    if (!g_game_thread) {
+        g_game_thread = GetCurrentThreadId();
+        crossplay::set_frame_sender(&send_cross_frame);
+    }
+    std::vector<CrossOut> out;
+    AcquireSRWLockExclusive(&g_cross_lock);
+    out.swap(g_cross_out);
+    ReleaseSRWLockExclusive(&g_cross_lock);
+    for (const CrossOut& f : out) steam::send(f.to, f.msg.data(), static_cast<uint32_t>(f.msg.size()), f.reliable);
+    sync_cross_play_peers();
+    crossplay::tick();
+}
+
 void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     if (size < sizeof(Header)) return;
     Header h;
@@ -6947,13 +7085,26 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (size < kHelloV1Size || g_role != Role::Host || g_step != Step::Hosting) return;
             std::memcpy(&m, data, size < sizeof(m) ? size : sizeof(m));
             const PeerVersion them = hello_version(m, size >= sizeof(m));
-            if (!same_version(them)) {
+            // Protocol 10 (cross-play): a Remastered player says so behind HelloMore and speaks kProtocolCrossPlay;
+            // every PTDE player is checked as before.
+            uint8_t game = kGamePtde;
+            if (size >= sizeof(HelloMore2)) {
+                HelloMore2 more2{};
+                std::memcpy(&more2, data, sizeof(more2));
+                game = more2.game;
+            }
+            const bool cross = game == kGameRemastered;
+            if (cross ? them.protocol != kProtocolCrossPlay : !same_version(them)) {
                 Welcome w{};
                 fill_header(&w, kWelcome);
                 w.status = kVersion;
                 send_to(from, w);
                 show_hello_mismatch(from, m, them);
                 return;
+            }
+            g_peer_game[from] = game;
+            if (cross) {
+                LOG_INFO("[coop] %s knocks from Dark Souls Remastered (cross-play)", steam::persona(from).c_str());
             }
             steam::accept(from);
             unmark_lost(from);  // asking again
@@ -6990,11 +7141,50 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kWelcome: {
             WelcomeMore m{};
             if (from != g_host) return;
+            // Protocol 10: a Remastered host says so behind WelcomeMore. Its game session is joined through a
+            // synthetic lobby (crossplay-design 10.3), which this build does not make yet.
+            WelcomeMore2 m2{};
+            const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
+            g_peer_game[from] = host_game;
+            if (host_game == kGameRemastered && as(&m) && m.w.status == kOk) {
+                LOG_INFO("[coop] %s hosts in Dark Souls Remastered: joining it is not in this build yet",
+                         steam::persona(from).c_str());
+                m.w.status = kVersion;
+                m.w.invitation_size = 0;
+                guest_on_welcome(m.w, 0);
+                break;
+            }
             if (as(&m)) {
                 guest_on_welcome(m.w, m.wait_s);
             } else if (as(&m.w)) {
                 guest_on_welcome(m.w, 0);  // a host of 1.2.0 or older
             }
+            break;
+        }
+        case kGameFrame: {
+            // Cross-play: a frame of a Remastered player's game for ours (crossplay.cpp takes it into our game's
+            // session). The host takes them from the players it let in (checked above), a guest from its host and
+            // the players of our lobby; any other is dropped.
+            GameFrameMsg m{};
+            if (!as(&m) || !m.size || m.size > kGameFrameMax || size < sizeof(m) + m.size) return;
+            if (m.game != kGameRemastered || is_lost(from)) return;
+            if (g_role == Role::Host) {
+                if (!remastered_peer(from)) return;
+            } else if (g_role == Role::Guest) {
+                if (!g_cross_peers.count(from)) {
+                    // Another guest's first frame: its game joined ours (the host's game is its Welcome's).
+                    if (from == g_host || !g_lobby) return;
+                    const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
+                    if (std::find(members.begin(), members.end(), from) == members.end()) return;
+                    g_peer_game[from] = kGameRemastered;
+                    g_cross_joined.insert(from);
+                    sync_cross_play_peers();
+                    if (!g_cross_peers.count(from)) return;
+                }
+            } else {
+                return;
+            }
+            crossplay::on_game_frame(from, m.game, m.kind, m.sub, m.flags, data + sizeof(m), m.size);
             break;
         }
         case kState: {
@@ -7137,6 +7327,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
+            // Protocol 10: a Remastered player's game says so (every older game sends 0, PTDE). Never taken back
+            // here: a player's game does not change within a session.
+            if (as(&more6) && more6.game == kGameRemastered) g_peer_game[from] = kGameRemastered;
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;
@@ -7212,6 +7405,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             if (m.who == steam::self()) return;
             unmark_lost(m.who);
+            if (g_role == Role::Guest && remastered_peer(m.who)) g_cross_joined.insert(m.who);
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the
                 // host's role byte): a blade comes to the co-op side's aid and hunts the invaders; a Forest Hunter
@@ -9208,6 +9402,7 @@ void tick() {
     }
     set_callbacks();
     steam::poll(on_message);
+    pump_cross_play();
     if (g_separation) {
         const int what = g_separation;
         g_separation = 0;

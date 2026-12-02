@@ -1004,8 +1004,9 @@ bool install_place_choice() {
 // Remastered reaches the join-type function only by a jump (0x2EB787, rcx = the out pointer), so it is detoured at its
 // entry instead of at a call; and its chr type setter (PTDE 0x455FC0) is inlined at every caller (0x2EB68A, 0x4AEA17,
 // 0x250F24, ...): the type into PlayerGameData+0xA4 (PTDE +0x9C), then 0x74BF30(PGD+0x280, byte PGD+0xCA, type) (PTDE
-// 0x455FC0's call of 0xE84B30 on PGD+0x22C). set_chr_type does those two steps. 0x74BF30 is encrypted in the file;
-// Arxan's start-up stub decrypts it before the game's entry point, so its bytes are only seen at run time.
+// 0x455FC0's call of 0xE84B30 on PGD+0x22C). set_chr_type does those two steps. 0x74BF30 is encrypted in the file
+// (Arxan's start-up stub decrypts it before the game's entry point); the unwrapped image shows (rcx, edx = the byte
+// or -1, r8d = the type or -1), as the inlined callers pass them (movzx edx).
 namespace {
 constexpr int kChrTypeWhitePhantom = 1;
 constexpr uintptr_t kArrivalType = 0x2EB5C0;  // PTDE 0x00EA15B0 (uint32_t* out); PTDE's call site 0x00D2DF0F
@@ -1683,7 +1684,9 @@ bool install_loot() {
 // Remastered (D10): the 22 state tests and 6 IsClient calls below are the item manager's client checks, paired with
 // PTDE's in order (likely); the item packet reader tests each packet kind (5 calls) where PTDE tested
 // once (0xDC9041), and 4 state tests have no PTDE twin (more client checks of the same item manager, which follow
-// the same rule). PTDE's area unload check (0xE94AB8) was not found statically: runtime check.
+// the same rule). PTDE's area unload (0xE94950) inlined a copy of the removal's first check (0xE94AB8); Remastered's
+// (0x305000) calls the chain walk 0x3FB220 and the removal itself (0x3FDB30, PTDE 0xDC7E00), so its check is 0x3FDB72
+// below (read in the unwrapped image).
 namespace {
 struct ClientCheck {
     uintptr_t at;
@@ -1702,7 +1705,7 @@ const ClientCheck kItemClientChecks[] = {
     {0x3F9FE5, true},   // PTDE 0x00DC7AE7 new entry: id (0x3F9DE0)
     {0x3FA5D5, true},   // PTDE 0x00DC7C37 new entry: id (0x3FA3D0)
     {0x3FDAC3, false},  // PTDE 0x00DC7D46 pickup
-    {0x3FDB72, false},  // PTDE 0x00DC7E0B pickup
+    {0x3FDB72, false},  // PTDE 0x00DC7E0B pickup; also the area unload's (PTDE 0x00E94AB8, inlined there)
     {0x3FDBE3, false},  // PTDE 0x00DC7E76 pickup
     {0x3FDCFC, false},  // PTDE 0x00DC7E9E pickup: client asks the host
     {0x3FDDA8, false},  // PTDE 0x00DC7F7E pickup check
@@ -1753,7 +1756,6 @@ int install_items() {
     for (uintptr_t at : kItemPopSites) {
         if (!hooked(redirect_call(at, kPopPacket, reinterpret_cast<const void*>(&item_pop), &g_pop_packet), at)) ++bad;
     }
-    LOG_INFO("[coop] Item manager: PTDE's area unload check (0xE94AB8) has no Remastered site found yet (runtime check)");
     return bad;
 }
 
@@ -1831,8 +1833,8 @@ bool install_has_party_talk() {
 //
 // Remastered compares the byte (cmp byte [rax+145h],80h) and branches on the carry: at 0x34997C (jb: a person) and
 // 0x431B63 (cmovae: type 4). The mid-hooks after each compare set the carry for a co-op guest, so the game's own
-// branch keeps the NPC a person. A third copy of the test was moved by Arxan (0x26437E6, back into 0x31F7xx):
-// runtime check (D12).
+// branch keeps the NPC a person. A third copy of the test was moved by Arxan into its own section (0x26437E6, back
+// into 0x31F7xx), obfuscated even in the unwrapped image: runtime check (D12).
 namespace {
 constexpr uintptr_t kWanderGhostSites[] = {0x34997C, 0x431B63};  // PTDE 0x00E5B90D, 0x00E6618F
 }  // namespace

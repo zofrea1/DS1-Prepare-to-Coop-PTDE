@@ -5,6 +5,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "netsample.h"
 
 #include <windows.h>
 
@@ -21,12 +22,12 @@ namespace {
 // counts 60 FPS frames: the game's reload is `mov dword ptr [rsi+238h], 0Ah` (10 frames, a sixth of a second, as
 // PTDE's 5 at 30). The FPS Unlock's ghost fix (fps-unlock src/dsr/patches.cpp, kGhostNetReload) makes it `add dword
 // ptr [rsi+238h], 10 << 16` and counts 1/65536 of a 60 FPS frame, so the rate holds at any frame rate. D6: this is the
-// one patch both share; only its immediate is written here, as PTDE's netrate.cpp does with the PTDE FPS Unlock's.
+// one patch both share, and the FPS Unlock is its one writer (netsample.h): the rate goes through netsample_set_rate,
+// in whichever form the reload is (a rate set before FixGhosts' patch is carried over). Its send test stub
+// (netsample_install, 0x3978D8) is PTDE's send_test (0xE1DDE4): the counter held at minus one reload, sends counted.
 constexpr uintptr_t kSendReload = 0x397AB9;  // PTDE 0x00E1DF7F
 constexpr uint8_t kReloadMov = 0xC7, kReloadAdd = 0x81;
 static const uint8_t kReloadOperand[5] = {0x86, 0x38, 0x02, 0x00, 0x00};  // [rsi+238h]
-constexpr int32_t kUnit = 65536;
-constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames (PTDE 30)
 
 // PTDE's receiving side (all from src/coop/netrate.cpp) has its Remastered twins, pinned (2026-12-02, map-sess.md 1f),
 // not ported yet:
@@ -46,7 +47,7 @@ constexpr double kFrames = 60.0;  // Remastered's frame counts are 60 FPS frames
 //  * the enemy table ([WorldChrMan] + 0x528, PTDE +0x2B4; per frame 0x351800, PTDE 0xE57850): hand-out gap +0x328 /
 //    countdown +0x32C (PTDE +0x19C / +0x1A0, reloaded at 0x351A0D), report +0x330 / +0x334 (PTDE +0x1A4 / +0x1A8);
 //    the round (PTDE +0x1BC / +0x1C4 / +0x1CC, type-3 send 0x352900 = PTDE 0xE56BC0) not pinned;
-//  * the send test's floor (PTDE 0xE1DDE4): the FPS Unlock's dec at 0x3976FE is a call to its own stub.
+//  * PTDE's note_send statistics (the "Our position updates" line): netsample_sends() counts the sends.
 // Above the game's own rate those make the copies smooth; without them a faster rate makes them jump from update to
 // update (the 2026-10-25 reports on PTDE). So until they are ported the rate stays the game's own (vanilla: nothing is
 // missing at it): tick() writes a rate above it only once receive_ready().
@@ -58,24 +59,7 @@ int g_smooth_ms = 32;
 bool g_dynamic = false;
 
 // The send reload for `rate`; false when the instruction is neither the game's nor the FPS Unlock's.
-bool write_reload(int rate) {
-    uint8_t op = 0;
-    if (!read8(va(kSendReload), &op) || !bytes_match(kSendReload + 1, kReloadOperand, sizeof(kReloadOperand))) {
-        return false;
-    }
-    int32_t value = 0;
-    if (op == kReloadAdd) {
-        value = static_cast<int32_t>(std::lround(kFrames * kUnit / rate));
-    } else if (op == kReloadMov) {
-        value = static_cast<int32_t>(std::lround(kFrames / rate));
-        if (value < 1) value = 1;
-    } else {
-        return false;
-    }
-    int32_t old = 0;
-    if (!read(va(kSendReload + 6), &old)) return false;
-    return old == value || patch(kSendReload + 6, &old, &value, sizeof(value));
-}
+bool write_reload(int rate) { return netsample_set_rate(rate); }
 
 }  // namespace
 
@@ -85,6 +69,10 @@ bool install() {
                       bytes_match(kSendReload + 1, kReloadOperand, sizeof(kReloadOperand));
     if (!send) {
         LOG_ERROR("[coop] Network rate: the player update's reload did not match this build");
+        return false;
+    }
+    if (!netsample_install()) {
+        LOG_ERROR("[coop] Network rate: the player update's send test did not match this build");
         return false;
     }
     LOG_INFO("[coop] Network rate: the receiving side (newest update, cover, turn, jump tests, enemy rounds) is not on "

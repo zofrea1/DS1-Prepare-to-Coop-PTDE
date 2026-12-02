@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -91,6 +92,7 @@ const uint8_t kTableHead[] = {0x0F, 0xB6, 0x91};
 const uint8_t kTableJump[] = {0xFF, 0x24, 0x95};
 
 constexpr DWORD kHoldMs = 15000;        // a frame for a member not in the session yet waits this long
+constexpr DWORD kJoinHoldMs = 60000;    // the same for the frames of the Remastered host our game joins
 constexpr DWORD kSwallowAfterMs = 30000;  // native traffic to a peer that left still ends at Steam this long
 constexpr size_t kInMax = 4096;
 
@@ -108,6 +110,7 @@ struct In {
     uint64_t from;
     DWORD at;
     std::vector<uint8_t> frame;  // [type][size][payload], plaintext
+    bool keep = false;           // sent reliable, or one of the join's types: the last dropped when the queue is full
 };
 
 SRWLOCK g_lock = SRWLOCK_INIT;
@@ -336,7 +339,13 @@ uint32_t member_of(uint32_t sess, uint64_t id) {
     return 0;
 }
 
-// At the entry of the receive poll (game thread): every held frame whose member is in the session.
+bool synthetic_host(uint64_t id);
+
+// At the entry of the receive poll (game thread): every held frame whose member is in the session. A member comes
+// into the session's list (sess+0xFC, 0xD29AB7: the records in state 2) only once our game hosts or has joined
+// (state 3 / 6), so the frames of the Remastered host our game joins wait for the whole join (PTC gives it 12 s),
+// not the usual 15 s from their arrival: the host sends them as soon as it has our member, before our game's join
+// has its session properties.
 void __cdecl inject_frames(uint32_t sess) {
     if (!g_any_remastered || !sess) return;
     std::deque<In> todo;
@@ -349,7 +358,8 @@ void __cdecl inject_frames(uint32_t sess) {
     for (In& f : todo) {
         const uint32_t member = member_of(sess, f.from);
         if (!member) {
-            if (now - f.at < kHoldMs && present_remastered(f.from)) {
+            const DWORD limit = synthetic_host(f.from) ? kJoinHoldMs : kHoldMs;
+            if (now - f.at < limit && present_remastered(f.from)) {
                 keep.push_back(std::move(f));
             } else {
                 bump(kHeldDropped);
@@ -630,10 +640,16 @@ uint64_t g_dummy_host = 0;
 std::vector<uint64_t> g_dummy_members;
 bool g_enter_due = false;       // the game asked to join it: its lobby entry is handed over in tick
 DWORD g_enter_since = 0;
+DWORD g_entered_at = 0;         // our game had the lobby entry (0: not yet in this join)
+bool g_join_watched = false;    // join_watch_tick told how the join stood
+bool g_props_given = false;     // host_properties_tick answered this join's property request
 void** g_mm_copy = nullptr;
 void** g_mm_prev = nullptr;     // the vtable the game's matchmaking interface had before ours (steam.cpp's)
 
 void* mm_prev(int slot) { return g_mm_prev[slot]; }
+
+// `id` is the Remastered host whose session our game joins or is in (through the synthetic lobby).
+bool synthetic_host(uint64_t id) { return g_dummy && id && id == g_dummy_host; }
 
 uint64_t __fastcall mm_join(void* self, void* edx, uint64_t lobby) {
     if (g_dummy && lobby == g_dummy) {
@@ -803,6 +819,8 @@ void lobby_enter_tick() {
     LOG_INFO("[coop] Cross-play: our game entered the Remastered host's session (synthetic lobby %016llx, %zu member(s) "
              "listed)",
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
+    g_entered_at = GetTickCount();
+    g_join_watched = false;
 }
 
 // The host's session properties (10.3). After every listed member connected, the join (0x727800) asks the host for
@@ -911,6 +929,51 @@ void host_properties_tick() {
     }
     LOG_INFO("[coop] Cross-play: gave our game the Remastered host's session properties (11, the most members %u)",
              most);
+    g_props_given = true;
+}
+
+// Game thread: 5 s after our game entered a Remastered host's session, if it has not joined (session state 6), how
+// its join stands, once: the join's state (SessionLight+0x98: 2 joined), the property wait (+0x120 bit 0, +0x124),
+// whether we answered it, and each record (list +0x5C..+0x60): Steam id, state (+0x50, 2 connected), +0x7C, owner
+// (+0x81), listed by the lobby (+0x82). Run xplay7 left only "Failed to connect" 12 s on.
+constexpr uint32_t kLightJoinState = 0x98;
+constexpr uint32_t kLightRecordsBegin = 0x5C;
+constexpr uint32_t kRecordListed = 0x82;
+constexpr DWORD kJoinWatchMs = 5000;
+
+void join_watch_tick() {
+    if (!g_dummy || !g_entered_at || g_join_watched || GetTickCount() - g_entered_at < kJoinWatchMs) return;
+    g_join_watched = true;
+    const uint32_t sess = deref(kSessManVar);
+    const uint32_t state = sess ? deref(sess + kSessState) : 0;
+    if (state == 6) return;
+    std::string why;
+    const uint32_t light = session_light(sess, &why);
+    if (!light) {
+        LOG_INFO("[coop] Cross-play: our game's join of the Remastered host's session, 5 s on: %s", why.c_str());
+        return;
+    }
+    const uint32_t b = deref(light + kLightRecordsBegin), e = deref(light + kLightRecordsBegin + 4);
+    std::string records;
+    for (uint32_t at = b; at < e && at - b < 16 * 4; at += 4) {
+        const uint32_t r = deref(at);
+        uint32_t lo = 0, hi = 0, rs = 0, id = 0;
+        uint8_t owner = 0, listed = 0;
+        if (!r || !read32(r + kRecordSteamId, &lo) || !read32(r + kRecordSteamId + 4, &hi) ||
+            !read32(r + kRecordState, &rs) || !read32(r + kRecordPropsId, &id) || !read8(r + kRecordHost, &owner) ||
+            !read8(r + kRecordListed, &listed)) {
+            records += " (unreadable)";
+            continue;
+        }
+        char one[96];
+        std::snprintf(one, sizeof(one), " %016llx state %u +7C %08X owner %u listed %u",
+                      static_cast<unsigned long long>(static_cast<uint64_t>(hi) << 32 | lo), rs, id, owner, listed);
+        records += one;
+    }
+    LOG_INFO("[coop] Cross-play: our game's join of the Remastered host's session, 5 s on: session state %u, join "
+             "state %u, property wait %X for %08X (%s), records:%s",
+             state, deref(light + kLightJoinState), deref(light + kLightPropsWait), deref(light + kLightPropsHost),
+             g_props_given ? "answered" : "not answered", records.empty() ? " none" : records.c_str());
 }
 
 // ---------------------------------------------------------------- an invitation of our own making (10.3)
@@ -1138,8 +1201,6 @@ void peer_gone(uint64_t peer) {
 
 void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8_t flags, const uint8_t* data,
                    uint32_t size) {
-    (void)sub;
-    (void)flags;
     uint32_t type = 0, body = 0;
     if (data && size >= 8) {
         std::memcpy(&type, data, 4);
@@ -1151,14 +1212,18 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
         bump(kBadIn);
         return;
     }
-    In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size)};
+    const bool join_type = type == 5 || type == 14 || type == 23 || type == 51;
+    In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size),
+         join_type || sub == 1 || (flags & protocol::kFrameReliable) != 0};
     AcquireSRWLockExclusive(&g_lock);
     // The join's own types (5 player number, 14 INFE block, 23 warp target, 51), once per peer: run xplay6 could not
     // tell whether the Remastered host's ever came.
-    const bool first =
-        (type == 5 || type == 14 || type == 23 || type == 51) && g_join_seen.insert({from, type}).second;
+    const bool first = join_type && g_join_seen.insert({from, type}).second;
     if (g_in.size() >= kInMax) {
-        g_in.pop_front();
+        // Full (a long wait for a member): the oldest frame sent unreliable goes first (a newer one of its kind
+        // follows), the join's own types and reliable frames last.
+        auto drop = std::find_if(g_in.begin(), g_in.end(), [](const In& h) { return !h.keep; });
+        g_in.erase(drop != g_in.end() ? drop : g_in.begin());
         bump(kHeldDropped);
     }
     g_in.push_back(std::move(f));
@@ -1175,6 +1240,7 @@ void tick() {
     if (g_hooks != Hooks::In) return;
     lobby_enter_tick();
     host_properties_tick();
+    join_watch_tick();
     const uint32_t sess = deref(kSessManVar);
     if (sess) {
         manage_members(sess);
@@ -1310,6 +1376,9 @@ bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<u
     g_dummy_host = host;
     g_dummy_members = members;
     g_dummy = lobby;
+    g_entered_at = 0;
+    g_join_watched = false;
+    g_props_given = false;
     LOG_INFO("[coop] Cross-play: joining the Remastered host %016llx through synthetic lobby %016llx (%zu member(s))",
              static_cast<unsigned long long>(host), static_cast<unsigned long long>(lobby), members.size());
     return true;

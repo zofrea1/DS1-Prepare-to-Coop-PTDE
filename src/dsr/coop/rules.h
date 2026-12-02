@@ -6,6 +6,7 @@
 // map changes and warps, keep the guest in their own body, carry the guest's progress home, and apply
 // Remastered Seamless Co-op's world rules (teams, world tendency, bonfire warps and lighting).
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -215,9 +216,11 @@ void clear_floor(uintptr_t chr);
 long tick_loss();
 // The collision under a point (x, y, z) of a block in use here, by the same cast; 0 none.
 uintptr_t floor_at(const float* pos);
-// A lasting effect of the game's (id: 100 a white summon sign) at a point, held by `handle` (0x18 bytes that must stay
-// where they are while it lasts); true when it was made. effect_end ends it (nothing when it is gone already) and
-// takes the handle out of the game's lists: only then may the handle be used again or its memory freed.
+// A lasting effect of the game's (id: 100 a white summon sign) at a point, held by `handle` (kEffectHandleBytes,
+// 8-aligned, that must stay where they are while it lasts); true when it was made. effect_end ends it (nothing when it
+// is gone already) and takes the handle out of the game's lists: only then may the handle be used again or its memory
+// freed. Remastered's handle is 0x30 bytes (PTDE 0x18: callers sized it `uint8_t handle[0x18]`).
+constexpr size_t kEffectHandleBytes = 0x30;
 bool effect_at(uint8_t* handle, int id, const float* pos);
 void effect_end(uint8_t* handle);
 // The map's block (area << 24 | block << 16) is loaded and in use in our game.

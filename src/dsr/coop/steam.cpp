@@ -316,9 +316,12 @@ void register_callbacks() {
         } else {
             if (g_waiting_requests.size() > 64) g_waiting_requests.clear();
             g_waiting_requests[peer] = GetTickCount64();
-            if (++lines <= 40) {
-                LOG_INFO("[coop] Steam: a session request from %s not accepted yet (not in our lobby)",
-                         persona(peer).c_str());
+            // Once per player: a stranger's game (other players of app 480) can ask every 20 s for hours. Nothing is
+            // sent to them; they are let in only if they enter our lobby within 30 s.
+            static std::set<uint64_t> told;
+            if (told.size() < 64 && told.insert(peer).second) {
+                LOG_INFO("[coop] Steam: a session request from %s (%016llx) not accepted yet (not in our lobby; their "
+                         "next ones are not logged)", persona(peer).c_str(), static_cast<unsigned long long>(peer));
             }
         }
     });

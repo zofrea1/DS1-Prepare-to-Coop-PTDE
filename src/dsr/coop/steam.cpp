@@ -358,6 +358,32 @@ IntArgFn g_slots_filter_orig = nullptr, g_count_filter_orig = nullptr;
 CreateLobbyFn g_create_orig = nullptr;
 LobbyIdFn g_join_orig = nullptr;
 LeaveLobbyFn g_leave_orig = nullptr;
+// The synthetic lobby (D2, session-design 13.6): a PTDE host's game lobby, which our game's session joins without
+// Steam. CSteamID returns come through a hidden pointer (rdx), as the game calls them (0x10B93D0).
+using LobbyCountFn = int (*)(void*, uint64_t);
+using MemberByIndexFn = uint64_t* (*)(void*, uint64_t*, uint64_t, int);
+using LobbyOwnerFn = uint64_t* (*)(void*, uint64_t*, uint64_t);
+using GetLobbyDataFn = const char* (*)(void*, uint64_t, const char*);
+using GetMemberDataFn = const char* (*)(void*, uint64_t, uint64_t, const char*);
+using SetMemberDataFn = void (*)(void*, uint64_t, const char*, const char*);
+LobbyCountFn g_member_count_orig = nullptr;
+MemberByIndexFn g_member_by_index_orig = nullptr;
+LobbyOwnerFn g_owner_orig = nullptr;
+GetLobbyDataFn g_get_data_orig = nullptr;
+GetMemberDataFn g_get_member_data_orig = nullptr;
+SetMemberDataFn g_set_member_data_orig = nullptr;
+SRWLOCK g_synth_lock = SRWLOCK_INIT;
+uint64_t g_synth_lobby = 0, g_synth_owner = 0;  // under g_synth_lock
+std::vector<uint64_t> g_synth_members;          // under g_synth_lock
+std::atomic<bool> g_synth_join{false};
+
+bool synthetic(uint64_t lobby) {
+    if (!lobby) return false;
+    AcquireSRWLockShared(&g_synth_lock);
+    const bool yes = lobby == g_synth_lobby;
+    ReleaseSRWLockShared(&g_synth_lock);
+    return yes;
+}
 std::string g_search;  // the filters of the game's search being built
 std::map<std::string, int> g_lobby_log_counts;
 
@@ -438,16 +464,55 @@ SteamAPICall_t hk_create_lobby(void* self, int type, int max_members) {
     return g_create_orig(self, type, max_members);
 }
 SteamAPICall_t hk_join_lobby(void* self, uint64_t lobby) {
+    if (synthetic(lobby)) {
+        // No call for Steam: 0 (k_uAPICallInvalid) leaves the game's call result unregistered (0x10B8100), and
+        // session.cpp hands the game the LobbyEnter result itself (0x10B8220).
+        g_synth_join.store(true);
+        LOG_INFO("[coop] Game lobby: joining the PTDE host's session %016llx (synthetic)",
+                 static_cast<unsigned long long>(lobby));
+        return 0;
+    }
     if (g_net_diag && !g_bypass && lobby_log_once("join")) {
         LOG_INFO("[coop] Game lobby: JoinLobby(%016llx)", static_cast<unsigned long long>(lobby));
     }
     return g_join_orig(self, lobby);
 }
 void hk_leave_lobby(void* self, uint64_t lobby) {
+    if (synthetic(lobby)) return;
     if (g_net_diag && !g_bypass && lobby_log_once("leave")) {
         LOG_INFO("[coop] Game lobby: LeaveLobby(%016llx)", static_cast<unsigned long long>(lobby));
     }
     g_leave_orig(self, lobby);
+}
+int hk_member_count(void* self, uint64_t lobby) {
+    if (!synthetic(lobby)) return g_member_count_orig(self, lobby);
+    AcquireSRWLockShared(&g_synth_lock);
+    const int n = static_cast<int>(g_synth_members.size());
+    ReleaseSRWLockShared(&g_synth_lock);
+    return n;
+}
+uint64_t* hk_member_by_index(void* self, uint64_t* ret, uint64_t lobby, int i) {
+    if (!synthetic(lobby)) return g_member_by_index_orig(self, ret, lobby, i);
+    AcquireSRWLockShared(&g_synth_lock);
+    *ret = i >= 0 && i < static_cast<int>(g_synth_members.size()) ? g_synth_members[i] : 0;
+    ReleaseSRWLockShared(&g_synth_lock);
+    return ret;
+}
+uint64_t* hk_lobby_owner(void* self, uint64_t* ret, uint64_t lobby) {
+    if (!synthetic(lobby)) return g_owner_orig(self, ret, lobby);
+    AcquireSRWLockShared(&g_synth_lock);
+    *ret = g_synth_owner;
+    ReleaseSRWLockShared(&g_synth_lock);
+    return ret;
+}
+const char* hk_get_lobby_data(void* self, uint64_t lobby, const char* key) {
+    return synthetic(lobby) ? "" : g_get_data_orig(self, lobby, key);
+}
+const char* hk_get_member_data(void* self, uint64_t lobby, uint64_t user, const char* key) {
+    return synthetic(lobby) ? "" : g_get_member_data_orig(self, lobby, user, key);
+}
+void hk_set_member_data(void* self, uint64_t lobby, const char* key, const char* value) {
+    if (!synthetic(lobby)) g_set_member_data_orig(self, lobby, key, value);
 }
 
 SteamAPICall_t hk_request_lobby_list(void* self) {
@@ -485,6 +550,7 @@ SteamAPICall_t hk_request_lobby_list(void* self) {
 }
 
 bool hk_set_lobby_data(void* self, uint64_t lobby, const char* key, const char* value) {
+    if (synthetic(lobby)) return true;
     if (g_net_diag && !g_bypass && lobby_log_once(std::string("data:") + (key ? key : "?"))) {
         LOG_INFO("[coop] Game lobby %016llx data %s = \"%.60s\"", static_cast<unsigned long long>(lobby),
                  key ? key : "?", value ? value : "");
@@ -543,6 +609,20 @@ void hook_matchmaking_instance_locked(void* mm) {
     g_mm_vtable_copy[13] = reinterpret_cast<void*>(&hk_create_lobby);
     g_mm_vtable_copy[14] = reinterpret_cast<void*>(&hk_join_lobby);
     g_mm_vtable_copy[15] = reinterpret_cast<void*>(&hk_leave_lobby);
+    // The synthetic lobby's answers (slots 17 GetNumLobbyMembers, 18 GetLobbyMemberByIndex, 19 GetLobbyData,
+    // 24 GetLobbyMemberData, 25 SetLobbyMemberData, 35 GetLobbyOwner); every other lobby goes to Steam.
+    g_member_count_orig = reinterpret_cast<LobbyCountFn>(vt[17]);
+    g_member_by_index_orig = reinterpret_cast<MemberByIndexFn>(vt[18]);
+    g_get_data_orig = reinterpret_cast<GetLobbyDataFn>(vt[19]);
+    g_get_member_data_orig = reinterpret_cast<GetMemberDataFn>(vt[24]);
+    g_set_member_data_orig = reinterpret_cast<SetMemberDataFn>(vt[25]);
+    g_owner_orig = reinterpret_cast<LobbyOwnerFn>(vt[35]);
+    g_mm_vtable_copy[17] = reinterpret_cast<void*>(&hk_member_count);
+    g_mm_vtable_copy[18] = reinterpret_cast<void*>(&hk_member_by_index);
+    g_mm_vtable_copy[19] = reinterpret_cast<void*>(&hk_get_lobby_data);
+    g_mm_vtable_copy[24] = reinterpret_cast<void*>(&hk_get_member_data);
+    g_mm_vtable_copy[25] = reinterpret_cast<void*>(&hk_set_member_data);
+    g_mm_vtable_copy[35] = reinterpret_cast<void*>(&hk_lobby_owner);
     steamguard_take_distance_filter(g_mm_vtable_copy);
     // NetworkEventLog: the distance the game's node search asks for (it sets it every frame; logged on change).
     g_distance_next = reinterpret_cast<IntArgFn>(g_mm_vtable_copy[9]);
@@ -731,6 +811,35 @@ void hook_networking_instance(void* net) {
 
 }  // namespace
 
+void set_synthetic_lobby(uint64_t lobby, uint64_t owner) {
+    AcquireSRWLockExclusive(&g_synth_lock);
+    const bool changed = lobby != g_synth_lobby;
+    g_synth_lobby = lobby;
+    g_synth_owner = lobby ? owner : 0;
+    if (!lobby) g_synth_members.clear();
+    ReleaseSRWLockExclusive(&g_synth_lock);
+    if (changed) g_synth_join.store(false);
+    if (changed && lobby) {
+        LOG_INFO("[coop] Steam's matchmaking answers for the PTDE host's game lobby %016llx itself (owner %016llx)",
+                 static_cast<unsigned long long>(lobby), static_cast<unsigned long long>(owner));
+    }
+}
+
+void set_synthetic_members(const std::vector<uint64_t>& members) {
+    AcquireSRWLockExclusive(&g_synth_lock);
+    if (g_synth_lobby) g_synth_members = members;
+    ReleaseSRWLockExclusive(&g_synth_lock);
+}
+
+uint64_t synthetic_lobby() {
+    AcquireSRWLockShared(&g_synth_lock);
+    const uint64_t lobby = g_synth_lobby;
+    ReleaseSRWLockShared(&g_synth_lock);
+    return lobby;
+}
+
+bool take_synthetic_join() { return g_synth_join.exchange(false); }
+
 void tunnel_game_frames(FrameRouter router) {
     if (g_tunnel.load() || !router) return;
     g_router = std::move(router);
@@ -891,9 +1000,10 @@ void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>&
                          std::function<void(std::vector<uint64_t>)> done) {
     Bypass bypass;
     if (!g_mm) return done({});
-    // Remastered (D3): only Remastered worlds until joins across the games exist (PTDE's lobbies share app 480).
-    g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
-                                          k_ELobbyComparisonEqual);
+    // Remastered (D3): only worlds that speak cross-play's protocol (every Remastered host, and a PTDE host that takes
+    // players of the other game, ptdesc_xproto); PTDE-only lobbies share app 480 and are left out.
+    g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyCrossProtocol,
+                                          std::to_string(protocol::kProtocolCrossPlay).c_str(), k_ELobbyComparisonEqual);
     for (const auto& kv : equal) {
         g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
     }

@@ -1134,14 +1134,9 @@ void tick() {
         } else if (GetTickCount64() >= g_firelink_ready_at) {
             InterlockedExchange(&g_firelink_waiting, 0);
             // Only where Firelink's map is loaded: Firelink, or the Undead Burg it loads with (the check also lays the
-            // vagrants not yet far enough on its ground, which needs its map). Remastered: while game::map_id() is not
-            // known there (-1), by the load's own checks (Firelink's index among them).
+            // vagrants not yet far enough on its ground, which needs its map).
             const uint32_t here = static_cast<uint32_t>(game::map_id());
-            bool run = here == 0x0A020000u || here == 0x0A010000u;
-            if (game::map_id() == -1) {
-                std::lock_guard<std::mutex> lock(g_indices_lock);
-                run = g_loaded_maps.count(kFirelinkIndex) != 0;
-            }
+            const bool run = here == 0x0A020000u || here == 0x0A010000u;
             if (g_s.log) {
                 LOG_INFO("[net] Vagrants: Firelink's check, held until its load ended: %s (we are in map %08X, %d held)",
                          run ? "run now" : "left to Firelink's next load", here, held());
@@ -1153,11 +1148,11 @@ void tick() {
             }
         }
     }
-    {
+    if (g_arrival_on) {
         static bool was_loading = false;
         const bool loading = game::loading();
         if (loading && !was_loading) {
-            // A load begins: its checks say which maps are loaded after it (Firelink's held check reads them too).
+            // A load begins: its checks say which maps are loaded after it.
             std::lock_guard<std::mutex> lock(g_indices_lock);
             g_loaded_maps.clear();
             g_spent_maps.clear();
@@ -1165,7 +1160,7 @@ void tick() {
             g_arrival_tried.clear();
         }
         was_loading = loading;
-        if (g_arrival_on && !loading) check_arrivals();
+        if (!loading) check_arrivals();
     }
     watch_window();
     host_spots_tick();

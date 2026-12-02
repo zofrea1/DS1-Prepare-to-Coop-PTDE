@@ -2878,7 +2878,8 @@ void host_answer(const Pending& p) {
         if (!game::build_invitation(p.invade ? -2 : -1, 0, &inv) || inv.size() > sizeof(w.invitation)) {
             w.status = kBusy;
         } else if (g_cfg.cross_play) {
-            crossplay::note_invitation(inv.data(), static_cast<uint32_t>(inv.size()));  // the pattern for 10.3
+            // The cross-check for 10.3's invitation (once).
+            crossplay::note_invitation(inv.data(), static_cast<uint32_t>(inv.size()), steam::self());
         }
     }
     // A Remastered joiner (protocol 10) joins our game's session through its lobby id (session-design 13.6), never
@@ -7193,7 +7194,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             WelcomeMore m{};
             if (from != g_host) return;
             // Protocol 10: a Remastered host says so behind WelcomeMore. Its game session is joined through a
-            // synthetic lobby (crossplay-design 10.3): our game gets an invitation of ours for that lobby (its
+            // synthetic lobby (crossplay-design 10.3): our game gets an invitation crossplay makes for that lobby (its
             // invitation is Remastered's), crossplay answers for the lobby, and the host's frames come as kGameFrame.
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
@@ -7202,18 +7203,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 const uint64_t lobby = crossplay::synthetic_lobby(from);
                 std::vector<uint8_t> inv;
                 const char* why = nullptr;
-                if (g_cfg.cross_play && game::session_state() == 3) {
-                    // Our own world's session is still up: one of its invitations is the pattern (as host_answer).
-                    std::vector<uint8_t> own;
-                    if (game::build_invitation(-1, 0, &own)) {
-                        crossplay::note_invitation(own.data(), static_cast<uint32_t>(own.size()));
-                    }
-                }
                 if (!g_cfg.cross_play) {
                     why = "CrossPlay is off";
-                } else if (!crossplay::make_invitation(lobby, m2.join_type, m2.join_flag, &inv) ||
+                } else if (!crossplay::make_invitation(lobby, from, m2.join_type, m2.join_flag, &inv) ||
                            inv.size() > sizeof(m.w.invitation)) {
-                    why = "no invitation of ours to make it from yet (host once with this game running)";
+                    why = "our game could not make an invitation for it";
                 } else if (!crossplay::enter_remastered_session(from, lobby, {from, steam::self()})) {
                     why = "the cross-play hooks are not in";
                 }

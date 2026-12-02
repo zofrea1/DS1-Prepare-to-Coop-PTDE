@@ -134,6 +134,24 @@ int Translator::map_pc(uint32_t event, int pc, bool to_dsr) {
 }
 
 bool Translator::speffect_in_ptde(uint32_t id) { return !in_sorted(kDsrOnlySpEffect, id); }
+
+// Type 35 toward Remastered (section 3.6). Its 12 bytes after the SpEffect id are the request's source, which the
+// receiver 0x14014C5D0 checks against its own params before the request counts: {AtkParam_Pc id, Bullet id, weapon
+// slot -6..7}. The id must be in the bullet's spEffectId0-4 (with any AtkParam_Pc row whose disableHitSpEffect is
+// clear), else in the attack's spEffectId0-4, else in the requester's weapon in that slot (spEffectBehaviorId0-2 plus
+// its reinforcement, 0x140532B20 / 0x140532EB0; -2 right hand, -1 left); with no source at all {-1, -1, -1} (the
+// game's own default, 0x14014C5B0) only an id one of the requester's active SpEffects passes on (stateInfo 152 / 153,
+// atkOccurrenceSpEffectId; 0x1404043B0). PTDE's request has the id alone, so the source is one Remastered's params
+// give that id (generated from them, param_ids.py); an id no attack or bullet gives is checked against the
+// requester's right-hand weapon (left-hand weapon effects stay unapplied).
+Translator::Sp35From Translator::sp35_source(uint32_t id) {
+    if (in_sorted(kSp35Passed, id)) return {-1, -1, -1};
+    const Sp35Source* end = kSp35Sources + sizeof(kSp35Sources) / sizeof(kSp35Sources[0]);
+    const Sp35Source* s =
+        std::lower_bound(kSp35Sources, end, id, [](const Sp35Source& a, uint32_t v) { return a.speffect < v; });
+    if (s != end && s->speffect == id) return {s->atk, s->bullet, -2};
+    return {kSp35PlainAtk, -1, -2};
+}
 bool Translator::bullet_in_ptde(uint32_t id) { return !in_sorted(kDsrOnlyBullet, id); }
 
 bool Translator::enemy_remap_active() const {
@@ -346,8 +364,12 @@ Verdict Translator::type42(const Frame& in, Peer& peer, Out& out, bool to_dsr, c
         Entry& e = entries_[handle];
         std::memcpy(e.ptde, d.data() + 4, ptde_entry);
         if (to_dsr) {
-            // Remastered's 12 extra bytes: what our game last had for this entry, else zero (meaning not read;
-            // runtime check, section 3.7).
+            // Remastered's 12 extra bytes (section 3.7): +0x90 the source kind for its play log (-1 a player's drop),
+            // +0x94 the dropper's id (0x141C8B038 +0xB0; 0 none), +0x98 the dropper's PlayerGameData +0x11C. Only two
+            // things read them: the item-get log record (0x1403FE4FF -> 0x1400F6450) and, for a dropper id that is
+            // not ours, the weapon-level pickup rule (0x1403F8F30: a weapon above our PlayerGameData +0x119 tier
+            // cannot be picked up). What our game last sent for this handle, else zero: no
+            // dropper, so a PTDE player's drop is never held back by a rule PTDE does not have.
             if (e.has_extra) std::memcpy(f.data.data() + 4 + ptde_entry, e.extra, 12);
         } else {
             std::memcpy(e.extra, d.data() + 4 + ptde_entry, 12);
@@ -512,9 +534,13 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     }
     case 35: {  // SpEffect request: 4 -> 0x10 (section 3.6)
         if (d.size() != 4) return drop(why, "type 35 size");
+        const uint32_t id = rd32(d, 0);
         f = make(35, 0x10);
-        std::memcpy(f.data.data(), d.data(), 4);
-        std::memcpy(f.data.data() + 4, local.aim, 12);
+        wr32(f.data, 0, id);
+        const Sp35From src = sp35_source(id);
+        wr32(f.data, 4, static_cast<uint32_t>(src.atk));
+        wr32(f.data, 8, static_cast<uint32_t>(src.bullet));
+        wr32(f.data, 12, static_cast<uint32_t>(src.slot));
         break;
     }
     case 42:

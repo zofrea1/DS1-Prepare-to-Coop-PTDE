@@ -161,10 +161,22 @@ void test_type34_76_35() {
     check(r.to_ptde(d76, p34b) == Verdict::Drop, "Remastered-only SpEffect dropped toward PTDE");
 
     Frame p35 = frame(35, 4);
-    r.local.aim[1] = 1.5f;
+    put32(p35, 0, 100);  // a bullet's SpEffect: {plain attack, that bullet, right hand}
     Out o35, b35;
-    check(r.to_dsr(p35, o35) == Verdict::Ok && o35.frames[0].data.size() == 0x10, "type 35 -> 0x10");
+    check(r.to_dsr(p35, o35) == Verdict::Ok && o35.frames[0].data.size() == 0x10 && u32(o35.frames[0], 0) == 100 &&
+              u32(o35.frames[0], 4) == 1 && u32(o35.frames[0], 8) == 50 && u32(o35.frames[0], 12) == 0xFFFFFFFEu,
+          "type 35 -> 0x10 with the bullet as its source");
     check(r.to_ptde(o35.frames[0], b35) == Verdict::Ok && b35.frames[0].data == p35.data, "type 35 round trip");
+    put32(p35, 0, 3191);  // passed on by the requester's own SpEffect 3190: no source
+    Out o35b;
+    check(r.to_dsr(p35, o35b) == Verdict::Ok && u32(o35b.frames[0], 4) == 0xFFFFFFFFu &&
+              u32(o35b.frames[0], 8) == 0xFFFFFFFFu && u32(o35b.frames[0], 12) == 0xFFFFFFFFu,
+          "type 35 passed-on SpEffect with no source");
+    put32(p35, 0, 2160);  // no attack or bullet gives it: the requester's right-hand weapon
+    Out o35c;
+    check(r.to_dsr(p35, o35c) == Verdict::Ok && u32(o35c.frames[0], 4) == 1 &&
+              u32(o35c.frames[0], 8) == 0xFFFFFFFFu && u32(o35c.frames[0], 12) == 0xFFFFFFFEu,
+          "type 35 weapon SpEffect checked against the right hand");
 }
 
 void test_type47() {

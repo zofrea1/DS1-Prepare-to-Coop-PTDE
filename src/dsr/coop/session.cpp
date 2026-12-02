@@ -7825,6 +7825,33 @@ constexpr uintptr_t kChrDataIdTest = 0x506D1E;  // cmp [rbx+58h], eax ; je 0x506
 static const uint8_t kChrDataIdTestCode[5] = {0x39, 0x43, 0x58, 0x74, 0xD2};
 static const uint8_t kChrDataIdJe[2] = {0x74, 0xD2};
 static const uint8_t kChrDataIdNop[2] = {0x90, 0x90};
+//  * Packets 9 and 6 are taken once per member and session. 0x506980 sets the record's +0x611 when it takes a type 9
+//    (0x506AE7) and skips every later one while it is set (0x506ACC: the jump above lands there); only the record reset
+//    0x755820 (session create, join, abort, member left) clears it. 0x505EE0 asks 0x50D430 for the member list entry's
+//    +0x58 and skips a type 6 once it is set (0x50601A); 0x50D4B0 sets it after the first one. PTDE's twins
+//    (0xD2FD80, 0xD30380) take every frame, and PTDE sends both again when a player's character type changes
+//    (0xEFEDFA -> 0xD31D00, which broadcasts type 6 too, 0xD31640). A vanilla Remastered session never needed a second
+//    one (a phantom keeps its type, and the host's death ends the session), but in a session of PTC's the other games
+//    kept a player's first type and data for good: hollowing, its reversal, a level-up or a new humanity count never
+//    reached them. As on PTDE, both skips are off: the jne after each test becomes nops.
+constexpr uintptr_t kChrTypeOnce = 0x506ACC;  // cmp byte ptr [rdi+611h], 0 ; jne 0x506B83 (skipped)
+static const uint8_t kChrTypeOnceCode[13] = {0x80, 0xBF, 0x11, 0x06, 0x00, 0x00, 0x00, 0x0F, 0x85, 0xAA, 0x00, 0x00, 0x00};
+static const uint8_t kChrTypeOnceJne[6] = {0x0F, 0x85, 0xAA, 0x00, 0x00, 0x00};
+static const uint8_t kChrTypeOnceNop[6] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+constexpr uintptr_t kChrDataOnce = 0x506013;  // call 0x50D430 ; test al, al ; jne 0x505FC0 (skipped)
+static const uint8_t kChrDataOnceCode[9] = {0xE8, 0x18, 0x74, 0x00, 0x00, 0x84, 0xC0, 0x75, 0xA4};
+static const uint8_t kChrDataOnceJne[2] = {0x75, 0xA4};
+static const uint8_t kChrDataOnceNop[2] = {0x90, 0x90};
+//  * Packet 41, the animation states of a map's objects (levers, doors, lifts), is read by 0x30C400 only in a joined
+//    game: 0x50CE80 (session state 6) at 0x30C469, so a Remastered host drops every 41 its guests send. PTDE's reader
+//    (0xE90A60 -> 0xE91D20) has no such test, and a PTDE guest does send 41 for the objects it works: an object's
+//    state change is queued (0xE9B9F0 -> 0xE925A0, from the state setters 0xE97DA0 / 0xE9BA70 and the object update
+//    0xE98D65) and the map update sends the queue (0xE91A90 -> 0xE945D0), all without a role test. PTC lets a guest
+//    work levers and lifts, so as on PTDE the host takes them too: the je after the test becomes nops.
+constexpr uintptr_t kObjStateGuestTest = 0x30C469;  // call 0x50CE80 ; test al, al ; je 0x30C4A5 (dropped)
+static const uint8_t kObjStateGuestTestCode[9] = {0xE8, 0x12, 0x0A, 0x20, 0x00, 0x84, 0xC0, 0x74, 0x33};
+static const uint8_t kObjStateGuestJe[2] = {0x74, 0x33};
+static const uint8_t kObjStateGuestNop[2] = {0x90, 0x90};
 
 void install_chr_type_rule() {
     if (bytes_match(kChrTypeCheck, kChrTypeCheckCode, sizeof(kChrTypeCheckCode)) &&
@@ -7842,6 +7869,30 @@ void install_chr_type_rule() {
     } else {
         LOG_ERROR("[coop] Remastered's online id test of packet 6 does not match this build (%s): offline, no other "
                   "player's character can be made", last_error());
+    }
+    if (bytes_match(kChrTypeOnce, kChrTypeOnceCode, sizeof(kChrTypeOnceCode)) &&
+        patch(kChrTypeOnce + 7, kChrTypeOnceJne, kChrTypeOnceNop, sizeof(kChrTypeOnceNop))) {
+        LOG_INFO("[coop] Every packet 9 is taken: a player's character type follows it through the session "
+                 "(Remastered's once-per-member rule is off, as PTDE has none)");
+    } else {
+        LOG_ERROR("[coop] Remastered's once-per-member rule of packet 9 does not match this build (%s): a player's "
+                  "hollowing or its reversal may not reach the other games", last_error());
+    }
+    if (bytes_match(kChrDataOnce, kChrDataOnceCode, sizeof(kChrDataOnceCode)) &&
+        patch(kChrDataOnce + 7, kChrDataOnceJne, kChrDataOnceNop, sizeof(kChrDataOnceNop))) {
+        LOG_INFO("[coop] Every packet 6 is taken: a player's level, stats and humanity follow it through the session "
+                 "(Remastered's once-per-member rule is off, as PTDE has none)");
+    } else {
+        LOG_ERROR("[coop] Remastered's once-per-member rule of packet 6 does not match this build (%s): a player's "
+                  "level-up may not reach the other games", last_error());
+    }
+    if (bytes_match(kObjStateGuestTest, kObjStateGuestTestCode, sizeof(kObjStateGuestTestCode)) &&
+        patch(kObjStateGuestTest + 7, kObjStateGuestJe, kObjStateGuestNop, sizeof(kObjStateGuestNop))) {
+        LOG_INFO("[coop] A host takes its guests' object states (Remastered's joined-only test of packet 41 is off, "
+                 "as PTDE has none)");
+    } else {
+        LOG_ERROR("[coop] Remastered's joined-only test of packet 41 does not match this build (%s): a host may not "
+                  "see the levers and doors its guests work", last_error());
     }
 }
 

@@ -1729,6 +1729,4 @@ void left_session(const char* why) {
     LOG_INFO("[coop] Joined: the summon arrival is dropped (%s)", why);
 }
 
-void render() {}  // goes with overlay.cpp's call (ui, D68)
-
 }  // namespace coop::knell

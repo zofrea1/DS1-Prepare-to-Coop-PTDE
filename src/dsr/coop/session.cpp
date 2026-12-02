@@ -1256,6 +1256,9 @@ constexpr uintptr_t kChrFlags2 = 0x524;       // PTDE 0x3C4
 constexpr uintptr_t kPgdChrType = 0xA4;       // PTDE 0x9C
 constexpr uintptr_t kPgdSin = 0xF4;           // PTDE 0xEC (bounty / sin)
 constexpr uintptr_t kGdmNextChrType = 0x9C;   // PTDE GameDataMan +0x60
+// The join step a guest's game holds in the host's world (game.h kSessJoinStep: Remastered numbers from 3 on one
+// higher than PTDE, whose 4 this is).
+constexpr int kJoinInWorld = 5;
 
 // ---------------------------------------------------------------- the game's frames (D1, Remastered)
 // Every frame of the game's own session (Remastered's DLNR: SteamSessionLight) goes through our channel as a
@@ -4852,7 +4855,7 @@ void guest_tick() {
                 }
                 g_join_leave_seen = 0;
                 if (!retry_join()) guest_go_home(kMsgConnectTimeout, "the game session ended while loading");
-            } else if (game::join_step() == 4 && game::in_game() && !game::own_world()) {
+            } else if (game::join_step() == kJoinInWorld && game::in_game() && !game::own_world()) {
                 guest_arrived();
             } else if (in_step > 180.0) {
                 guest_go_home(kMsgConnectTimeout, "loading took over 3 minutes");
@@ -7029,6 +7032,25 @@ void frame_to_game(uint64_t from, const uint8_t* frame, uint32_t size) {
     steam::game_frame_in(from, packet.data(), static_cast<uint32_t>(packet.size()));
 }
 
+// D70: once per game session, whether it encrypts its frames: SteamSessionLight's keys (+0x4B8 / +0x4C0, set by
+// 0x10B6ED0) at the moment it first has another member. Without keys the frames for PTDE players are plaintext at the
+// tunnel; with them cross-play needs the pre-encryption send (0x10BD6D0) for PTDE players.
+void log_session_keys() {
+    constexpr uintptr_t kSessDlnr = 0x8;                   // SessMan: the DLNR session holder (PTDE +4)
+    constexpr uintptr_t kSteamSessionLightVt = 0x15D86F8;
+    constexpr uintptr_t kLightKeyA = 0x4B8, kLightKeyB = 0x4C0;
+    static uintptr_t told = 0;
+    const uintptr_t sess = game::sess_man();
+    uintptr_t light = 0, vt = 0, a = 0, b = 0;
+    if (!sess || !read_ptr(sess + kSessDlnr, &light) || !light || light == told || game::member_count() < 2) return;
+    if (!read_ptr(light, &vt) || vt != va(kSteamSessionLightVt)) return;
+    told = light;
+    read_ptr(light + kLightKeyA, &a);
+    read_ptr(light + kLightKeyB, &b);
+    LOG_INFO("[coop] The game's session %s its frames (keys %s)", a && b ? "encrypts" : "does not encrypt",
+             a && b ? "set" : "not set");
+}
+
 // The game thread, every frame: who the game's frames may go to and come from (the host: the players it let in; a
 // guest or invader: its host and the players in its host's lobby), the PTDE players' frames both ways, and the
 // players gone since the last frame.
@@ -7072,6 +7094,7 @@ void pump_game_frames() {
     }
     crossplay::drain_to_game(&frame_to_game);
     crossplay::tick();
+    log_session_keys();
 }
 
 bool game_frame_peer(uint64_t from, uint8_t* game) {

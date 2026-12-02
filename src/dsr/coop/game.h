@@ -107,8 +107,8 @@ bool is_remote_player(uintptr_t chr);
 // A character's current animation on layer 0 or 1, packed as the network samples carry it (PTDE 0xE2C030: anim id in
 // the low 16 bits), 0xFFFFFFFF none. Remastered 0x3853C0([[chr+0x68]+0x48], layer), the same packing.
 uint32_t anim_state(uintptr_t chr, int layer);
-// A character's controller manipulators (PTDE ChrCtrl +0x54 its own, +0x244 an override). Not found on Remastered yet:
-// 0.
+// A character's controller manipulators (PTDE ChrCtrl +0x54 its own, +0x244 an override); Remastered [chr+0x68] +0x88
+// and +0x298.
 uintptr_t manipulator(uintptr_t chr);
 uintptr_t override_manipulator(uintptr_t chr);
 int last_bonfire();

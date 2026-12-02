@@ -89,6 +89,7 @@ constexpr float kVanillaHandout = 3.0f, kVanillaReport = 5.0f, kSessionHandout =
 // facing, both animation layers with their time, HP), so nothing else is lost.
 constexpr uintptr_t kPopCall = 0x395457;  // PTDE 0x00E1F989
 constexpr uintptr_t kPop = 0x504510;      // PTDE 0x00D30140
+constexpr uintptr_t kSample = 0x270;      // the manipulator's sample, which the pop fills; PTDE 0x254
 constexpr uintptr_t kPlayerGap = 0x2DC;   // PTDE 0x2BC
 constexpr uintptr_t kEnemyGapAt = 0x288;  // as on PTDE
 
@@ -460,12 +461,45 @@ void hk_enemy_gait(Regs& r) {
     jump_rva(r, kEnemyGait + sizeof(kEnemyGaitCode));
 }
 
+// Every update the pop gave a player's sample, standing or moving (taken_updates; PTDE's note_taken). The decode reaches
+// the jump test, where note_update counts, only for an update the character has to move to, so a player standing
+// still read "0.0 updates a second" while 60 came (2026-12-02, xplay10, both games). Kept by sample address; a slot is
+// freed when a read finds it empty, or taken over when all are in use.
+struct Taken {
+    uintptr_t sample = 0;
+    uint32_t count = 0;
+};
+constexpr int kTakenSlots = 128;
+Taken g_taken[kTakenSlots];
+
+Taken* taken_slot(uintptr_t sample, bool make) {
+    const uint32_t h = static_cast<uint32_t>(sample >> 4) * 2654435761u;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == sample) return &t;
+    }
+    if (!make) return nullptr;
+    for (int i = 0; i < 8; ++i) {
+        Taken& t = g_taken[(h + i) % kTakenSlots];
+        if (t.sample == 0) return &t;
+    }
+    return &g_taken[h % kTakenSlots];
+}
+
+void note_taken(uintptr_t sample) {
+    if (!sample) return;
+    Taken* t = taken_slot(sample, true);
+    if (t->sample != sample) *t = Taken{sample, 0};
+    ++t->count;
+}
+
 // The sample (rcx) takes an update; true when one was taken. With g_drain, every waiting update is taken and the last
 // one stays (PTDE pop_newest).
 bool pop_newest(uintptr_t sample) {
     bool any = false;
     while (g_pop(sample)) {
         any = true;
+        note_taken(sample);
         if (!g_drain) break;
     }
     return any;
@@ -604,6 +638,20 @@ double since_update(uintptr_t manip) {
     const Track* t = manip ? track(manip, false) : nullptr;
     if (!t || t->last <= 0) return -1;
     return clock_now() - t->last;
+}
+
+int taken_updates(uintptr_t manip) {
+    uintptr_t sample = 0;
+    if (!manip || !read_ptr(manip + kSample, &sample) || !sample) return -1;
+    Taken* t = taken_slot(sample, false);
+    if (!t) return 0;
+    const int n = static_cast<int>(t->count);
+    if (n == 0) {
+        t->sample = 0;  // nothing since the last read: the slot goes back (a freed character's sample stays otherwise)
+    } else {
+        t->count = 0;
+    }
+    return n;
 }
 
 // Every 15 s in a session, when any of our sends came late: how many, the longest gap, and how many after a slow frame.

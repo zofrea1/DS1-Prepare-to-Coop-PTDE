@@ -51,6 +51,10 @@ struct CopyStats {
     int tail_ms = 0;     // a player's late tail now (the latest an update came lately, decaying)
 };
 bool copy_stats(uintptr_t manip, CopyStats* out);
+// Another player's character: every update its game took since the last call (which resets it), standing or moving.
+// copy_stats' updates count only those it moved to (one where it already stands skips the jump test). -1 when the
+// manipulator has no sample.
+int taken_updates(uintptr_t manip);
 // Seconds since a copy's network manipulator last took an update, -1 when it has taken none we know of.
 double since_update(uintptr_t manip);
 // Every frame on the game thread: send `rate` updates a second (kVanilla .. kMax), and receive as that rate wants.

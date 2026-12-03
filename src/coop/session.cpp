@@ -7805,6 +7805,9 @@ void extras_lobby_tick() {
             return;
         }
         steam::set_lobby_data(lobby, kLobbyKeyExtras, "1");
+        // Our Steam id, as our world's lobby carries it: Steam tells a lobby's owner only to its members, so the link
+        // searches know whose lobby it is by this.
+        steam::set_lobby_data(lobby, "ptdesc_host", std::to_string(steam::self()).c_str());
         steam::set_lobby_data(lobby, "ptdesc_proto", std::to_string(g_protocol).c_str());
         steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
         steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionPtde);
@@ -7862,7 +7865,9 @@ void pick_links() {
         std::map<uint64_t, std::string> names;
         std::vector<uint64_t> candidates;
         for (uint64_t l : found) {
-            const uint64_t owner = steam::lobby_owner(l);
+            // Whose lobby by its "ptdesc_host" (a world's and an extras-only one carry it): Steam gives a lobby's
+            // owner only to its members, and 0 for the lobbies a search finds.
+            const uint64_t owner = lobby_host(l);
             if (l == link_lobby() || !owner || owner == me || !same_version(lobby_version(l))) continue;
             const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
             if (links.empty()) continue;  // a build that takes no links

@@ -8037,6 +8037,9 @@ void log_session_keys() {
 //    linked game, PTDE's layout with our Steam id as the author (pullitems.h), passed on twice (hops 2), and to each
 //    game linked later; a linked game's message, checked (pullitems::message_ok: its author is its origin), is kept
 //    for the game's next list (pulldb::message_received, pulldb::tick) and passed on as an event is.
+//  * bloodstains: our own (the game's own list holds the last, pulldb::own_stain, read once a second) go as messages
+//    do, with the replay in PTDE's form (pullitems.h); a linked game's, checked whole (pullitems::stain_ok), is kept
+//    for the game's next list (pulldb::stain_received) and passed on.
 constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
 constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
 constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
@@ -8516,6 +8519,44 @@ void carry_messages() {
     }
 }
 
+// Our own bloodstain, once a second, as our messages: to every linked game it has not gone to yet. A new death's
+// replaces it.
+OwnItem g_own_stain;
+uint64_t g_own_stain_id = 0;
+
+void carry_stains() {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    const std::vector<uint8_t> s = pulldb::own_stain();
+    if (s.empty()) return;
+    uint64_t id = 0;
+    uint32_t map = 0;
+    std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
+    std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
+    const std::vector<uint64_t> links = linked_nodes();
+    if (id != g_own_stain_id) {
+        g_own_stain_id = id;
+        g_own_stain = OwnItem{};
+        g_own_stain.seq = ++g_extra_seq;
+        netlog::extra(true, kDbBloodStain, pullitems::kStainKind, s.data(), s.size(), 0);
+        LOG_INFO("[coop] Online extras: our bloodstain in m%02u_%02u is in our game's list of our own (%zu bytes with "
+                 "its replay; %zu linked game(s) now)", map >> 24, (map >> 16) & 0xFF, s.size(), links.size());
+    }
+    const uint64_t me = steam::self();
+    size_t n = 0;
+    for (uint64_t to : links) {
+        if (!g_own_stain.sent.insert(to).second) continue;
+        send_extra(to, kDbBloodStain, pullitems::kStainKind, me, kGameRemastered, g_own_stain.seq, 2, s.data(),
+                   s.size());
+        ++n;
+    }
+    if (n) {
+        LOG_INFO("[coop] Online extras: our bloodstain in m%02u_%02u went to %zu linked game(s)", map >> 24,
+                 (map >> 16) & 0xFF, n);
+    }
+}
+
 bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& bytes) {
     uintptr_t dbs = 0, db = 0;
     if (!read_ptr(va(kNetDbsVar), &dbs) || !dbs || !read_ptr(dbs + db_at, &db) || !db) return false;
@@ -8546,6 +8587,15 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         return;
     }
+    if (m.db == kDbBloodStain && (m.kind != pullitems::kStainKind || !pullitems::stain_ok(body, m.size, m.origin))) {
+        static int lines = 0;
+        if (++lines <= 20) {
+            LOG_INFO("[coop] Online extras: a malformed bloodstain from %s (author %016llx, %u bytes) was dropped",
+                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     static_cast<unsigned>(m.size));
+        }
+        return;
+    }
     if (!netlog::extra(false, m.db, m.kind, body, m.size, m.origin)) return;
     if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
         int32_t id = 0;
@@ -8559,6 +8609,19 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
                         static_cast<uint8_t>(m.hops - 1), from);
+        }
+    } else if (m.db == kDbBloodStain) {
+        pulldb::stain_received(body, m.size);
+        static int lines = 0;
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[coop] Online extras: a bloodstain from %s (%016llx, %s) for m%02u_%02u is kept for our game's "
+                     "next list", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF);
+        }
+        if (m.hops > 0) {
+            spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
         }
     } else if ((m.kind & kExtraRaw) && (m.db == kDbBonfire || m.db == kDbResonanceMagic)) {
         const std::vector<uint8_t> bytes(body, body + m.size);
@@ -8741,6 +8804,7 @@ void pump_game_frames() {
     pick_links();
     carry_extras();
     carry_messages();
+    carry_stains();
     pulldb::tick();
     log_session_keys();
 }

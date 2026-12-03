@@ -6,7 +6,7 @@
 // messages to the games it is linked with as node packets, as in 2.8.0; Remastered games are not on its node network,
 // and their own game asked FromSoftware's server for these items (src/dsr/coop/pulldb.h). So Prepare to Co-op hands
 // our own items to the Remastered games we are linked with (session.cpp's carrier, NetExtra) and gives theirs to our
-// game as a linked game's node packet. Between PTDE games nothing changes. Messages for now.
+// game as a linked game's node packet. Between PTDE games nothing changes. Messages and bloodstains for now.
 
 #include <cstddef>
 #include <cstdint>
@@ -21,5 +21,15 @@ std::vector<std::vector<uint8_t>> own_messages();
 // Game thread: a Remastered game's message (pullitems::message_ok passed) into our game, as the kind-0 node packet a
 // linked game sends. False if the game had no message database or the call failed.
 bool add_message(const uint8_t* data);
+
+// Game thread: our own bloodstain (the bloodstain database's own list holds the last one), in its node packet's
+// layout with its replay inflated and stored (pullitems::make_stain); empty if there is none, or its author is not
+// our Steam id. The game's inflate runs once for each of our stains.
+std::vector<uint8_t> own_stain();
+
+// Game thread: a Remastered game's bloodstain (pullitems::stain_ok passed, `size` bytes) into our game, as the kind-0
+// node packet a linked game sends. Its replay is checked whole again first (pullitems::stain_replay), as PTDE's
+// reader trusts a replay's frame count. False if it is not one, or the call failed.
+bool add_stain(const uint8_t* data, size_t size);
 
 }  // namespace coop::pulldb

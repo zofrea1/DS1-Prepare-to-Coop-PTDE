@@ -2524,8 +2524,11 @@ void reset_rules() {
 
 void note_invasion_over();  // below
 
+void test_forget(uint64_t id);  // below (infohold)
+
 void finish(const std::wstring& why) {
     note_invasion_over();
+    test_forget(0);
     if (!why.empty()) say(why);
     knell::left_session("the session ended");
     // A host closing its world over an invader: that invasion is over too (InvasionCooldown).
@@ -5095,14 +5098,26 @@ void untagged_arrivals_tick() {
 // before us never arrives: its Info stays held); 0, the default, holds nothing.
 std::atomic<int> g_test_info_hold_ms{0};
 std::map<uint64_t, double> g_test_arrived;  // game thread: when the host said each player arrived, while a hold is set
+std::set<uint64_t> g_test_held_told;        // the players whose hold was logged (once per stay)
+
+// A player who left (kLeft), or everyone (0, our session ended): their next join is held again (xplay21e: the first
+// join's arrival time let the second join's Info through).
+void test_forget(uint64_t id) {
+    if (!id) {
+        g_test_arrived.clear();
+        g_test_held_told.clear();
+        return;
+    }
+    g_test_arrived.erase(id);
+    g_test_held_told.erase(id);
+}
 
 bool test_info_held(uint64_t from) {
     const int ms = g_test_info_hold_ms.load();
     if (ms <= 0 || g_role != Role::Guest || from == g_host) return false;
     const auto it = g_test_arrived.find(from);
     const bool held = it == g_test_arrived.end() || now() < it->second + ms / 1000.0;
-    static std::set<uint64_t> told;
-    if (held && told.insert(from).second) {
+    if (held && g_test_held_told.insert(from).second) {
         LOG_INFO("[coop] Test (infohold %d): %s's Info is held back until %d ms after the host says it arrived", ms,
                  steam::persona(from).c_str(), ms);
     }
@@ -9716,6 +9731,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             g_peers.erase(std::remove_if(g_peers.begin(), g_peers.end(),
                                          [who](const PeerInfo& q) { return q.id == who; }),
                           g_peers.end());
+            test_forget(who);
             // Steam keeps a lost player in the lobby for a while: stop sending to them as the host does.
             if (m.lost && !is_lost(who)) g_lost.push_back(who);
             break;

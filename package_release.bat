@@ -2,7 +2,7 @@
 rem SPDX-License-Identifier: GPL-3.0-or-later
 rem Makes both release zips (D76: one release, one zip per game):
 rem   Prepare-to-Coop-v<version>-PTDE.zip        from a finished build.bat (build\)
-rem   Prepare-to-Coop-v<version>-REMASTERED.zip  package_release_dsr.bat, which runs build_dsr.bat release itself
+rem   Prepare-to-Coop-v<version>-REMASTERED.zip  package_release_dsr.bat, which runs build_dsr.bat itself
 rem   package_release.bat            into build\release
 rem   package_release.bat <folder>   into that folder
 rem The update check (src\coop\updates.cpp, src\dsr\coop\updates.cpp) looks for exactly these names in the release

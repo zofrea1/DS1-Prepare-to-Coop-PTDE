@@ -35,7 +35,10 @@ works.
   SHA-256 checked by `tools/fetch_dearxan.ps1`; its header is `third_party/dearxan/include/dearxan.h`): MIT
   License or Apache License 2.0, at your option, Copyright (c) 2025 William Tremblay (tremwil). See
   `third_party/dearxan/LICENSE-MIT` and `third_party/dearxan/LICENSE-APACHE` (in a release,
-  `dearxan-LICENSE-MIT.txt` and `dearxan-LICENSE-APACHE.txt`).
+  `dearxan-LICENSE-MIT.txt` and `dearxan-LICENSE-APACHE.txt`). The library also holds the compiled code of the
+  Rust crates dearxan uses and of the Rust standard library, under the MIT License, BSD-2-Clause (atomic-wait) and,
+  for the standard library's compiler_builtins, MIT AND Apache-2.0 WITH LLVM-exception; their list and notices are in
+  `third_party/dearxan/THIRD-PARTY.txt` (in a release, `dearxan-THIRD-PARTY.txt`).
 - **SafetyHook** 0.7.0 (`third_party/safetyhook`, the amalgamated `safetyhook.hpp`/`safetyhook.cpp` of commit
   19223663, unmodified; built into the Remastered build's `dinput8.dll`): Boost Software License 1.0 (the license
   file names no copyright holder; the project is cursey's). See `third_party/safetyhook/LICENSE` (in a release,

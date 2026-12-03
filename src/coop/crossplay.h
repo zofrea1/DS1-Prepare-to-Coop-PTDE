@@ -43,8 +43,9 @@ bool is_remastered_peer(uint64_t peer);
 uint64_t game_lobby(std::string* why = nullptr);
 
 // ---- A Remastered host (crossplay-design 10.3, D47): our game joins its session through a lobby no Steam lobby is.
-// One of our own invitations (host_answer, while our game hosts; `self` our Steam id): logged once in hex beside
-// ours made for the same lobby (the layout's runtime cross-check), and kept as the fallback pattern.
+// One of our own invitations (host_answer, while our game hosts; `self` our Steam id): kept as the fallback pattern,
+// and checked once against ours made for the same lobby and host (the layout's runtime cross-check). Logs only a
+// fault: with the check holding, a run with no Remastered player has no line from it.
 void note_invitation(const uint8_t* data, uint32_t size, uint64_t self);
 // The synthetic lobby for a Remastered host: an id in Steam's lobby form that no lobby has (host's account number).
 uint64_t synthetic_lobby(uint64_t host);

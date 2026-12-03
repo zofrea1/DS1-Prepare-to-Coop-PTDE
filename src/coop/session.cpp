@@ -4715,9 +4715,11 @@ void warp_home() {
         arm_home_stand("our own warp home");
         world::warp_now(g_home_stand.map, -1);
     } else if (g_home_bonfire >= 0) {
-        LOG_INFO("[coop] Warping home (bonfire %d, map %08X)", g_home_bonfire, g_home_map);
+        // The map named is the one the warp goes to, the bonfire's (not g_home_map, where the join began: xplay16).
+        const int map = game::bonfire_map(g_home_bonfire);
+        LOG_INFO("[coop] Warping home (bonfire %d, map %08X)", g_home_bonfire, static_cast<uint32_t>(map));
         *ptr<int>(gm + game::kGmLastBonfire) = g_home_bonfire;
-        world::warp_now(game::bonfire_map(g_home_bonfire), -1);
+        world::warp_now(map, -1);
     } else {
         LOG_INFO("[coop] Warping home (bonfire %d, map %08X)", g_home_bonfire, g_home_map);
         world::warp_now(g_home_map, -1);

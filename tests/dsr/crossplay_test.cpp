@@ -489,6 +489,58 @@ void test_misc() {
               Translator::remap_index(0x0A010000u, 2, 73, false) == -1, "collision index m10_01");
 }
 
+// Types 19, 39 and 50: enemy net handles remapped as type 4's, both ways, and left alone in a map without remaps.
+void test_handles_19_39_50() {
+    Run r;  // m13_00 (block 3): PTDE place 6 = Remastered 7, Remastered 4 has no PTDE counterpart
+    const uint32_t ptde6 = (3u << 11) | 6u, dsr7 = (3u << 11) | 7u, dsr4 = (3u << 11) | 4u;
+    Frame t19 = frame(19, 0xC);
+    put32(t19, 0, ptde6);
+    Out a;
+    check(r.to_dsr(t19, a) == Verdict::Ok && u32(a.frames[0], 0) == dsr7 && u16(a.frames[0], 4) == u16(t19, 4) &&
+              u16(a.frames[0], 6) == u16(t19, 6),
+          "type 19 PTDE -> Remastered in m13_00: place 6 -> 7, damage kept");
+    put32(t19, 0, dsr7);
+    Out b;
+    check(r.to_ptde(t19, b) == Verdict::Ok && u32(b.frames[0], 0) == ptde6, "type 19 Remastered -> PTDE: place 7 -> 6");
+    put32(t19, 0, dsr4);
+    Out c;
+    check(r.to_ptde(t19, c) == Verdict::Drop, "type 19 on a Remastered-only enemy dropped toward PTDE");
+    Out d;
+    check(r.to_dsr(frame(19, 0x10), d) == Verdict::Drop, "type 19 of another size dropped");
+    Frame t39 = frame(39, 0x14);
+    put16(t39, 0x10, static_cast<uint16_t>(ptde6));
+    Out e;
+    check(r.to_dsr(t39, e) == Verdict::Ok && u16(e.frames[0], 0x10) == static_cast<uint16_t>(dsr7) &&
+              u32(e.frames[0], 8) == u32(t39, 8) && u32(e.frames[0], 0xC) == u32(t39, 0xC),
+          "type 39 PTDE -> Remastered: handle +0x10 place 6 -> 7, record kept");
+    put16(t39, 0x10, static_cast<uint16_t>(dsr7));
+    Out g;
+    check(r.to_ptde(t39, g) == Verdict::Ok && u16(g.frames[0], 0x10) == static_cast<uint16_t>(ptde6),
+          "type 39 Remastered -> PTDE: place 7 -> 6");
+    Frame t50 = frame(50, 0x24);
+    put32(t50, 0, ptde6);
+    Out h;
+    check(r.to_dsr(t50, h) == Verdict::Ok && u32(h.frames[0], 0) == dsr7 && u32(h.frames[0], 0x20) == u32(t50, 0x20),
+          "type 50 PTDE -> Remastered: place 6 -> 7, groups kept");
+    put32(t50, 0, dsr4);
+    Out k;
+    check(r.to_ptde(t50, k) == Verdict::Drop, "type 50 on a Remastered-only enemy dropped toward PTDE");
+    // A map without remaps (m11_00 everywhere): the handles pass as they are.
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
+    const uint32_t h2 = (2u << 11) | 9u;
+    put32(t19, 0, h2);
+    put16(t39, 0x10, static_cast<uint16_t>(h2));
+    put32(t50, 0, h2);
+    Out m1, m2, m3, m4;
+    check(plain.to_dsr(t19, m1) == Verdict::Ok && u32(m1.frames[0], 0) == h2 && plain.to_ptde(t19, m2) == Verdict::Ok &&
+              u32(m2.frames[0], 0) == h2,
+          "type 19 in a map without remaps: handle unchanged both ways");
+    check(plain.to_dsr(t39, m3) == Verdict::Ok && u16(m3.frames[0], 0x10) == static_cast<uint16_t>(h2) &&
+              plain.to_ptde(t50, m4) == Verdict::Ok && u32(m4.frames[0], 0) == h2,
+          "types 39 and 50 in a map without remaps: handles unchanged");
+}
+
 }  // namespace
 
 int main() {
@@ -504,6 +556,7 @@ int main() {
     test_sp_list();
     test_type18();
     test_misc();
+    test_handles_19_39_50();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

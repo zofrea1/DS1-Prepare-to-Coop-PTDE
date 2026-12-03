@@ -91,24 +91,28 @@ const uint8_t kFirstStepCode[] = {0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x44};
 const uint8_t kTableHead[] = {0x0F, 0xB6, 0x91};
 const uint8_t kTableJump[] = {0xFF, 0x24, 0x95};
 
-constexpr DWORD kHoldMs = 15000;        // a frame for a member not in the session yet waits this long
-constexpr DWORD kJoinHoldMs = 60000;    // the same for the frames of the Remastered host our game joins
-constexpr DWORD kSwallowAfterMs = 30000;  // native traffic to a peer that left still ends at Steam this long
+// Every time here is GetTickCount64's, never GetTickCount's. Its 32 bits pass 2^31 after 24.9 days of uptime (Fast
+// Startup's shutdowns keep counting) and wrap after 49.7 days. The waits here start at 0, and tested as signed 32-bit
+// differences they then never ended (xplay21, a PC at 2915592375: no Remastered player was ever made a member, and a
+// Remastered host's session properties were never handed over).
+constexpr ULONGLONG kHoldMs = 15000;        // a frame for a member not in the session yet waits this long
+constexpr ULONGLONG kJoinHoldMs = 60000;    // the same for the frames of the Remastered host our game joins
+constexpr ULONGLONG kSwallowAfterMs = 30000;  // native traffic to a peer that left still ends at Steam this long
 constexpr size_t kInMax = 4096;
 
 // ---------------------------------------------------------------- state
 struct Peer {
     bool remastered = false;
     bool present = false;     // in our PTC session
-    DWORD gone_at = 0;        // when it left (present false)
+    ULONGLONG gone_at = 0;    // when it left (present false)
     bool left_sent = false;   // its record was asked to leave
-    DWORD next_accept = 0;    // accept retry pacing
+    ULONGLONG next_accept = 0;  // accept retry pacing
     int accepts = 0;
 };
 
 struct In {
     uint64_t from;
-    DWORD at;
+    ULONGLONG at;
     std::vector<uint8_t> frame;  // [type][size][payload], plaintext
     bool keep = false;           // sent reliable, or one of the join's types: the last dropped when the queue is full
 };
@@ -127,7 +131,7 @@ Hooks g_hooks = Hooks::None;
 enum Stat { kOut, kIn, kHeldDropped, kBadIn, kSwallowed, kAccepts, kConnects, kLeaves, kStatCount };
 volatile LONG g_stats[kStatCount] = {};
 void bump(Stat s) { InterlockedIncrement(&g_stats[s]); }
-DWORD g_next_log = 0;
+ULONGLONG g_next_log = 0;
 
 uint32_t deref(uint32_t var) {
     uint32_t v = 0;
@@ -143,7 +147,7 @@ uint64_t steam_of_member(uint32_t member) {
 }
 
 // A Remastered peer whose native traffic must end at Steam: in the session, or left only moments ago.
-bool routed(uint64_t id, DWORD now) {
+bool routed(uint64_t id, ULONGLONG now) {
     if (!id || !g_any_remastered) return false;
     bool yes = false;
     AcquireSRWLockShared(&g_lock);
@@ -353,12 +357,12 @@ void __cdecl inject_frames(uint32_t sess) {
     todo.swap(g_in);
     ReleaseSRWLockExclusive(&g_lock);
     if (todo.empty()) return;
-    const DWORD now = GetTickCount();
+    const ULONGLONG now = GetTickCount64();
     std::deque<In> keep;
     for (In& f : todo) {
         const uint32_t member = member_of(sess, f.from);
         if (!member) {
-            const DWORD limit = synthetic_host(f.from) ? kJoinHoldMs : kHoldMs;
+            const ULONGLONG limit = synthetic_host(f.from) ? kJoinHoldMs : kHoldMs;
             if (now - f.at < limit && present_remastered(f.from)) {
                 keep.push_back(std::move(f));
             } else {
@@ -453,7 +457,7 @@ NetChannelFn g_net_close_channel = nullptr;
 NetStateFn g_net_state = nullptr;
 
 bool __fastcall net_send(void* self, void* edx, uint64_t id, const void* data, uint32_t size, int type, int channel) {
-    if ((channel == 0 || channel == 1) && routed(id, GetTickCount())) {
+    if ((channel == 0 || channel == 1) && routed(id, GetTickCount64())) {
         bump(kSwallowed);
         return true;
     }
@@ -461,18 +465,18 @@ bool __fastcall net_send(void* self, void* edx, uint64_t id, const void* data, u
 }
 
 bool __fastcall net_close(void* self, void* edx, uint64_t id) {
-    if (routed(id, GetTickCount())) return true;
+    if (routed(id, GetTickCount64())) return true;
     return g_net_close(self, edx, id);
 }
 
 bool __fastcall net_close_channel(void* self, void* edx, uint64_t id, int channel) {
-    if ((channel == 0 || channel == 1) && routed(id, GetTickCount())) return true;
+    if ((channel == 0 || channel == 1) && routed(id, GetTickCount64())) return true;
     return g_net_close_channel(self, edx, id, channel);
 }
 
 bool __fastcall net_state(void* self, void* edx, uint64_t id, P2PSessionState_t* st) {
     const bool ok = g_net_state(self, edx, id, st);
-    if (st && routed(id, GetTickCount()) && (!ok || !st->m_bConnectionActive)) {
+    if (st && routed(id, GetTickCount64()) && (!ok || !st->m_bConnectionActive)) {
         std::memset(st, 0, sizeof(*st));
         st->m_bConnectionActive = 1;
         return true;
@@ -553,7 +557,7 @@ void manage_members(uint32_t sess) {
     // hosts or has joined, whatever the join step.
     const uint32_t state = deref(sess + kSessState);
     const bool in_session = state == 3 || state == 6;
-    const DWORD now = GetTickCount();
+    const ULONGLONG now = GetTickCount64();
     std::vector<std::pair<uint64_t, Peer>> peers;
     AcquireSRWLockShared(&g_lock);
     for (const auto& [id, p] : g_peers) {
@@ -563,7 +567,7 @@ void manage_members(uint32_t sess) {
     for (auto& [id, p] : peers) {
         const uint32_t record = reinterpret_cast<FindRecordFn>(kFindRecord)(light, nullptr, &id);
         if (p.present) {
-            if (record || !in_session || static_cast<int32_t>(now - p.next_accept) < 0) continue;
+            if (record || !in_session || now < p.next_accept) continue;
             // As a lobby member who entered (0x72BECB: (id, 0, 1)); the record's first step is hk_first_step.
             reinterpret_cast<AcceptFn>(kAccept)(light, nullptr, &id, 0, 1);
             bump(kAccepts);
@@ -620,7 +624,7 @@ void fill_assess(uint32_t sess) {
 // host) is GetLobbyOwner == id.
 constexpr uint32_t kOnLobbyEnter = 0x00728750;  // thiscall(SessionLight, LobbyEnter_t*, bool io_failure); ret 8
 constexpr int kMmSlots = 38;                    // ISteamMatchmaking009
-constexpr DWORD kEnterWaitMs = 15000;
+constexpr ULONGLONG kEnterWaitMs = 15000;
 
 #pragma pack(push, 8)
 struct LobbyEnterMsg {  // LobbyEnter_t
@@ -639,8 +643,8 @@ uint64_t g_dummy = 0;           // the synthetic lobby we answer for (game threa
 uint64_t g_dummy_host = 0;
 std::vector<uint64_t> g_dummy_members;
 bool g_enter_due = false;       // the game asked to join it: its lobby entry is handed over in tick
-DWORD g_enter_since = 0;
-DWORD g_entered_at = 0;         // our game had the lobby entry (0: not yet in this join)
+ULONGLONG g_enter_since = 0;
+ULONGLONG g_entered_at = 0;     // our game had the lobby entry (0: not yet in this join)
 bool g_join_watched = false;    // join_watch_tick told how the join stood
 bool g_props_given = false;     // host_properties_tick answered this join's property request
 void** g_mm_copy = nullptr;
@@ -654,7 +658,7 @@ bool synthetic_host(uint64_t id) { return g_dummy && id && id == g_dummy_host; }
 uint64_t __fastcall mm_join(void* self, void* edx, uint64_t lobby) {
     if (g_dummy && lobby == g_dummy) {
         g_enter_due = true;
-        g_enter_since = GetTickCount();
+        g_enter_since = GetTickCount64();
         return 0;  // no call result to wait for: the entry comes from tick
     }
     return reinterpret_cast<uint64_t(__fastcall*)(void*, void*, uint64_t)>(mm_prev(14))(self, edx, lobby);
@@ -791,7 +795,7 @@ void lobby_enter_tick() {
     const bool read = light && read32(light + kLightLobby, &lo) && read32(light + kLightLobby + 4, &hi);
     const uint64_t holds = read ? static_cast<uint64_t>(hi) << 32 | lo : 0;
     if (holds != g_dummy || !light) {
-        if (GetTickCount() - g_enter_since > kEnterWaitMs) {
+        if (GetTickCount64() - g_enter_since > kEnterWaitMs) {
             g_enter_due = false;
             if (!light) {
                 LOG_ERROR("[coop] Cross-play: our game asked to join the Remastered host's session, but %s; the join "
@@ -819,7 +823,7 @@ void lobby_enter_tick() {
     LOG_INFO("[coop] Cross-play: our game entered the Remastered host's session (synthetic lobby %016llx, %zu member(s) "
              "listed)",
              static_cast<unsigned long long>(g_dummy), g_dummy_members.size());
-    g_entered_at = GetTickCount();
+    g_entered_at = GetTickCount64();
     g_join_watched = false;
 }
 
@@ -840,7 +844,7 @@ constexpr uint32_t kLightPropsHost = 0x124;      // the host record's +0x7C the 
 constexpr uint32_t kRecordPropsId = 0x7C;
 constexpr uint32_t kRecordHost = 0x81;           // the record is the lobby's owner
 constexpr uint32_t kSessMostMembers = 0x8C;      // FrpgSessionManagerImp: what Create publishes as 0x80000001
-DWORD g_props_next = 0;
+ULONGLONG g_props_next = 0;
 int g_props_told = 0;
 
 uint32_t most_members(uint32_t sess) {
@@ -898,8 +902,8 @@ void host_properties_tick() {
         (static_cast<uint64_t>(hi) << 32 | lo) != g_dummy) {
         return;
     }
-    const DWORD now = GetTickCount();
-    if (static_cast<int32_t>(now - g_props_next) < 0) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_props_next) return;
     g_props_next = now + 1000;
     const uint64_t host = g_dummy_host;
     const uint32_t record = reinterpret_cast<FindRecordFn>(kFindRecord)(light, nullptr, &host);
@@ -939,10 +943,10 @@ void host_properties_tick() {
 constexpr uint32_t kLightJoinState = 0x98;
 constexpr uint32_t kLightRecordsBegin = 0x5C;
 constexpr uint32_t kRecordListed = 0x82;
-constexpr DWORD kJoinWatchMs = 5000;
+constexpr ULONGLONG kJoinWatchMs = 5000;
 
 void join_watch_tick() {
-    if (!g_dummy || !g_entered_at || g_join_watched || GetTickCount() - g_entered_at < kJoinWatchMs) return;
+    if (!g_dummy || !g_entered_at || g_join_watched || GetTickCount64() - g_entered_at < kJoinWatchMs) return;
     g_join_watched = true;
     const uint32_t sess = deref(kSessManVar);
     const uint32_t state = sess ? deref(sess + kSessState) : 0;
@@ -1102,7 +1106,7 @@ struct Fellow {
     bool arrived = false;  // the host told us it arrived, and it runs PTDE
     bool member = false;   // accepted by us (a record was made or given its event)
     int tries = 0;         // accepts that made no record (at most kFellowTries)
-    DWORD next_try = 0;
+    ULONGLONG next_try = 0;
 };
 constexpr int kFellowTries = 5;
 std::map<uint64_t, Fellow> g_fellows;
@@ -1115,7 +1119,7 @@ void manage_fellows(uint32_t sess) {
     // Our game is joining (4) or in (6) the synthetic lobby's session.
     const bool ours = g_dummy && light && (state == 4 || state == 6) && read32(light + kLightLobby, &lo) &&
                       read32(light + kLightLobby + 4, &hi) && (static_cast<uint64_t>(hi) << 32 | lo) == g_dummy;
-    const DWORD now = GetTickCount();
+    const ULONGLONG now = GetTickCount64();
     for (auto it = g_fellows.begin(); it != g_fellows.end();) {
         const uint64_t id = it->first;
         Fellow& f = it->second;
@@ -1131,7 +1135,7 @@ void manage_fellows(uint32_t sess) {
             it = g_fellows.erase(it);
             continue;
         }
-        if (ours && static_cast<int32_t>(now - f.next_try) >= 0) {
+        if (ours && now >= f.next_try) {
             uint8_t event = 1;
             const bool waits = record && read8(record + kRecordLobbyEvent, &event) && event == 0;
             // Made once per stay in our lobby: a record whose handshake failed is not made again (as a lobby
@@ -1182,7 +1186,7 @@ void peer_gone(uint64_t peer) {
     AcquireSRWLockExclusive(&g_lock);
     const auto it = g_peers.find(peer);
     if (it != g_peers.end()) {
-        if (it->second.present) it->second.gone_at = GetTickCount();
+        if (it->second.present) it->second.gone_at = GetTickCount64();
         it->second.present = false;
     }
     for (auto it = g_join_seen.begin(); it != g_join_seen.end();) it = it->first == peer ? g_join_seen.erase(it) : ++it;
@@ -1213,7 +1217,7 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
         return;
     }
     const bool join_type = type == 5 || type == 14 || type == 23 || type == 51;
-    In f{from, GetTickCount(), std::vector<uint8_t>(data, data + size),
+    In f{from, GetTickCount64(), std::vector<uint8_t>(data, data + size),
          join_type || sub == 1 || (flags & protocol::kFrameReliable) != 0};
     AcquireSRWLockExclusive(&g_lock);
     // The join's own types (5 player number, 14 INFE block, 23 warp target, 51), once per peer: run xplay6 could not
@@ -1247,8 +1251,8 @@ void tick() {
         manage_fellows(sess);
         fill_assess(sess);
     }
-    const DWORD now = GetTickCount();
-    if (static_cast<int32_t>(now - g_next_log) >= 0) {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= g_next_log) {
         g_next_log = now + 60000;
         LONG s[kStatCount];
         LONG any = 0;

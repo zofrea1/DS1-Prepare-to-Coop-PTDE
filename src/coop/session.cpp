@@ -2909,9 +2909,11 @@ void host_answer(const Pending& p) {
     }
     if (w.status == kOk) {
         const auto& st = rules::state();
-        // Guests arrive at the host's last bonfire (where the host last rested); invaders at a black invasion point
+        // Guests arrive at the host's last bonfire (where the host last rested; their game stands them where it
+        // stands a player at that bonfire, rules::arm_join_bonfire); invaders at a black invasion point
         // (invader_arrival), else on the host.
         const int bonfire = game::last_bonfire();
+        const int bonfire_map = bonfire >= 0 ? game::bonfire_map(bonfire) : -1;
         game::InvasionPoint ip;
         if (!p.invade && !p.protector && g_rest.valid && g_rest.bonfire == bonfire) {
             w.map = g_rest.map;
@@ -2919,6 +2921,19 @@ void host_answer(const Pending& p) {
             w.pos[1] = g_rest.pos.y;
             w.pos[2] = g_rest.pos.z;
             w.angle = g_rest.angle;
+        } else if (!p.invade && !p.protector && bonfire_map != -1) {
+            // No rest at that bonfire since our game started (the rest point is not saved): that bonfire's map all
+            // the same. Up to 2.8.0 this was our own spot, wherever we stood: a guest put on us by Firelink Shrine's
+            // lever stood inside the lever (2026-12-02 20:54). Our position goes with it as the join point, which
+            // the guest's game uses only if that placement does not take.
+            game::Vec3 pos{};
+            float angle = 0;
+            game::position(&pos, &angle);
+            w.map = bonfire_map;
+            w.pos[0] = pos.x;
+            w.pos[1] = pos.y;
+            w.pos[2] = pos.z;
+            w.angle = angle;
         } else if (p.invade && invader_arrival(&ip)) {
             w.map = ip.map;
             w.pos[0] = ip.pos.x;
@@ -4386,9 +4401,17 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s) {
     game::Vec3 pos{w.pos[0], w.pos[1], w.pos[2]};
     int join_map = w.map;
     float join_angle = w.angle;
+    // A co-op guest stands where the game stands a player at the host's last bonfire when that is the join's map
+    // (rules::arm_join_bonfire), not on the welcome's point. A blade of the Darkmoon and an invader keep theirs.
+    int join_bonfire = !g_invade && !g_protect && w.bonfire >= 0 &&
+                               static_cast<uint32_t>(game::bonfire_map(w.bonfire)) ==
+                                   (static_cast<uint32_t>(w.map) & 0xFFFF0000u)
+                           ? w.bonfire
+                           : -1;
     if (!g_invade && g_group_stand.valid && g_group.phase == GroupPhase::Rejoining && g_host == g_group.leader) {
         // A group invasion's guest coming back: where we stood in this world when the group went, not the host's
         // bonfire (1.9.0).
+        join_bonfire = -1;
         join_map = g_group_stand.map;
         pos = g_group_stand.pos;
         join_angle = g_group_stand.angle;
@@ -4403,7 +4426,9 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s) {
         LOG_INFO("[coop] The game's timer from our last session had %.1f s left (it would have ended this join): "
                  "stopped", left);
     }
+    rules::arm_join_bonfire(join_bonfire);
     if (!game::join_from_invitation(w.invitation, w.invitation_size, join_map, pos, join_angle)) {
+        rules::arm_join_bonfire(-1);
         finish(kMsgConnectTimeout);
         return;
     }

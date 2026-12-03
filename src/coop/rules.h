@@ -140,6 +140,9 @@ void place_next_load_at(int map, float x, float y, float z, float angle);
 // The same for the way home (1.9.0, session.cpp): where an invader stood when its invasion was accepted. Not a load of
 // the invasion (the Death Knell's keeps the session's leaves away for its load; this one must not).
 void place_next_load_home(int map, float x, float y, float z, float angle);
+// The join's load (a co-op guest's, session.cpp): stands the player where the game stands a player at `bonfire` (the
+// host's last bonfire) when it loads that bonfire's map in the host's world; -1 lets the game use the join point.
+void arm_join_bonfire(int bonfire);
 // Loads that reached their placement step (the player is put in the loaded map) since the game started.
 int placements();
 

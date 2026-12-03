@@ -4966,4 +4966,6 @@ void place_next_load_home(int map, float x, float y, float z, float angle) {
     g_invader_knell_load = false;  // the way out of the invasion, not a load that stays in it
 }
 
+void arm_join_bonfire(int bonfire) { g_join_bonfire = bonfire; }
+
 }  // namespace coop::rules

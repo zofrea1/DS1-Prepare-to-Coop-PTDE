@@ -9540,7 +9540,10 @@ void update_remote_players() {
     // their game has the block loaded and, we expect, its copies made (the arriving game measures it: "We entered map
     // index"). Not for a character new here (its block is only noted: the whole resend above covers every map index)
     // nor while that one is due, so no record goes out twice at once; the copies' own re-take when they wake (netrate)
-    // sends nothing.
+    // sends nothing. Nor while the player is dead (Info.dead, from their death until they stand after their load):
+    // their map turns to the respawn's during that load while we still hold their old copy, and the whole resend
+    // covers them once their new one is here (xplay16: a death sent twice, 4.5 s apart). Each sign is still noted,
+    // so neither fires for it afterwards.
     std::map<uint64_t, int> floors, maps, arrived;
     auto known = [](const std::map<uint64_t, int>& from, uint64_t id) {
         const auto it = from.find(id);
@@ -9567,7 +9570,7 @@ void update_remote_players() {
             continue;
         }
         arrived[id] = at >= 0 ? at : was >= 0 ? was : floor >= 0 ? floor : map;
-        if (at < 0 || at == was || was < 0 || g_resend_states_at > 0) continue;
+        if (at < 0 || at == was || was < 0 || g_resend_states_at > 0 || m.peer->dead) continue;
         netrate::resend_block_states(at, m.peer->name.c_str());
     }
     g_peer_block = floors;

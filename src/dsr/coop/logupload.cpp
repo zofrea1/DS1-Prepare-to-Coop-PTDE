@@ -41,6 +41,11 @@ constexpr size_t kUnsentKept = 5;
 constexpr DWORD kMaxBytes = 31u << 20;  // the drop takes up to 32 MiB a file: of a longer log, its end
 constexpr DWORD kTimeoutMs = 5000;
 constexpr DWORD kExitWaitMs = 12000;    // the game's close waits this long for it at most
+// The start of the line install() writes into the log of every run that has uploads on (UploadLogs and an http(s)
+// UploadLogsTo), worded so since 1.5.0, a crashed or killed run's included. Only a log with it is ever sent: an earlier
+// run's log is that run's own business when its uploads were off (the FPS Unlock alone, UploadLogs off).
+#define LOG_UPLOAD_ON_LINE "[coop] Log upload: on: this log goes to "
+constexpr DWORD kOnLineScan = 256u << 10;  // the line comes within the log's first ~10 KB: read up to it, this at most
 
 std::wstring g_dir;   // our DLL's folder, with its backslash
 std::wstring g_to;    // UploadLogsTo
@@ -265,6 +270,29 @@ int send_logged(const std::wstring& path, const std::wstring& stamp, const char*
     return status;
 }
 
+// Whether the log at `path` has the line of a run with uploads on (LOG_UPLOAD_ON_LINE): read from its start, in steps,
+// as far as the line.
+bool uploads_were_on(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    static constexpr char kLine[] = LOG_UPLOAD_ON_LINE;
+    constexpr size_t kLen = sizeof(kLine) - 1;
+    std::string text;
+    std::vector<char> chunk(16u << 10);
+    bool on = false;
+    while (!on && text.size() < kOnLineScan) {
+        DWORD got = 0;
+        if (!ReadFile(f, chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) || got == 0) break;
+        // From where a line that began in the part read before could end in this one.
+        const size_t from = text.size() >= kLen ? text.size() - kLen + 1 : 0;
+        text.append(chunk.data(), got);
+        on = text.find(kLine, from) != std::string::npos;
+    }
+    CloseHandle(f);
+    return on;
+}
+
 // Sends the log at `path` unless it was sent already, and records it once sent.
 void send_once(const std::wstring& path, const char* what) {
     const std::wstring stamp = stamp_of(path);
@@ -297,14 +325,20 @@ std::wstring unsent_path(const std::wstring& stamp) {
     return to;
 }
 
-// At the start, before any send: the last run's log, if it was not sent when it closed, is moved where the next
-// start's log_init does not replace it; copied there when it cannot be moved (another program holding it open, as a
-// virus scanner can), since left as the .prev it would be gone at the next start (Grok review 064550aa). Only the
-// newest kUnsentKept wait.
+// At the start, before any send: the last run's log, if that run had uploads on and it was not sent when it closed, is
+// moved where the next start's log_init does not replace it; copied there when it cannot be moved (another program
+// holding it open, as a virus scanner can), since left as the .prev it would be gone at the next start (Grok review
+// 064550aa). A log without the line of uploads on is left as it is and never sent: whatever wrote it, its run did not
+// opt in (xplay19 sent a run of the FPS Unlock alone, from before UploadLogs was turned on). The logs waiting already
+// came from runs that had the line. Only the newest kUnsentKept wait.
 void keep_unsent() {
     const std::wstring prev = g_dir + kPrevName;
     const std::wstring stamp = stamp_of(prev);
-    if (!stamp.empty() && stamp != sent_stamp()) {
+    const bool unsent = !stamp.empty() && stamp != sent_stamp();
+    if (unsent && !uploads_were_on(prev)) {
+        LOG_INFO("[coop] Log upload: the last run's log (%s) is not sent: uploads were off for that run",
+                 narrow(stamp).c_str());
+    } else if (unsent) {
         const std::wstring to = unsent_path(stamp);
         if (!MoveFileExW(prev.c_str(), to.c_str(), 0)) {
             const DWORD moved = GetLastError();
@@ -442,7 +476,7 @@ void install(const wchar_t* dll_path, bool on, const char* to, const char* name)
         if (term_hook) g_terminate_process = reinterpret_cast<TerminateProcessFn>(o);
     }
     // The address without its user and password, for the log.
-    LOG_INFO("[coop] Log upload: on: this log goes to %s://%s%s%s/ when the game closes (its exit %s)",
+    LOG_INFO(LOG_UPLOAD_ON_LINE "%s://%s%s%s/ when the game closes (its exit %s)",
              t.https ? "https" : "http", narrow(t.host).c_str(), narrow(t.path).c_str(), narrow(g_name).c_str(),
              exit_hook   ? "watched"
              : may_patch ? "NOT watched: it goes at the next start"

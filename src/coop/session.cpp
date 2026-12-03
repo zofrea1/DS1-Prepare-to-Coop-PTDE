@@ -2659,19 +2659,55 @@ std::string world_counts() {
     return b;
 }
 
+// Our world's editions for the usage census (2.9.0, "ptdesc_editions"; a world lobby's "ptdesc_edition" names only its
+// host's): the players in the session, us and everyone admitted as in world_counts' first number, on PTDE and on
+// Remastered, "<ptde> <remastered>". Each player's game as we heard it: g_peer_game (their hello, then their newest
+// word), else PeerInfo.game (their Info; the arrival lines' tag). One not heard yet counts as PTDE only if their hello
+// came from 2.8.0 or older (g_pre_cross), else in neither number until it is heard: the two can sum to less than the
+// session for a moment.
+std::string world_editions() {
+    int ptde = 1, remastered = 0;  // us
+    for (uint64_t id : g_admitted) {
+        uint8_t game = kGameUnknown;
+        const auto it = g_peer_game.find(id);
+        if (it != g_peer_game.end()) {
+            game = it->second;
+        } else {
+            for (const PeerInfo& q : g_peers) {
+                if (q.id == id && q.game != kGameUnknown) game = q.game;
+            }
+        }
+        if (game == kGameUnknown && g_pre_cross.count(id)) game = kGamePtde;  // 2.8.0 or older: PTDE
+        if (game == kGameRemastered) {
+            ++remastered;
+        } else if (game != kGameUnknown) {
+            ++ptde;
+        }
+    }
+    char b[24];
+    std::snprintf(b, sizeof(b), "%d %d", ptde, remastered);
+    return b;
+}
+
 void publish_invader_places() {
     static uint64_t lobby = 0;
     static int last = -1;
     static std::string last_counts;
+    static std::string last_editions;
     if (!g_lobby) return;
     const int n = invader_places();
     const std::string counts = world_counts();
-    if (lobby == g_lobby && n == last && counts == last_counts) return;
+    const std::string editions = world_editions();
+    if (lobby == g_lobby && n == last && counts == last_counts && editions == last_editions) return;
     if (lobby != g_lobby || n != last) steam::set_lobby_data(g_lobby, "ptdesc_inv_room", std::to_string(n).c_str());
     if (lobby != g_lobby || counts != last_counts) steam::set_lobby_data(g_lobby, "ptdesc_counts", counts.c_str());
+    if (lobby != g_lobby || editions != last_editions) {
+        steam::set_lobby_data(g_lobby, "ptdesc_editions", editions.c_str());
+    }
     lobby = g_lobby;
     last = n;
     last_counts = counts;
+    last_editions = editions;
 }
 
 // A found world's numbers ("ptdesc_counts"); `known` false for a host of 1.10.0 or older, which publishes none.

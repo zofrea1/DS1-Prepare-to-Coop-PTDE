@@ -517,7 +517,8 @@ struct HelloMore {
     uint8_t max_players;  // the players the joiner's game can hold (MaxPlayers); an older joiner's game holds 4
     uint8_t protector;    // 2.8.0: the joiner comes as a blade of the Darkmoon, to a world under invasion (no password)
     uint8_t forest;       // 2.8.0: the invader is a Forest Hunter summoned by the covenant (0 from older games)
-    uint8_t spare;
+    uint8_t arrival;      // after 2.8.0: 1, the joiner can be stood at the host's bonfire (WelcomeMore2.arrival); a
+                          // 2.8.0 joiner (0) stands on the welcome's point, so that point must be in the welcome's map
 };
 // 1.6.0, group invasions.
 // The group messages' fixed room (their layout: older games read the fields after it at the same place).
@@ -690,12 +691,21 @@ struct HelloMore2 {
     uint8_t spare;
     uint16_t xplay;  // D48: the Remastered build's translation tables' version (a PTDE build echoes its peer's)
 };
-// Welcome from protocol 10, behind WelcomeMore (D3).
+// Welcome from protocol 10, behind WelcomeMore (D3). After 2.8.0 a PTDE host sends it to PTDE joiners too, for
+// `arrival` (a 2.8.0 joiner reads the WelcomeMore part).
+// Where the joiner stands: kArrivalPoint, on the welcome's point (map, pos, angle); kArrivalBonfire, where its game
+// stands a player at Welcome.bonfire, by the game's own bonfire placement, the welcome's point only if that does
+// not take. A co-op guest is always stood at the bonfire when the welcome's map is that bonfire's (2026-12-02);
+// kArrivalBonfire says so for an invader or a blade of the Darkmoon, whose point is otherwise a black invasion point:
+// the host had none near it, and its last bonfire stands in for one, never the host's own spot.
+constexpr uint8_t kArrivalPoint = 0;
+constexpr uint8_t kArrivalBonfire = 1;
 struct WelcomeMore2 {
     WelcomeMore more;
     uint8_t game;         // the host's Game
     uint8_t join_flag;    // Remastered host -> Remastered guest: the join's flag
-    uint8_t spare[2];
+    uint8_t arrival;      // kArrivalPoint or kArrivalBonfire (after 2.8.0; 0 before)
+    uint8_t spare;
     int32_t join_type;    // ... and its type (-1 white, -2 black: session-design 13.8)
     uint64_t game_lobby;  // the host's game-lobby Steam id: a Remastered host's session lobby, or for a Remastered
                           // guest of a PTDE host the PTDE game lobby used as the synthetic lobby id (session-design

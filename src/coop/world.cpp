@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -2216,6 +2218,151 @@ void regrow_check(uint32_t chr) {
     }
 }
 
+// ---------------------------------------------------------------- our hits and the host's HP report
+// The session host's game decides every character's health for the others. Its HP sync (0xE40FE0) sends a character's
+// health when it changes, and its sender also walks the whole table a few entries at a time and sends those unchanged
+// (0xE56790: every fourth call, up to 10 entries). A guest's game sets whatever comes: packet 4 marks the entry
+// (0xE55A30) and the sync's guest branch sets it (SetHP at 0xE41276). A guest's own hit lands in its own game first and
+// goes to the host as damage (packet 19: 0xD31B80, from the hit handler 0xE8033A and from a direct health change
+// 0xE80123). The host's game takes it off its number (0xE413B0: SetHP(hp - damage), for any character it has), and its
+// next report carries it. A report the host sent before our damage reached it still says the number from before our
+// hit, and set our copy back up: in xplay12 (2026-12-02, Remastered host, PTDE guest) the guest's hit took an enemy
+// from 155 to 120, and the host's unchanged 155 came within 0.5 s and stood until the host's next number. So a guest
+// keeps the damage it sent that the host's reports have not shown yet on top of a report that repeats the host's number
+// from before it. A report of that number less our first hits (in order) shows them. Any other number is the host's own
+// word and is taken as it is, as is its death report. Never below 1 while our copy lives (its death is the host's to
+// report).
+constexpr uint32_t kSendDamage = 0x00D31B80;   // packet 19 to the host: stdcall(msg {u32 net handle, s16 damage, ...})
+constexpr uint32_t kHpSyncSetHp = 0x00E41276;  // call SetHP (0xE688E0) in the sync's guest branch, returning to 0xE4127B
+constexpr uint32_t kSyncSetHpFn = 0x00E688E0;
+using SendDamageFn = bool(__stdcall*)(const uint8_t*);
+void* g_send_damage_orig = nullptr;
+void* g_sync_set_hp = reinterpret_cast<void*>(kSyncSetHpFn);
+bool g_owed_on = false;  // both hooks in
+
+struct Owed {
+    int before = -1;         // the host's number when the first of `hits` went out
+    std::deque<int> hits;    // damage we sent that the host's reports have not shown yet, oldest first
+};
+std::map<uint16_t, Owed> g_owed;  // by net handle
+std::mutex g_owed_lock;
+int g_owed_lines = 0;
+
+uint32_t chr_by_handle(uint16_t handle) {
+    uint32_t found = 0;
+    each_enemy([&](uint32_t chr) {
+        uint16_t h = 0;
+        if (!found && net_handle(chr, &h) && h == handle) found = chr;
+    });
+    return found;
+}
+
+void note_damage_sent(const uint8_t* msg) {
+    uint32_t handle = 0, word = 0;
+    const uint32_t m = reinterpret_cast<uint32_t>(msg);
+    if (!g_owed_on || !session::guest() || !m || !read32(m, &handle) || handle > 0xFFFF || !read32(m + 4, &word)) {
+        return;
+    }
+    const int damage = static_cast<int16_t>(word & 0xFFFF);
+    if (damage <= 0) return;
+    const uint16_t h = static_cast<uint16_t>(handle);
+    std::lock_guard<std::mutex> lock(g_owed_lock);
+    if (g_owed.size() >= 256) g_owed.clear();
+    Owed& o = g_owed[h];
+    if (o.hits.empty()) {
+        const uint32_t chr = chr_by_handle(h);
+        o.before = chr ? rules::host_hp_report(chr) : -1;
+        if (o.before <= 0) {  // no report of it yet: nothing for one to undo
+            g_owed.erase(h);
+            return;
+        }
+    } else if (o.hits.size() >= 64) {
+        g_owed.erase(h);
+        return;
+    }
+    o.hits.push_back(damage);
+}
+
+bool __stdcall hk_send_damage(const uint8_t* msg) {
+    note_damage_sent(msg);
+    return reinterpret_cast<SendDamageFn>(g_send_damage_orig)(msg);
+}
+
+// What a guest's game sets for the host's report `reported` of `chr` (see above).
+int __stdcall report_hp(uint32_t chr, int reported) {
+    uint16_t handle = 0;
+    if (!chr || !net_handle(chr, &handle)) return reported;
+    std::lock_guard<std::mutex> lock(g_owed_lock);
+    const auto it = g_owed.find(handle);
+    if (it == g_owed.end()) return reported;
+    Owed& o = it->second;
+    if (reported <= 0) {  // the host's death report
+        g_owed.erase(it);
+        return reported;
+    }
+    uint32_t entity = 0;
+    read32(chr + 0x208, &entity);
+    size_t shown = 0;
+    bool known = reported == o.before;
+    for (int sum = 0; !known && shown < o.hits.size();) {
+        sum += o.hits[shown++];
+        known = reported == o.before - sum;
+    }
+    if (!known) {
+        if (++g_owed_lines <= 40) {
+            LOG_INFO("[coop] The host's HP report for enemy %d (%d) is neither its number from before our hit (%d) nor "
+                     "that less our hits: the host's number stands", static_cast<int>(entity), reported, o.before);
+        }
+        g_owed.erase(it);
+        return reported;
+    }
+    o.hits.erase(o.hits.begin(), o.hits.begin() + static_cast<std::ptrdiff_t>(shown));
+    o.before = reported;
+    if (o.hits.empty()) {
+        g_owed.erase(it);
+        return reported;
+    }
+    int owed = 0;
+    for (int d : o.hits) owed += d;
+    const int have = hp(chr);
+    const int keep = std::max(reported - owed, have > 0 ? 1 : 0);
+    if (++g_owed_lines <= 40) {
+        LOG_INFO("[coop] The host's HP report for enemy %d (%d, %s) does not show %d point(s) of our damage on their way "
+                 "to the host yet: kept on top (%d; ours was %d)", static_cast<int>(entity), reported,
+                 shown ? "with our first hit(s)" : "its number from before our hit", owed, keep, have);
+    }
+    return keep;
+}
+
+// At the sync's SetHP call: [esp] = its return address, [esp+4] = chr, [esp+8] = the reported HP. That argument is
+// rewritten, and SetHP (rules.cpp's hook on it) runs as called from the sync.
+__declspec(naked) void hk_hp_sync_set_hp() {
+    __asm {
+        pushad
+        push dword ptr [esp + 0x28]  // the reported HP
+        push dword ptr [esp + 0x28]  // chr (one push further down)
+        call report_hp
+        mov dword ptr [esp + 0x28], eax
+        popad
+        jmp g_sync_set_hp
+    }
+}
+
+bool install_owed() {
+    // push esi ; mov esi,[0x137D82C]
+    static const uint8_t kSendCode[7] = {0x56, 0x8B, 0x35, 0x2C, 0xD8, 0x37, 0x01};
+    g_send_damage_orig = detour(kSendDamage, kSendCode, sizeof(kSendCode), reinterpret_cast<void*>(&hk_send_damage));
+    g_owed_on = g_send_damage_orig &&
+                redirect_call(kHpSyncSetHp, kSyncSetHpFn, reinterpret_cast<const void*>(&hk_hp_sync_set_hp));
+    return g_owed_on;
+}
+
+// Our load, the host's, or no session: the damage on its way is gone with the reports it was kept against.
+void owed_tick() {
+    std::lock_guard<std::mutex> lock(g_owed_lock);
+    if (!g_owed.empty() && (game::loading() || !session::guest() || host_loading())) g_owed.clear();
+}
+
 // Our scaling on it already, for another player count (a partner came or went) or as an enemy that became a boss: the
 // effect it has is given the new id and the new row, as a fresh apply would leave it (the {id, row} pair the param
 // lookup hands the node, hk_fx_row: +0x28, +0x2C). Taken off and applied again, the new effect was not in force in its
@@ -3217,6 +3364,10 @@ bool install() {
         LOG_ERROR("[coop] Homeward miracle: the return-to-bonfire call did not match this build (not usable in a "
                   "session)");
     }
+    if (!install_owed()) {
+        LOG_ERROR("[coop] Our hits and the host's HP report: the damage packet's send or the HP sync did not match this "
+                  "build (a report from before our hit can set it back)");
+    }
     if (failed) LOG_ERROR("[coop] %d world rule hook(s) did not match this build", failed);
     return failed == 0;
 }
@@ -3265,6 +3416,7 @@ void tick() {
     }
     bonfire_tick();
     pos_drain_tick();
+    owed_tick();
     handoff_tick();
     const uint32_t me = game::player();
     const bool alive = me && hp(me) > 0;

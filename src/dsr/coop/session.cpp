@@ -213,6 +213,9 @@ constexpr const wchar_t* kMsgJoinTimeout = L"Failed to find session";
 constexpr const wchar_t* kMsgBreakInTimeout = L"Failed to find session to invade";
 constexpr const wchar_t* kMsgConnectTimeout = L"Failed to connect";
 constexpr const wchar_t* kMsgNoOne = L"No sessions found";
+// 2.9.0: kEditionMix, from a host whose world holds a PTDE game of 2.8.0 or older.
+constexpr const wchar_t* kMsgEditionMix =
+    L"A player in that world needs Prepare to Co-op 2.9.0 to play with your edition";
 constexpr const wchar_t* kMsgBossFight = L"That world is in a boss fight. Try again when it is over";
 constexpr const wchar_t* kMsgCooldown = L"That world was invaded recently. Invaders can enter again in {}";
 constexpr const wchar_t* kMsgWorldFull = L"That world is full";
@@ -4417,6 +4420,15 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         end_mismatch(host);
         return;
     }
+    if (w.status == kEditionMix) {
+        // 2.9.0: a PTDE game of 2.8.0 or older is in that world, and it cannot play beside the other edition.
+        LOG_INFO("[coop] The host refused us: a player in its world has a Prepare to Co-op older than 2.9.0, which "
+                 "cannot play beside the other edition");
+        note_refusal(w.status, 0);
+        if (try_next_world("a player there cannot play beside the other edition")) return;
+        finish_search(kMsgEditionMix);
+        return;
+    }
     if (w.status != kOk) {
         LOG_INFO("[coop] The host refused us (status %u)", w.status);
         note_refusal(w.status, 0);
@@ -8216,6 +8228,9 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (size < kHelloV1Size || g_role != Role::Host || g_step != Step::Hosting) return;
             std::memcpy(&m, data, size < sizeof(m) ? size : sizeof(m));
             const PeerVersion them = hello_version(m, size >= sizeof(m));
+            // Every game let in here speaks protocol 10, so knows cross-play: a PTDE game of 2.8.0 or older (protocol
+            // 9) is refused here, with its own "Can't join: the host has Prepare to Co-op 2.9.0". So a Remastered
+            // host never holds both editions with an older game, and needs no kEditionMix (PTDE's host_answer does).
             if (!same_version(them)) {
                 Welcome w{};
                 fill_header(&w, kWelcome);

@@ -248,6 +248,18 @@ constexpr size_t kGoodsRowSize = 0x5C;     // EquipParamGoods' row
 constexpr uint8_t kDisableOffline = 0x40;  // +0x44 bit 6
 thread_local int32_t t_offline_ok = 0;     // the goods whose check runs without the bit, on this thread
 thread_local uint8_t t_offline_row[kGoodsRowSize];
+// The check's other rule for the signs, the orbs and the Eye of Death (100-102, 109, 111, 113, 114; PTDE's list
+// 0x4684D0 adds 103, whose own test follows in both), the same in both games (PTDE 0xEADCA0): for the player, the
+// local player must stand in a play region (0x371510: [WorldChrMan+0x68]+0x354 below 1000000; PTDE 0xE3D540, +0x284)
+// and the character's floor must let multiplayer items be used (chr+0x2A8 bit 5, which 0x32FD30 sets each frame from
+// the floor's collision, stored at 0x31FD1D; PTDE +0x200 bit 5). The play region is the floor collision's
+// PlayRegionID (MSB type data +0x38): every collision of Firelink Shrine has -1 or -2 (m10_02_00_00.msb), so there the
+// game refuses these seven in both editions, and not the Orange Guidance Soapstone (xplay21e, 2026-12-03: all its
+// refusals were in Firelink). Nothing here depends on the connection. The menu's "Use Item" (0x6AF190: this check,
+// the slot not in use, the menu's use flag 0x63, the character's state 0x6AFE80) has no other online test.
+// A refusal of an answer-3 item is logged with the two (log_refused).
+constexpr uintptr_t kChrMultiFlags = 0x2A8;  // PTDE 0x200
+constexpr uint8_t kChrMultiOk = 0x20;        // bit 5
 
 // PTDE: a naked hook on edi.
 void hk_goods_row(GoodsRow* out, int32_t id) {
@@ -288,6 +300,49 @@ const wchar_t* dialog_text(uint32_t id) {
 // Remastered passes the character and the third argument as object pointers (PTDE 32-bit values).
 using CanUseFn = char (*)(int32_t, uintptr_t, uintptr_t, int, int, char);
 
+// An answer-3 item the game's rule refused for our character: once per item and play region, and once when it is
+// let through again (the check runs every frame for the quick bar's item and for each item the menu shows).
+void log_refused(int32_t goods, uintptr_t chr, bool ok) {
+    struct Seen {
+        int32_t goods;
+        int region;
+        bool ok;
+    };
+    static Seen seen[16] = {};
+    static int lines = 0;
+    const int region = game::play_region();
+    Seen* s = nullptr;
+    for (Seen& e : seen) {
+        if (e.goods == goods) s = &e;
+    }
+    if (!s) {
+        if (ok) return;  // never refused: nothing to say
+        for (Seen& e : seen) {
+            if (e.goods == 0) {
+                s = &e;
+                break;
+            }
+        }
+        if (!s) return;
+        *s = Seen{goods, -3, true};
+    }
+    if (s->ok == ok && (ok || s->region == region)) return;
+    s->ok = ok;
+    s->region = region;
+    if (++lines > 60) return;
+    if (ok) {
+        LOG_INFO("[coop] Item %d: the game's own rule lets it be used again (play region %d)", goods, region);
+        return;
+    }
+    uint8_t flags = 0;
+    read8(chr + kChrMultiFlags, &flags);
+    const bool floor_ok = (flags & kChrMultiOk) != 0;
+    const char* other = region >= 0 && floor_ok ? "; another of the game's tests refused it" : "";
+    LOG_INFO("[coop] Item %d: the game's own rule refuses it here (play region %d%s; the floor %s multiplayer items%s)",
+             goods, region, region < 0 ? ": none, as in all of Firelink Shrine, which refuses it in both editions" : "",
+             floor_ok ? "allows" : "refuses", other);
+}
+
 char hk_can_use(int32_t goods, uintptr_t chr, uintptr_t p3, int type, int weapon, char flag) {
     const auto orig = reinterpret_cast<CanUseFn>(g_can_use_orig);
     const uintptr_t me = game::player();
@@ -299,6 +354,7 @@ char hk_can_use(int32_t goods, uintptr_t chr, uintptr_t p3, int type, int weapon
             t_offline_ok = goods;
             const char ok = orig(goods, chr, p3, type, weapon, flag);
             t_offline_ok = 0;
+            if (chr) log_refused(goods, chr, ok != 0);
             return ok;
         }
     }

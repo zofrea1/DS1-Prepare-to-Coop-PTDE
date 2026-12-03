@@ -3810,6 +3810,56 @@ __declspec(naked) void hk_random_flag() {
     }
 }
 
+// ---------------------------------------------------------------- waits for the host's approval
+// WAIT For Network Approval (1000[09]: 0xBBF980 case 9, at 0xBBFBF5) passes at once while the session has fewer than
+// two members (0xD28DF0, eax = SessMan), as alone. The session's host (SessMan+0x90 == 3) sends its approval (0xBC4240:
+// sync type 2 with the run's wait + 1) and goes on. Any other game waits (an EcTest of its own, vtable 0x11DE3FC,
+// counting down the timeout, and event +0x88 set) until a host's approval brings the event's passed wait (+0x38) up to
+// it or the timeout runs out: 3 s in the maps' scripts, 10 s in one of Sen's Fortress's. A host's game approves only a
+// run its own copy of the event took. In seamless co-op the host is often far away: its game takes no run of an event
+// in a map it is not in (hk_event_sync), or has no copy of the event at that wait. The user stepped onto New Londo's
+// lift at Firelink as a guest and waited the whole 3 s on every ride, where alone it goes at once (the Deck,
+// 2026-12-02 20:48-20:51; the host at the Firelink bonfire took none of 11600200's runs). 17 events of the maps'
+// scripts wait so: Firelink's and New Londo's lifts (11020301, 11600200, 11600210-11600230), and others in the
+// Undead Burg, Darkroot Basin, the Catacombs, Sen's Fortress and Anor Londo. Here every game runs these events for its
+// own player, and its run reaches the other games' copies as before (sync type 1, sent when the conditions pass), so a
+// co-op guest's game passes the wait as alone. So does an invader's copy of a lift the co-op games call for it
+// (kInvaderLifts): the co-op game that calls it may be a guest's, whose run brings no approval. The host's game keeps
+// the game's rule (it approves and goes on), and an invader's other events keep the game's (the host's approval comes).
+constexpr uint32_t kApprovalMembersSite = 0x00BBFC0E;  // call 0xD28DF0 in that wait (edi = the event)
+constexpr uint32_t kSessionMembers = 0x00D28DF0;       // eax = SessMan; returns the number of members
+uint32_t g_session_members = kSessionMembers;
+
+bool __stdcall approval_alone(uint32_t ev) {
+    if (!g_world_events || !g_state.active || g_state.leaving || !ev) return false;
+    uint32_t id = 0;
+    if (!read32(ev + kEventId, &id)) return false;
+    const bool alone = seamless_rules() ? g_state.guest
+                                        : g_state.invader && invader_lift(static_cast<int>(id)) != nullptr;
+    if (alone) {
+        static std::map<int, int> told;
+        if (told.size() < 40 && ++told[static_cast<int>(id)] <= 3) {
+            LOG_INFO("[coop] Event %d: its wait for the host's approval passes at once, as alone", static_cast<int>(id));
+        }
+    }
+    return alone;
+}
+
+__declspec(naked) void hk_approval_members() {
+    __asm {
+        pushad
+        push edi  // the event
+        call approval_alone
+        test al, al
+        popad
+        jnz alone
+        jmp dword ptr [g_session_members]
+    alone:
+        mov eax, 1
+        ret
+    }
+}
+
 // ---------------------------------------------------------------- one game moves the Demon Ruins lift
 // The lift that works once the Centipede Demon is dead (object 1411400 in m14_01, event 11410400; 11410410 sets flag
 // 11410410 at the demon's death) moves toward the player of the game that runs it: "IF In/Outside Area" of the player
@@ -8473,6 +8523,8 @@ int install() {
                           swap_pointer(kObjActTestVtable + 4, kObjActTest, reinterpret_cast<void*>(&hk_objact_test)));
     failed += install_one("random picks of another game's runs",
                           redirect_call(kRandomFlagSite, kRandomFlag, reinterpret_cast<void*>(&hk_random_flag)));
+    failed += install_one("a co-op guest's waits for the host's approval", redirect_call(kApprovalMembersSite, kSessionMembers,
+                                                                                    reinterpret_cast<void*>(&hk_approval_members)));
     for (uint32_t site : kAnimWaitSites) {
         failed += install_one("animation waits on copies another game moves",
                               redirect_call(site, kAnimWait, reinterpret_cast<void*>(&hk_anim_wait)));

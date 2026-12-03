@@ -127,12 +127,23 @@ int g_bloody = 0;
 // A guest's game takes an enemy's health from the host's report as the host's changes, cut to its own max: a report
 // with the host's growth that came before this game's own growth was cut, and then the growth went on top of it (up
 // to twice the growth). For a few seconds after a count change the health of such an enemy comes back down to the
-// host's number, by no more than its growth.
+// host's number, by no more than its growth. Only a report the host's game made after its own count change has its
+// growth: one from before (the host's game had not grown its copy yet: far from the host, the host dying or about to
+// load) cut whole enemies back by the growth, "70/70, the host's 53" and "2330/2330, the host's 1998" in the
+// 2026-12-02 cross-play test. The host's count change comes after our last call of set_bloody that kept the count
+// (session.cpp's team pass), so a report still the same as then is older than it, and it is left alone, as is any
+// report while the host's game loads (its copies are made again).
 struct Regrow {
     int max = 0;  // its max HP when we pointed it at the new count's row
     double at = 0;
+    bool count = false;    // a Bloody Mary count change (else a player count change: retarget)
+    int before = -1;       // count: the host's report at our last call of set_bloody before it (-1 none)
+    bool known = false;    // ... and that report was read
 };
 std::map<uintptr_t, Regrow> g_regrow;
+// A guest: the host's report of each living enemy at our latest call of set_bloody that kept the count, and at the one
+// before the count changed.
+std::map<uintptr_t, int> g_reports_now, g_reports_before;
 
 // ---------------------------------------------------------------- state
 bool g_active = false, g_invader = false, g_invader_present = false;
@@ -2083,9 +2094,22 @@ void follow_count(uintptr_t chr, int want) {
     int count = -1;
     if (!node || !read_ptr(node + 0x38, &row) || our_row(row, &count) != i || count == g_bloody) return;
     *ptr<uintptr_t>(node + 0x38) = reinterpret_cast<uintptr_t>(rows_now()[i]);  // PTDE +0x2C
-    if (session::guest()) g_regrow[chr] = Regrow{max_hp(chr), now()};
+    if (session::guest()) {
+        const auto b = g_reports_before.find(chr);
+        const bool known = b != g_reports_before.end();
+        g_regrow[chr] = Regrow{max_hp(chr), now(), true, known ? b->second : -1, known};
+    }
     g_first_update.erase(chr);
     ++g_followed;
+}
+
+// A guest: the host's game is in a load, as the host last reported (spectate's teammates, from its Info).
+bool host_loading() {
+    const uint64_t host = session::world_owner();
+    for (const auto& t : spectate::teammates()) {
+        if (t.id == host) return t.loading;
+    }
+    return false;
 }
 
 // A guest's enemy that grew with a count change: its health back down to the host's report, if the growth went on top
@@ -2099,9 +2123,25 @@ void regrow_check(uintptr_t chr) {
         return;
     }
     const int growth = m - it->second.max;
+    const Regrow was = it->second;
     g_regrow.erase(it);
     const int r = rules::host_hp_report(chr);
     if (growth <= 0 || r <= 0 || h <= r) return;
+    // An out-of-date report (see g_regrow) leaves the growth as our game gave it.
+    const char* old = nullptr;
+    if (host_loading()) {
+        old = "the host's game is loading";
+    } else if (was.count && (!was.known || r == was.before)) {
+        old = "from before the host's count change";
+    }
+    if (old) {
+        static int kept = 0;
+        if (++kept <= 20) {
+            LOG_INFO("[coop] %s: an enemy keeps its growth (%d/%d); the host's number %d is %s",
+                     was.count ? "Bloody Mary" : "Enemy scaling", h, m, r, old);
+        }
+        return;
+    }
     const int to = std::max(r, h - growth);
     *ptr<int>(chr + 0x3E8) = to;
     static int lines = 0;
@@ -3257,6 +3297,8 @@ void tick() {
         g_spot_watch.clear();
         g_forced_max.clear();
         g_first_update.clear();
+        g_reports_now.clear();
+        g_reports_before.clear();
     }
 }
 
@@ -3489,9 +3531,23 @@ void warp_now(int map, int point) {
 
 void bypass_limbo(bool on) { g_bypass = on; }
 
+// A guest, at each call of set_bloody that keeps the count: the host's report of each living enemy (see g_regrow).
+void note_reports() {
+    g_reports_now.clear();
+    if (!session::guest() || game::loading() || !settled()) return;
+    each_enemy([&](uintptr_t chr) {
+        if (hp(chr) > 0) g_reports_now[chr] = rules::host_hp_report(chr);
+    });
+}
+
 void set_bloody(int count) {
     count = std::max(0, std::min(kMaxBloody, count));
-    if (count == g_bloody) return;
+    if (count == g_bloody) {
+        note_reports();
+        return;
+    }
+    g_reports_before.swap(g_reports_now);
+    g_reports_now.clear();
     const int was = g_bloody;
     g_bloody = count;
     if (!g_rows_ready) build_rows();

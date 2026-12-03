@@ -88,7 +88,8 @@ void grant_missing();
 void tick();
 
 // Decides use for the local player: -1 the game's own rules, 0 refused, 1 allowed, 2 allowed if the game's
-// own rules allow it too.
+// own rules allow it too, 3 the game's own rules without the goods row's disable_offline bit (Remastered: the game runs
+// offline, D64; for the items Prepare to Co-op gives a use).
 void set_can_use(int (*fn)(int32_t goods_id));
 // Runs a used item's effect for the local player. Return true to skip the game's own effect.
 void set_use_handler(bool (*fn)(int32_t goods_id));

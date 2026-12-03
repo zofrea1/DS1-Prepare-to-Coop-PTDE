@@ -17,6 +17,7 @@
 #include "motion.h"
 #include "netrate.h"
 #include "partylist.h"
+#include "players.h"
 #include "session.h"
 #include "spectate.h"
 #include "steam.h"
@@ -4081,6 +4082,14 @@ bool lift_end_map(int event, int map) {
     return false;
 }
 
+// The player of a run another player's game started (+0x58, kEventPlayer): 10001 + that player's slot (chr+0x570,
+// kChrSlot), and a session has up to players::kMaxPlayers players (MaxPlayers), slots 0..63. 10000 is ours. Until now
+// the checks here stopped at 10010 (slot 9, from before 64 players): a run from a later slot was taken anywhere,
+// without the map test.
+constexpr int kFirstRemotePlayer = 10001, kLastRemotePlayer = 10000 + players::kMaxPlayers;
+bool remote_run_player(int by) { return by >= kFirstRemotePlayer && by <= kLastRemotePlayer; }
+constexpr uint32_t kSlotsEnd = players::kMaxPlayers;  // a player's slot is below it
+
 // The map last reported by the player whose character is "the player" entity of a run (10001 + slot), -1 unknown.
 int remote_player_map(int entity) {
     const int slot = entity - 10001;
@@ -4124,11 +4133,8 @@ void hk_event_sync(uintptr_t e, uintptr_t conn, uint32_t type, uintptr_t data, u
     }
     if (!saved || !g_world_events || !seamless_rules()) return;
     const int by = *ptr<int>(e + kEventPlayer);
+    if (!remote_run_player(by)) return;
     if (static_cast<uint32_t>(by) == who && *ptr<uint16_t>(pc) == at) return;  // the packet changed nothing
-    if (by < 10001 || by > 10010) {
-        if (by > 10010) note_taken_run(e, type, who);  // a player past slot 9: taken without a look at its map
-        return;
-    }
     const int id = *ptr<int>(e + kEventId);
     const int map = event_map(id);
     if (map == -1) {
@@ -4242,7 +4248,7 @@ bool random_pick_here(uintptr_t ev, int first, int last) {
         }
         return false;
     }
-    if (!read32(ev + kEventPlayer, &by) || static_cast<int>(by) < 10001 || by > 10010) return true;
+    if (!read32(ev + kEventPlayer, &by) || !remote_run_player(static_cast<int>(by))) return true;
     static int lines = 0;
     if (++lines <= 30) {
         LOG_INFO("[coop] Event %d: the random pick among flags %d-%d is left to the game that started this run",
@@ -4399,7 +4405,7 @@ void hand_held_run(uintptr_t ev, int id) {
     const uintptr_t word = run_word(ev);
     if (!read32(ev + kEventWait, &wait) || wait != g_lift_held.wait || !word) return;
     uint32_t slot = 0;
-    if (g_lift_driver_chr && read32(g_lift_driver_chr + kChrSlot, &slot) && slot < 64) {
+    if (g_lift_driver_chr && read32(g_lift_driver_chr + kChrSlot, &slot) && slot < kSlotsEnd) {
         *ptr<uint32_t>(ev + kEventPlayer) = 10001 + slot;
         if (g_taken_runs.size() < 4096) g_taken_runs.insert(ev);
     }
@@ -4414,10 +4420,10 @@ void hand_held_run(uintptr_t ev, int id) {
 // with the game's own lookup (chr_by_entity), else the id the lookup gives it; 0 none.
 int player_entity(uintptr_t chr) {
     uint32_t slot = 0;
-    if (read32(chr + kChrSlot, &slot) && slot < 64 && chr_by_entity(10001 + static_cast<int>(slot)) == chr) {
+    if (read32(chr + kChrSlot, &slot) && slot < kSlotsEnd && chr_by_entity(10001 + static_cast<int>(slot)) == chr) {
         return 10001 + static_cast<int>(slot);
     }
-    for (int e = 10001; e <= 10010; ++e) {
+    for (int e = kFirstRemotePlayer; e <= kLastRemotePlayer; ++e) {
         if (chr_by_entity(e) == chr) return e;
     }
     return 0;
@@ -4543,7 +4549,7 @@ void hk_region_side_test(uint8_t* cond, float dt, uint8_t* event) {
     for (const RemotePlayer& r : g_remote) {
         if (!r.known || !r.chr || r.map == -1 || (static_cast<uint32_t>(r.map) & 0xFFFF0000) != kDrivenLiftMap) continue;
         uint32_t slot = 0, hp = 0;
-        if (!read32(r.chr + kChrSlot, &slot) || slot >= 64 || !read32(r.chr + kChrHp, &hp) ||
+        if (!read32(r.chr + kChrSlot, &slot) || slot >= kSlotsEnd || !read32(r.chr + kChrHp, &hp) ||
             static_cast<int>(hp) <= 0) {
             continue;
         }
@@ -8819,8 +8825,7 @@ void note_ai_state(int entity, int state) {
         const bool where = game::chr_position(chr, &at) && game::position(&me, nullptr);
         LOG_INFO("[coop] Enemy %d: AI switched on by %s %d%s; moved by %s, %.0f m from us", entity,
                  g_cur_event ? "event" : "Lua", static_cast<int>(id),
-                 static_cast<int>(by) >= 10001 && static_cast<int>(by) <= 10010 ? " (a run another player's game started)"
-                                                                                : "",
+                 remote_run_player(static_cast<int>(by)) ? " (a run another player's game started)" : "",
                  mover(chr), where ? dist3(me, at) : -1.0f);
         return;
     }
@@ -8834,8 +8839,7 @@ void note_ai_state(int entity, int state) {
     ++lines;
     LOG_INFO("[coop] Boss %d: AI switched %s by %s %d (slot %d)%s; it was %s here", entity, state ? "on" : "off",
              g_cur_event ? "event" : "Lua", static_cast<int>(id), static_cast<int16_t>(slot & 0xFFFF),
-             static_cast<int>(by) >= 10001 && static_cast<int>(by) <= 10010 ? ", a run another player's game started"
-                                                                            : "",
+             remote_run_player(static_cast<int>(by)) ? ", a run another player's game started" : "",
              ai_off_here(chr) ? "off" : "on");
 }
 
@@ -8899,8 +8903,7 @@ void note_event_anim(uintptr_t chr, int anim, bool loop) {
         uint32_t id = 0, by = 0;
         read32(g_cur_event + kEventId, &id);
         read32(g_cur_event + kEventPlayer, &by);
-        lead_event_anim(chr, anim, loop, static_cast<int>(by) >= 10001 && static_cast<int>(by) <= 10010,
-                        static_cast<int>(id));
+        lead_event_anim(chr, anim, loop, remote_run_player(static_cast<int>(by)), static_cast<int>(id));
     }
     if (g_cur_event) {
         uint32_t team = 0;
@@ -8915,7 +8918,7 @@ void note_event_anim(uintptr_t chr, int anim, bool loop) {
         read32(g_cur_event + kEventSlot, &slot);
         read32(g_cur_event + kEventPlayer, &by);
     }
-    const bool remote_run = static_cast<int>(by) >= 10001 && static_cast<int>(by) <= 10010;
+    const bool remote_run = remote_run_player(static_cast<int>(by));
     // Another animation on the character being watched (from an event, the network or the engine) is logged too.
     if (chr == g_watch_chr && seconds() - g_watch_from <= kAnimWatchTime) {
         ++g_anim_lines;

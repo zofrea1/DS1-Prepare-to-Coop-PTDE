@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <deque>
 #include <map>
@@ -1036,6 +1037,62 @@ int importance(const std::wstring& line) {
     return 1;
 }
 
+// The box's width in average letters (text_width). The box centres a line and draws all of it, however wide: a wider
+// line runs past both edges of the screen (xplay19: a name of 32 W's, 129 by text_width, ~1880 of 1600 px; ~1650
+// even without our edition tag, so the limit is the game's). A line of 100 spanned 1455 of 1600 px. PTDE's letters
+// are smaller for its screen: 130 there.
+constexpr double kBoxWidth = 100.0;
+
+// A line's width in average letters of the box's font: W about 1.9, the other wide letters 1.5, capitals 1.25, narrow
+// letters, marks and spaces 0.55, CJK and other full-width letters 2 (within 5% of xplay19's shots in both games).
+double text_width(const std::wstring& s) {
+    double w = 0;
+    for (const wchar_t c : s) {
+        if (c >= 0x1100) {
+            w += 2.0;
+        } else if (c == L'W') {
+            w += 1.9;
+        } else if (c && std::wcschr(L"Mmw@%", c)) {
+            w += 1.5;
+        } else if (c && std::wcschr(L"iljIftr.,:;!'|()[]` ", c)) {
+            w += 0.55;
+        } else if (c >= L'A' && c <= L'Z') {
+            w += 1.25;
+        } else {
+            w += 1.0;
+        }
+    }
+    return w;
+}
+
+// A line too wide for the box goes on more lines, as the game's own long notices in the same box do: a line feed
+// (event text 20001025, "Disconnected from master of world.\nReturning to your world."; Remastered's 506001 has three
+// lines). The break is at the space after a colon or comma if one leaves both lines inside the box, else at any space
+// that does, else the most even one; the most even of those first. A part still too wide is broken again, to three
+// lines at most. Nothing is cut: a single word wider than the box stays as it is.
+std::wstring wrap_to_box(const std::wstring& line, int lines = 3) {
+    if (lines <= 1 || text_width(line) <= kBoxWidth) return line;
+    size_t best = std::wstring::npos;
+    double best_wide = 0;
+    for (int pass = 0; pass < 3 && best == std::wstring::npos; ++pass) {
+        for (size_t i = 1; i + 1 < line.size(); ++i) {
+            if (line[i] != L' ') continue;
+            if (pass == 0 && line[i - 1] != L':' && line[i - 1] != L',') continue;
+            const double left = text_width(line.substr(0, i)), right = text_width(line.substr(i + 1));
+            if (pass < 2 && (left > kBoxWidth || right > kBoxWidth)) continue;
+            const double wide = (std::max)(left, right);
+            if (best == std::wstring::npos || wide < best_wide) {
+                best = i;
+                best_wide = wide;
+            }
+        }
+    }
+    if (best == std::wstring::npos) return line;
+    const std::wstring left = line.substr(0, best), right = line.substr(best + 1);
+    if (text_width(left) >= text_width(right)) return wrap_to_box(left, lines - 1) + L"\n" + right;
+    return left + L"\n" + wrap_to_box(right, lines - 1);
+}
+
 // `times`: how many times running (1-3); 0 looks it up (importance).
 void say(const std::wstring& w, int times = 0) {
     char narrow[512];
@@ -1045,8 +1102,30 @@ void say(const std::wstring& w, int times = 0) {
         return;
     }
     if (times <= 0) times = importance(w);
-    for (const std::wstring& piece : box_pieces(w)) text::show(piece, times);
+    for (const std::wstring& piece : box_pieces(w)) text::show(wrap_to_box(piece), times);
     LOG_INFO("[coop] %s", narrow);
+}
+
+// Our own arrival's lines (guest_arrived), said once the game's loading screen is gone (game::loading_screen). They
+// come at join step 5 with a character in the host's world (0x24F4BA, at the end of MoveMapStep; PTDE step 4,
+// 0xEFCC43), which in PTDE came with the world on screen. Here the same point comes with the loading screen still up,
+// and the box showed the lines under it, where no one saw them (xplay19: four shots, the item-tip screen in each). Both
+// games wait for the loading screen as the game's own HUD does (0x138807, 0x138AD6); any other line goes as before.
+std::vector<std::wstring> g_arrival_lines;
+
+void say_on_arrival(const std::wstring& line) {
+    if (game::loading_screen() || !g_arrival_lines.empty()) {
+        g_arrival_lines.push_back(line);
+    } else {
+        say(line);
+    }
+}
+
+// guest_tick: the held arrival lines, in order, once the loading screen is gone.
+void say_arrival_lines() {
+    if (g_arrival_lines.empty() || game::loading_screen()) return;
+    for (const std::wstring& line : g_arrival_lines) say(line);
+    g_arrival_lines.clear();
 }
 
 std::string utf8(const std::wstring& w) {
@@ -2486,6 +2565,7 @@ void finish(const std::wstring& why) {
     g_world_sent.clear();
     rules::set_host_world(false, false, 0);
     g_guest_bonfire = -1;
+    g_arrival_lines.clear();  // not shown before the session ended: no longer news
     // A join's stand at the host's bonfire armed for a load that never came (a join left before its load): the next
     // load at home took it for the join's (xplay15b: "Joined: this load (map 00000000, our own world) is not ...").
     rules::arm_join_bonfire(-1);
@@ -4921,11 +5001,11 @@ void guest_arrived() {
                       charges);
         }
         int defeat = g_host_coop_players;
-        say(tag_first_sentence(fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)),
-                               host_edition_tag()));
-        if (forced_open()) say(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
+        say_on_arrival(tag_first_sentence(
+            fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)), host_edition_tag()));
+        if (forced_open()) say_on_arrival(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
     } else {
-        say(tag_first_sentence(g_protect ? kMsgBladeMission : kMsgGuestMission, host_edition_tag()));
+        say_on_arrival(tag_first_sentence(g_protect ? kMsgBladeMission : kMsgGuestMission, host_edition_tag()));
         g_protect_peace = 0;
         g_protect_met = g_protect_fell = false;
         knell::joined();  // the summon arrival, once we stand (1.5.0)
@@ -5086,6 +5166,7 @@ void guest_travel_tick() {
 
 void guest_tick() {
     const double in_step = now() - g_step_since;
+    say_arrival_lines();
     // A player who falls in their own world while joining (before the game's move into the host's world) never gets
     // there: the death's reload replaces that move. Aimed at the host's bonfire as a guest's death is, it stood them
     // at that bonfire of their OWN world, half in the session, until they left (2026-10-19 19:56). The join is called

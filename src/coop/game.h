@@ -21,6 +21,10 @@ constexpr uint32_t kNetManVar = 0x0137E204;        // FrpgNetManImp
 constexpr uint32_t kEventFlagManVar = 0x0137D7D4;  // EventFlagMan (+0x10C active store: +0x14 own world, +0x90 other)
 constexpr uint32_t kLuaEventsVar = 0x0137D790;     // Lua event system (+0x1D8 temporary summon parameter)
 constexpr uint32_t kWorldObjManVar = 0x0137D5F8;
+// FrpgMenuMan and its loading screen's state (2.9.0): 0 none, 1 fading in, 2 up, 3 fading out, 4 gone (the dialog
+// still open). FrpgMenuDlgNowLoading's update (0xC383C0) moves it on; it is 0 again once the dialog is closed.
+constexpr uint32_t kMenuManVar = 0x013786D0;
+constexpr uint32_t kMenuLoadingScreen = 0x7EC;
 
 // FrpgSessionManagerImp fields.
 constexpr uint32_t kSessState = 0x90;       // 0 none, 1 creating, 2 create failed, 3 hosting, 4 joining,
@@ -119,6 +123,7 @@ uint32_t override_manipulator(uint32_t chr);
 int last_bonfire();
 bool loading();                // no local player (map load in progress)
 bool in_game();                // a character is loaded (not title/menu)
+bool loading_screen();         // the game's loading screen is up (kMenuLoadingScreen not 0), its fades included
 
 // Host: starts a session (state 1 -> 3), like touching a white sign. `map` from map_id(), timeout in s.
 bool create_session(int map, float timeout);

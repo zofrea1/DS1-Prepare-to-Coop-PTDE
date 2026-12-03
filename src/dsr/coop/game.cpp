@@ -263,6 +263,7 @@ uintptr_t override_manipulator(uintptr_t chr) { return field<uintptr_t>(field<ui
 int last_bonfire() { return field<int>(game_man(), kGmLastBonfire, -1); }
 bool loading() { return player() == 0; }
 bool in_game() { return player_game_data() != 0 && player() != 0; }
+bool loading_screen() { return field<int>(deref(kMenuManVar), kMenuLoadingScreen, 0) != 0; }
 
 float stop_idle_timer() {
     const uintptr_t s = sess_man();

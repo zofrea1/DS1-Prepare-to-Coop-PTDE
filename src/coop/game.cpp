@@ -245,6 +245,7 @@ uint32_t override_manipulator(uint32_t chr) { return field<uint32_t>(field<uint3
 int last_bonfire() { return field<int>(game_man(), kGmLastBonfire, -1); }
 bool loading() { return player() == 0; }
 bool in_game() { return player_game_data() != 0 && player() != 0; }
+bool loading_screen() { return field<int>(deref(kMenuManVar), kMenuLoadingScreen, 0) != 0; }
 
 float stop_idle_timer() {
     const uint32_t s = sess_man();

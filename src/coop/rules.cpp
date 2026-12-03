@@ -5564,6 +5564,8 @@ bool map_in_use(int map) {
     return block >= 0 && block_state(wr, block) == static_cast<int>(kBlockInUse);
 }
 
+int map_index(int map) { return map_block(world_res(), static_cast<int>(static_cast<uint32_t>(map) & 0xFFFF0000u)); }
+
 bool view_only_floor(uint32_t chr) {
     uint32_t hit = 0;
     return read32(chr + 0x29C, &hit) && view_only_hit(hit);

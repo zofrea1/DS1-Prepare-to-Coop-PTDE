@@ -1570,12 +1570,13 @@ each other only `NetExtra`.
 
 The links live in the world's lobby while the game hosts (its world open). Alone in its own world with the world closed,
 the game keeps an extras-only lobby for them instead (2.9.0): `ptdesc_extras` 1, the link keys, its edition
-(`ptdesc_edition`) and its version, never `ptdesc` 1 or `ptdesc_key`, so no search for a world to join, invade or help
-lists it; only the link searches and the usage census find it. It links exactly as a world's lobby does. It gives way to
-the world's lobby when the world opens, and closes when the game goes into another world (from the game session's join
-on; a search, or a world that turns it away, keeps it) and at the title screen (no character for 10 seconds). So every
-2.9.0 game in its own world gets the other Prepare to Co-op players' extras, of both editions unless `CrossPlay` is off,
-whether its world is open or not.
+(`ptdesc_edition`), its version and its owner's Steam id (`ptdesc_host`, as a world's lobby carries it), never `ptdesc`
+1 or `ptdesc_key`, so no search for a world to join, invade or help lists it; only the link searches and the usage
+census find it. The link searches know a lobby's game by its `ptdesc_host`: Steam tells a lobby's owner only to its
+members. It links exactly as a world's lobby does. It gives way to the world's lobby when the world opens, and closes
+when the game goes into another world (from the game session's join on; a search, or a world that turns it away, keeps
+it) and at the title screen (no character for 10 seconds). So every 2.9.0 game in its own world gets the other Prepare
+to Co-op players' extras, of both editions unless `CrossPlay` is off, whether its world is open or not.
 
 A Prepare to Die Edition game links with Remastered games only, and only with `CrossPlay` on: in its world's lobby while
 it hosts, else in its own extras-only lobby. It sends `NetExtra` only to Remastered games: between Prepare to Die

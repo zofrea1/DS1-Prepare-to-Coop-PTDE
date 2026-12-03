@@ -212,6 +212,11 @@ constexpr const wchar_t* kMsgNoOne = L"No sessions found";
 // 2.9.0: kEditionMix, from a host whose world holds a PTDE game of 2.8.0 or older.
 constexpr const wchar_t* kMsgEditionMix =
     L"A player in that world needs Prepare to Co-op 2.9.0 to play with your edition";
+// 2.9.0: kCrossPlayOff, with our CrossPlay off (a player of the other edition is in that world) or on (a player there
+// turned theirs off).
+constexpr const wchar_t* kMsgCrossPlayOffOurs = L"A Remastered player is in that world, and your CrossPlay is off";
+constexpr const wchar_t* kMsgCrossPlayOffTheirs =
+    L"A player in that world has CrossPlay off, so they can't play with your edition";
 constexpr const wchar_t* kMsgBossFight = L"That world is in a boss fight. Try again when it is over";
 constexpr const wchar_t* kMsgCooldown = L"That world was invaded recently. Invaders can enter again in {}";
 constexpr const wchar_t* kMsgWorldFull = L"That world is full";
@@ -390,6 +395,9 @@ std::map<uint64_t, uint8_t> g_peer_game;
 // Host: the PTDE players whose hello came from a game without cross-play, 2.8.0 or older (its HelloMore.arrival is
 // 0: every later hello sets it). Such a game and a Remastered one are never let into our world together (host_answer).
 std::set<uint64_t> g_pre_cross;
+// Host: the players whose hello said their CrossPlay is off (HelloMore2.cross_off, 2.9.0). Such a player and one of
+// the other edition are never let into our world together (host_answer, kCrossPlayOff).
+std::set<uint64_t> g_cross_off;
 // Host: each co-op guest's own NPC phantoms (their kNpcSummons), until they leave.
 std::map<uint64_t, std::vector<summons::Phantom>> g_guest_npcs;
 // Host: InvasionCooldown. The invaders that arrived in our world (kArrived) until they leave it; the end of an
@@ -2927,6 +2935,54 @@ void host_answer(const Pending& p) {
             break;
         }
     }
+    // CrossPlay (D72) is each player's choice, and the switch that turns cross-play off for one whom it fails, so it
+    // holds for fellow guests as for the host (2.9.0): a player whose hello said CrossPlay off (g_cross_off) never
+    // shares our world with a player of the other edition, whichever comes second. Invaders and blades of the Darkmoon
+    // try another world; a co-op guest is told why.
+    if (w.status == kOk) {
+        const bool joiner_remastered = remastered_peer(p.from);
+        const bool joiner_off = g_cross_off.count(p.from) > 0;
+        for (uint64_t id : g_admitted) {
+            if (id == p.from || remastered_peer(id) == joiner_remastered || !(joiner_off || g_cross_off.count(id))) {
+                continue;
+            }
+            w.status = kCrossPlayOff;
+            auto edition = [](bool remastered) {
+                return std::wstring(remastered ? L"Remastered" : L"Prepare to Die Edition");
+            };
+            const PeerInfo* q = find_peer(id);
+            const PeerInfo* j = find_peer(p.from);
+            std::wstring line;
+            std::wstring middle;
+            if (joiner_off) {
+                mix = "their CrossPlay is off, while " + steam::persona(id) + " plays " +
+                      (joiner_remastered ? "Prepare to Die Edition" : "Remastered");
+                // An invader stays an evil spirit (as show_hello_mismatch).
+                const std::wstring other = L", and a " + edition(!joiner_remastered) + L" player is here";
+                line = p.invade ? L"An evil spirit with CrossPlay off can't invade"
+                                : L"A player with CrossPlay off can't join";
+                middle = L"Their CrossPlay is off" + other;
+                if (!p.invade && j && !j->char_name.empty()) {
+                    middle = fit_or(j->char_name + L" has CrossPlay off" + other, middle);
+                }
+            } else {
+                mix = std::string(joiner_remastered ? "Remastered" : "Prepare to Die Edition") + ", while " +
+                      steam::persona(id) + " has CrossPlay off";
+                const std::wstring rest = L" has CrossPlay off, so no " + edition(joiner_remastered) +
+                                          L" player can come in";
+                line = p.invade ? L"An evil spirit from " + edition(joiner_remastered) + L" can't invade"
+                                : L"A " + edition(joiner_remastered) + L" player can't join";
+                middle = L"A player here" + rest;
+                if (q && !q->char_name.empty()) middle = fit_or(q->char_name + rest, middle);
+            }
+            auto told = g_version_notice.find(p.from);
+            if (told == g_version_notice.end() || now() - told->second >= 60.0) {
+                g_version_notice[p.from] = now();
+                flash(line, middle);
+            }
+            break;
+        }
+    }
     // InvasionCooldown: no invader for a while after an invasion of our world ended. Checked before a boss fight: the
     // wait is the least the invader has to wait in any case.
     uint32_t wait = 0;
@@ -3100,6 +3156,7 @@ void host_answer(const Pending& p) {
         case kCooldown: std::snprintf(why, sizeof(why), "invasion cooldown, %u s left", wait); break;
         case kVersion: std::snprintf(why, sizeof(why), "another version: %s", mix.c_str()); break;
         case kEditionMix: std::snprintf(why, sizeof(why), "both editions with an older game: %s", mix.c_str()); break;
+        case kCrossPlayOff: std::snprintf(why, sizeof(why), "CrossPlay keeps editions apart: %s", mix.c_str()); break;
         default: break;
     }
     LOG_INFO("[coop] Answered %s (%s, character '%s'): status %u, %s", steam::persona(p.from).c_str(),
@@ -3856,12 +3913,16 @@ void guest_send_hello() {
     strncpy_s(h.version, g_version.c_str(), _TRUNCATE);
     steam::accept(g_host);
     // A Remastered host (its lobby's edition) hears protocol 10 and our game, with its own translation tables'
-    // version echoed (it refuses another); a PTDE host gets the hello it always had.
+    // version echoed (it refuses another). A PTDE host gets the hello it always had, or with our CrossPlay off
+    // HelloMore2 saying so (2.9.0, cross_off): it keeps us apart from Remastered players in its world.
+    more2.game = kGamePtde;
+    more2.cross_off = g_cfg.cross_play ? 0 : 1;
     if (g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
         h.protocol = kProtocolCrossPlay;
-        more2.game = kGamePtde;
         more2.xplay = static_cast<uint16_t>(
             std::strtoul(steam::lobby_data(g_lobby, kLobbyKeyXplay).c_str(), nullptr, 10));
+        send_to(g_host, more2);
+    } else if (!g_cfg.cross_play) {
         send_to(g_host, more2);
     } else {
         send_to(g_host, more);
@@ -4200,6 +4261,17 @@ void issue_search() {
             if (++described > kWorldsLogged) return;
             LOG_INFO("[coop] World found: %s: %s", describe_world(l).c_str(), what.c_str());
         };
+        // CrossPlay off (D72, 2.9.0): a Remastered world is left out, as the Remastered build's search leaves PTDE
+        // worlds out with it off (dsr steam.cpp). It used to be set apart as another version and knocked on when
+        // nothing else was found: we were told to update to the version we have, and its host that we must.
+        if (!g_cfg.cross_play) {
+            for (uint64_t l : found) {
+                if (lobby_version(l).remastered) note_world(l, "Remastered (CrossPlay off)");
+            }
+            found.erase(std::remove_if(found.begin(), found.end(),
+                                       [](uint64_t l) { return lobby_version(l).remastered; }),
+                        found.end());
+        }
         // A world that takes no invaders at all (AllowInvaders off, or an older host's boss fight) is left out.
         if (g_invade) {
             for (uint64_t l : found) {
@@ -4448,6 +4520,17 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         note_refusal(w.status, 0);
         if (try_next_world("a player there cannot play beside the other edition")) return;
         finish_search(kMsgEditionMix);
+        return;
+    }
+    if (w.status == kCrossPlayOff) {
+        // 2.9.0: CrossPlay keeps the editions apart in that world, ours (a Remastered player is there) or another
+        // player's (they turned it off, and we are of the other edition).
+        const char* why = g_cfg.cross_play ? "a player there has CrossPlay off, and we play the other edition"
+                                           : "a Remastered player is there, and our CrossPlay is off";
+        LOG_INFO("[coop] The host refused us: %s", why);
+        note_refusal(w.status, 0);
+        if (try_next_world(why)) return;
+        finish_search(g_cfg.cross_play ? kMsgCrossPlayOffTheirs : kMsgCrossPlayOffOurs);
         return;
     }
     if (w.status != kOk) {
@@ -7600,11 +7683,14 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             const PeerVersion them = hello_version(m, size >= sizeof(m));
             // Protocol 10 (cross-play): a Remastered player says so behind HelloMore and speaks kProtocolCrossPlay;
             // every PTDE player is checked as before.
+            // A 2.9.0 PTDE player with CrossPlay off sends HelloMore2 too, for cross_off.
             uint8_t game = kGamePtde;
+            bool cross_off = false;
             if (size >= sizeof(HelloMore2)) {
                 HelloMore2 more2{};
                 std::memcpy(&more2, data, sizeof(more2));
                 game = more2.game;
+                cross_off = more2.cross_off == 1;
             }
             const bool cross = game == kGameRemastered;
             if (cross && !g_cfg.cross_play) {
@@ -7665,6 +7751,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 g_pre_cross.erase(from);
             } else {
                 g_pre_cross.insert(from);
+            }
+            if (cross_off) {
+                g_cross_off.insert(from);
+            } else {
+                g_cross_off.erase(from);
             }
             g_pending.push_back(pending);
             break;

@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <utility>
 #include <vector>
 
 using namespace coop::crossplay;
@@ -374,6 +376,105 @@ void test_type40_41() {
     Out o41;
     check(r.to_dsr(a, o41) == Verdict::Ok && u32(o41.frames[0], 8) == (0x80000000u | (25u << 12) | 71u) &&
               u32(o41.frames[0], 12) == 1234, "type 41 index remapped, time and state kept");
+}
+
+// Type 41 across editions (2026-12-03): a PTDE guest's lever or door reaches a Remastered host's reader (0x14030C400:
+// size 0x10..0x20 = n * 8 + 8, bytes 0 and 1 zero, map not -1) as a Remastered guest's sender writes it for the same
+// object, and back.
+Frame type41_of(uint32_t map, std::initializer_list<std::pair<uint32_t, uint32_t>> objects) {
+    Frame f = frame(41, 8 + objects.size() * 8, 0);
+    put16(f, 0, 0);  // the senders' two zero bytes
+    put16(f, 2, static_cast<uint16_t>(objects.size()));
+    put32(f, 4, map);
+    size_t at = 8;
+    for (const auto& o : objects) {
+        put32(f, at, o.first);
+        put32(f, at + 4, o.second);
+        at += 8;
+    }
+    return f;
+}
+
+void test_type41_editions() {
+    Run r;
+    const uint32_t running = 150u << 12, stopped = 0x80000000u | (40u << 12);
+    // m13_00: objects 0..1 keep their index, PTDE 2.. move up one (Remastered's 2, o0200_0003, is its own).
+    const Frame a = type41_of(0x0D000000u, {{running | 1u, 10}, {stopped | 5u, 2}});
+    Out o;
+    const bool ok = r.to_dsr(a, o) == Verdict::Ok && o.frames.size() == 1;
+    check(ok && o.frames[0].data.size() == 24 && o.frames[0].data[0] == 0 && o.frames[0].data[1] == 0 &&
+              u16(o.frames[0], 2) == 2 && u32(o.frames[0], 4) == 0x0D000000u && u32(o.frames[0], 8) == (running | 1u) &&
+              u32(o.frames[0], 12) == 10 && u32(o.frames[0], 16) == (stopped | 6u) && u32(o.frames[0], 20) == 2,
+          "type 41 m13_00 PTDE -> Remastered: object 1 kept, 5 -> 6; time, stopped and state kept; size n * 8 + 8");
+    Out back;
+    check(ok && r.to_ptde(o.frames[0], back) == Verdict::Ok && back.frames[0].data == a.data,
+          "type 41 m13_00 back to PTDE: the same bytes");
+    // m12_01 (Oolacile): the six arena posts PTDE 12..17 are Remastered 14, 13, 12, 15, 16, 17.
+    Out b1, b2;
+    check(r.to_dsr(type41_of(0x0C010000u, {{running | 12u, 1}}), b1) == Verdict::Ok &&
+              u32(b1.frames[0], 8) == (running | 14u) && u32(b1.frames[0], 12) == 1,
+          "type 41 m12_01: post 12 -> 14");
+    check(r.to_dsr(type41_of(0x0C010000u, {{running | 14u, 1}}), b2) == Verdict::Ok &&
+              u32(b2.frames[0], 8) == (running | 12u),
+          "type 41 m12_01: post 14 -> 12");
+    // m10_01: PTDE 526 -> 527 (Remastered's 526, o1421_0001, is its own); 525 kept.
+    Out c1;
+    check(r.to_dsr(type41_of(0x0A010000u, {{stopped | 525u, 3}, {running | 526u, 4}}), c1) == Verdict::Ok &&
+              u32(c1.frames[0], 8) == (stopped | 525u) && u32(c1.frames[0], 16) == (running | 527u),
+          "type 41 m10_01: 525 kept, 526 -> 527");
+    // Toward PTDE, Remastered's own object is left out (n and size lowered); none left: dropped.
+    Out d1, d2;
+    check(r.to_ptde(type41_of(0x0D000000u, {{running | 2u, 3}, {running | 6u, 4}}), d1) == Verdict::Ok &&
+              d1.frames[0].data.size() == 16 && u16(d1.frames[0], 2) == 1 && u32(d1.frames[0], 8) == (running | 5u) &&
+              u32(d1.frames[0], 12) == 4,
+          "type 41 to PTDE: Remastered's own object 2 left out, 6 -> 5");
+    check(r.to_ptde(type41_of(0x0D000000u, {{running | 2u, 3}}), d2) == Verdict::Drop,
+          "type 41 to PTDE with only Remastered's own object: dropped");
+    // A map without remaps: byte for byte, both ways.
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
+    const Frame p = type41_of(0x0B000000u, {{running | 300u, 7}, {stopped | 1u, 8}});
+    Out e1, e2;
+    check(plain.to_dsr(p, e1) == Verdict::Ok && e1.frames[0].data == p.data && plain.to_ptde(p, e2) == Verdict::Ok &&
+              e2.frames[0].data == p.data,
+          "type 41 in m11_00: byte for byte");
+    Frame bad = type41_of(0x0D000000u, {{running | 1u, 10}});
+    put16(bad, 2, 2);
+    Out f1;
+    check(r.to_dsr(bad, f1) == Verdict::Drop, "type 41 whose count and size disagree: dropped");
+}
+
+// Type 16 is a throw (backstab, riposte, grab), not a bullet (2026-12-03): {packed position of the thrower, of the
+// thrown, u16 net handle of the thrown (+0x20), of the thrower (+0x22), u32 ThrowParam id (+0x24), u8 the thrown is
+// dead (+0x28)}. The id passes (the same ThrowParam rows in both games); the handles are remapped.
+void test_type16_throw() {
+    Run r;  // m13_00 (block 3): PTDE place 6 = Remastered 7, Remastered 4 has no PTDE counterpart
+    const uint16_t ptde6 = (3u << 11) | 6u, dsr7 = (3u << 11) | 7u, dsr4 = (3u << 11) | 4u, player = (5u << 11) | 1u;
+    Frame t = frame(16, 0x2C);
+    put16(t, 0x20, ptde6);  // a backstabbed enemy
+    put16(t, 0x22, player);
+    put32(t, 0x24, 4000);   // a ThrowParam id
+    t.data[0x28] = 1;
+    Out o;
+    const bool ok = r.to_dsr(t, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data.size() == 0x2C;
+    check(ok && std::memcmp(o.frames[0].data.data(), t.data.data(), 0x20) == 0 && u16(o.frames[0], 0x20) == dsr7 &&
+              u16(o.frames[0], 0x22) == player && u32(o.frames[0], 0x24) == 4000 && o.frames[0].data[0x28] == 1 &&
+              std::memcmp(o.frames[0].data.data() + 0x29, t.data.data() + 0x29, 3) == 0,
+          "type 16 PTDE -> Remastered in m13_00: the thrown 6 -> 7, positions, ThrowParam id and dead flag kept");
+    Out back;
+    check(ok && r.to_ptde(o.frames[0], back) == Verdict::Ok && back.frames[0].data == t.data,
+          "type 16 back to PTDE: the same bytes");
+    Frame s = t;
+    put16(s, 0x20, player);
+    put16(s, 0x22, dsr4);  // a Remastered-only enemy grabs
+    Out c;
+    check(r.to_ptde(s, c) == Verdict::Drop, "type 16 by a Remastered-only enemy dropped toward PTDE");
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
+    Out e;
+    check(plain.to_dsr(t, e) == Verdict::Ok && e.frames[0].data == t.data, "type 16 in m11_00: byte for byte");
+    Out f;
+    check(r.to_dsr(frame(16, 0x28), f) == Verdict::Drop, "type 16 of another size dropped");
 }
 
 void test_type42() {
@@ -895,6 +996,8 @@ int main() {
     test_type47();
     test_type15();
     test_type40_41();
+    test_type41_editions();
+    test_type16_throw();
     test_type42();
     test_sp_list();
     test_type18();

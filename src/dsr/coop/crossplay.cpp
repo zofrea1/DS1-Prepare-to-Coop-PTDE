@@ -370,6 +370,12 @@ Verdict Translator::type40(Frame& f, bool to_dsr, const char** why) const {
 }
 
 // Type 41: {0, 0, u16 n, u32 map, n x {u32 index (bits 0-11) | time x 100 << 12 | stopped << 31, u32 state}}.
+// The same in both games (2026-12-03): the senders (PTDE 0xE945D0, Remastered 0x140305FA0) write at most two
+// objects, (anim +8 + anim +0xC) x 100 truncated, the stopped byte and the state; neither tests the role, so a
+// guest of either game sends its levers and doors. The readers (PTDE 0xE90A60 -> 0xE91D20, Remastered 0x14030C400
+// -> 0x140306140 -> 0x1402F7E10) set the same four fields of the object's anim (PTDE obj+0xA8, Remastered obj+0xE0).
+// Remastered's builder 0x1403049E4 makes object i from the map's MSB Object part i (0x14051F7C0(msb, 1, i)) and
+// keeps i at obj+0x18 (0x1402F8530), so the remap by MSB order (6.3) names the object a Remastered guest would.
 Verdict Translator::type41(Frame& f, bool to_dsr, const char** why) const {
     if (f.data.size() < 8) return drop(why, "type 41 too short");
     const uint32_t n = rd16(f.data, 2), map = rd32(f.data, 4);
@@ -701,8 +707,15 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
     case 11:
         if (handle_u16(f, 2, true, true, why) == Verdict::Drop) return Verdict::Drop;
         break;
+    // 16, a throw (backstab, riposte, grab; not a bullet), 0x2C: {packed position of the thrower, packed position of
+    // the thrown, u16 net handle of the thrown, u16 of the thrower, u32 ThrowParam id, u8 the thrown is dead}
+    // (2026-12-03: PTDE sender 0xE0D4D0 from the throw manager [0x137D69C] (0xE0D5A0), reader 0xE0D09F; Remastered
+    // reader 0x1403A93D5, the id to 0x140537460 at 0x1403A95C9). Both games have the same 195 ThrowParam rows with
+    // the same data, so the id passes; the two handles are remapped.
     case 16:
-        if (handle_u16(f, 0x20, true, true, why) == Verdict::Drop || handle_u16(f, 0x22, true, true, why) == Verdict::Drop) {
+        if (d.size() != 0x2C) return drop(why, "type 16 size");
+        if (handle_u16(f, 0x20, true, true, why) == Verdict::Drop ||
+            handle_u16(f, 0x22, true, true, why) == Verdict::Drop) {
             return Verdict::Drop;
         }
         break;
@@ -856,7 +869,8 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     case 11:
         if (handle_u16(f, 2, false, true, why) == Verdict::Drop) return Verdict::Drop;
         break;
-    case 16:
+    case 16:  // a throw (to_dsr above): the ThrowParam id passes
+        if (d.size() != 0x2C) return drop(why, "type 16 size");
         if (handle_u16(f, 0x20, false, true, why) == Verdict::Drop ||
             handle_u16(f, 0x22, false, true, why) == Verdict::Drop) {
             return Verdict::Drop;
@@ -1021,8 +1035,10 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
         if (m.size() >= kDropFloor + 4) wr32(m, kDropFloor, floor_item_id(rd32(m, kDropFloor), to_dsr));
         break;
     case protocol::kBulletAim: {
-        // Its copy is of a bullet the other game has only with both characters: as type 16 with its handles. A
-        // bullet the other game's params lack (section 9: Remastered's 10099) has no copy there to match.
+        // Its copy is of a bullet the other game has only with both characters, so the two handles are remapped. Its
+        // bullet is the BulletParam id at Aim +0 (both builds read it from the bullet, PTDE +0x84, Remastered +0x94,
+        // and match a copy by it): the same ids in both games but Remastered's 10099 (section 9), which has no copy
+        // in PTDE to match. No game packet carries a bullet id (type 16 is a throw).
         if (m.size() >= kAimParam + 4) {
             const int32_t param = static_cast<int32_t>(rd32(m, kAimParam));
             if (param >= 0 && (to_dsr ? !bullet_in_dsr(static_cast<uint32_t>(param))

@@ -415,6 +415,13 @@ std::map<uint64_t, std::vector<summons::Phantom>> g_guest_npcs;
 // outlives the session: a host who closes the world and opens it again is still on cooldown.
 std::vector<uint64_t> g_invaders_in;
 double g_invade_open_at = 0;
+// Host: the fights of our world for the usage census (2.9.0, "ptdesc_fights"), since it opened (finish sets them
+// back): invaders that arrived (each once, as it joins g_invaders_in), invaders that fell in it (kDead, not the
+// outcome-only kLostLater), and our team's defeats (fights_tick). g_fights_down: this defeat is counted.
+int g_fights_arrived = 0;
+int g_fights_fallen = 0;
+int g_fights_lost = 0;
+bool g_fights_down = false;
 // A player whose connection went quiet is dropped (nothing heard for kLostQuiet s after Steam reported the link
 // lost, or for kLostSilent s in any case): the host tells the others and stops sending to them; a guest goes
 // home. Nothing is counted while this game itself was not running (a machine asleep, a long stall).
@@ -2460,6 +2467,8 @@ void finish(const std::wstring& why) {
     const std::vector<uint64_t> invaders = g_invaders_in;
     for (uint64_t id : invaders) invasion_over(id);
     g_invaders_in.clear();
+    g_fights_arrived = g_fights_fallen = g_fights_lost = 0;  // the census counts each opening of the world
+    g_fights_down = false;
     g_group_holds.clear();  // places held for a group that was to invade our world (1.6.0)
     if (g_lobby) steam::leave_lobby(g_lobby);
     for (const auto& p : g_peers) steam::close(p.id);
@@ -3623,6 +3632,76 @@ void publish_covenant_data() {
     steam::set_lobby_data(g_lobby, "ptdesc_curse", curse ? "1" : "0");
 }
 
+// The usage census's view of our world (2.9.0), beside ptdesc_levels and ptdesc_editions; like them checked every
+// second and written when it changes. Nothing in them names a player or carries a Steam id; older builds lack them.
+// "ptdesc_vows": every player in our world, us first, then the others in their slots' order (party::remotes; one
+// without a slot yet after them, in the order we let them in), each a role letter and the covenant id ptdesc_vow
+// uses: h the host, c a co-op guest, b a blade of the Darkmoon, i an invader (a Forest Hunter or an indicted invader
+// too): "h3,c0,c7,i4". "ptdesc_ng": our NG cycle, 0 the first playthrough. "ptdesc_fights": "<invaders arrived>
+// <invaders fallen> <our team's defeats>" since the world opened (g_fights_arrived ...).
+std::string world_vows(const std::vector<party::Remote>& members) {
+    constexpr int kNoSlot = 1000;
+    std::vector<std::pair<int, const PeerInfo*>> others;
+    for (uint64_t id : g_admitted) {
+        const PeerInfo* p = find_peer(id);
+        if (!p) continue;
+        int slot = kNoSlot;
+        for (const auto& m : members) {
+            if (m.steam_id == id) slot = m.slot;
+        }
+        others.push_back({slot, p});
+    }
+    std::stable_sort(others.begin(), others.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string s = "h" + std::to_string(covenant::vow());
+    for (const auto& o : others) {
+        s += ',';
+        s += o.second->invader ? 'i' : o.second->protector ? 'b' : 'c';
+        s += std::to_string(o.second->vow);
+    }
+    return s;
+}
+
+// Our team's defeat: every co-op player of our world down, us too (a host alone is a team of one), while an invader
+// of it still stands: what the invader's game counts as its victory (coop_team_down there), YOUR TEAM DIED in our
+// games when there are several of us. Counted once until we stand again.
+void fights_tick(const std::vector<party::Remote>& members) {
+    if (!world::local_dead()) {
+        g_fights_down = false;
+        return;
+    }
+    if (g_fights_down) return;
+    bool invader = false;
+    for (const auto& p : g_peers) {
+        if (coop_member(p, members) && !p.dead) return;
+        if (p.invader && !p.dead && admitted(p.id) && now() - p.last_seen <= 10.0) invader = true;
+    }
+    if (!invader) return;
+    g_fights_down = true;
+    ++g_fights_lost;
+    LOG_INFO("[coop] Every co-op player of our world has fallen to the invasion (the census: %d)", g_fights_lost);
+}
+
+void publish_world_census() {
+    static uint64_t lobby = 0;
+    static std::string last_vows, last_ng, last_fights;
+    if (!g_lobby || !game::in_game()) return;
+    const std::vector<party::Remote> members = party::remotes();
+    fights_tick(members);
+    const std::string vows = world_vows(members);
+    const std::string ng = std::to_string(game::ng_cycle());
+    char b[48];
+    std::snprintf(b, sizeof(b), "%d %d %d", g_fights_arrived, g_fights_fallen, g_fights_lost);
+    const std::string fights = b;
+    const bool fresh = lobby != g_lobby;
+    if (fresh || vows != last_vows) steam::set_lobby_data(g_lobby, "ptdesc_vows", vows.c_str());
+    if (fresh || ng != last_ng) steam::set_lobby_data(g_lobby, "ptdesc_ng", ng.c_str());
+    if (fresh || fights != last_fights) steam::set_lobby_data(g_lobby, "ptdesc_fights", fights.c_str());
+    lobby = g_lobby;
+    last_vows = vows;
+    last_ng = ng;
+    last_fights = fights;
+}
+
 void host_invasions_open() {
     static double last = 0;
     if (now() - last < 1.0) return;
@@ -3630,6 +3709,7 @@ void host_invasions_open() {
     publish_invader_places();
     publish_world_levels();
     publish_covenant_data();
+    publish_world_census();
     const bool fight = boss_fight_in_world();
     const bool open = invaders_allowed() && !fight;
     if (open == g_invade_open) return;
@@ -8289,6 +8369,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                     g_world_polled = 0;
                 } else if (std::find(g_invaders_in.begin(), g_invaders_in.end(), from) == g_invaders_in.end()) {
                     g_invaders_in.push_back(from);  // its leave starts InvasionCooldown
+                    ++g_fights_arrived;
                 }
                 g_npc_sent.clear();  // our NPC phantoms, to the newcomer at once
             } else if (from != g_host) {
@@ -8445,6 +8526,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 }
                 break;
             }
+            if (g_role == Role::Host && m.invader) ++g_fights_fallen;  // the census (ptdesc_fights)
             // A blade of the Darkmoon who falls gives the world no Bloody Mary (2.8.0, the user's rule): it came to
             // help, and goes home once it stands again (protect_tick).
             const PeerInfo* fallen = find_peer(m.who);

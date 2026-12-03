@@ -163,5 +163,7 @@ void set_souls(int value);
 int humanity();
 void set_humanity(int value);
 int death_count();
+// The NG cycle of the loaded playthrough: 0 the first, 1 NG+, ... (GameDataMan's clear count).
+int ng_cycle();
 
 }  // namespace coop::game

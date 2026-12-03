@@ -8045,11 +8045,12 @@ void send_extra(uint64_t to, uint8_t db, uint8_t kind, uint64_t origin, uint8_t 
 
 // ---------------------------------------------------------------- linked nodes (D31)
 // PTDE's games each link with a few others (its node network's neighbours) and pass the online extras along those
-// links. Remastered's stand-in: our session's players, plus, while we host, up to kLinksOut other Prepare to Co-op
-// hosts found by our own lobby search (any edition whose build takes links: its lobby has kLobbyKeyLinks), re-chosen
-// every kLinkPick seconds as PTDE's neighbours are. Our choice is published in our lobby (kLobbyKeyLinks), so a link
-// is mutual: a game accepts the P2P session of the games it chose and of those whose lobby names it (at most
-// kLinksIn), and takes only NetExtra from them.
+// links. Remastered's stand-in: our session's players, plus up to kLinksOut other Prepare to Co-op games found by our
+// own lobby search (any edition whose build takes links: its lobby has kLobbyKeyLinks; hosts, and from 2.9.0 games
+// alone with an extras-only lobby), re-chosen every kLinkPick seconds as PTDE's neighbours are. Our choice is
+// published in our lobby (kLobbyKeyLinks): our world's while we host, else our extras-only lobby (extras_lobby_tick),
+// so a game alone with its world closed gets the others' extras too. A link is mutual: a game accepts the P2P session
+// of the games it chose and of those whose lobby names it (at most kLinksIn), and takes only NetExtra from them.
 constexpr double kLinkPick = 60.0;
 constexpr size_t kLinksOut = 3, kLinksIn = 8;
 SRWLOCK g_link_lock = SRWLOCK_INIT;
@@ -8117,17 +8118,106 @@ void drop_link(uint64_t peer) {
     if (out || in) LOG_INFO("[coop] Online extras: the link with %s is gone", steam::persona(peer).c_str());
 }
 
+// 2.9.0, the extras-only lobby (kLobbyKeyExtras): alone in our own world with it closed, our links live in a lobby of
+// their own, with the link keys, our edition and our version, never "ptdesc" nor "ptdesc_key", so no join, invasion,
+// covenant, group or node search finds it as a world. It links as our world's lobby does (pick_links). It gives way
+// to our world's lobby when the world opens, and goes when we join or invade another world (from the game session's
+// join on: a search, or a world that turns us down, keeps it) and once we have had no character for kAwayHide s (the
+// title screen), as a host's lobby is hidden then.
+// The PTDE build's twin (its session.cpp) keeps one only with CrossPlay on; ours links with both editions.
+constexpr int kExtrasRoom = 2;  // its owner and a free place (Steam's lobby search may leave a full lobby out)
+uint64_t g_extras_lobby = 0;
+bool g_extras_making = false;
+double g_extras_retry = 0;
+double g_extras_away = 0;  // since when we have had no character, 0 while we have one
+
+// Why we keep no extras-only lobby now; nullptr: we keep one.
+const char* extras_off() {
+    if (g_role == Role::Host) return "our world's lobby carries our links";
+    if (g_role == Role::Guest && g_step != Step::Searching && g_step != Step::LobbyJoin && g_step != Step::Hello) {
+        return "we go into another world";
+    }
+    if (!game::own_world()) return "we are in another world";
+    if (g_extras_away > 0 && now() - g_extras_away >= kAwayHide) return "no character: the title screen";
+    if (!steam::online()) return "Steam is offline";
+    return nullptr;
+}
+
+// Game thread, every frame (once a second): the extras-only lobby is made, kept and left.
+void extras_lobby_tick() {
+    static double last = 0;
+    static double checked = 0;
+    static int misses = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    if (game::in_game()) {
+        g_extras_away = 0;
+    } else if (g_extras_away == 0) {
+        g_extras_away = now();
+    }
+    if (const char* why = extras_off()) {
+        misses = 0;
+        if (!g_extras_lobby) return;
+        steam::leave_lobby(g_extras_lobby);
+        g_extras_lobby = 0;
+        LOG_INFO("[coop] Online extras: our extras-only lobby is closed (%s)", why);
+        return;
+    }
+    if (g_extras_lobby) {
+        // Out of it twice in a row (a network change; Steam deletes a lobby its last member left): made again.
+        if (now() - checked < kLobbyCheck) return;
+        checked = now();
+        misses = steam::in_lobby(g_extras_lobby) ? 0 : misses + 1;
+        if (misses < 2) return;
+        misses = 0;
+        steam::leave_lobby(g_extras_lobby);
+        g_extras_lobby = 0;
+        LOG_INFO("[coop] Online extras: we are no longer in our extras-only lobby; a new one is made");
+    }
+    if (g_extras_making || now() < g_extras_retry) return;
+    g_extras_making = true;
+    steam::create_lobby(kExtrasRoom, [](bool ok, uint64_t lobby) {
+        g_extras_making = false;
+        if (!ok) {
+            g_extras_retry = now() + kLinkPick;
+            return;
+        }
+        if (extras_off()) {  // things changed while it was made
+            steam::leave_lobby(lobby);
+            return;
+        }
+        steam::set_lobby_data(lobby, kLobbyKeyExtras, "1");
+        steam::set_lobby_data(lobby, "ptdesc_proto", std::to_string(g_protocol).c_str());
+        steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
+        steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionRemastered);
+        steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
+        steam::set_lobby_joinable(lobby, true);
+        g_extras_lobby = lobby;
+        LOG_INFO("[coop] Online extras: alone with our world closed, our links go into an extras-only lobby (%016llx)",
+                 static_cast<unsigned long long>(lobby));
+    });
+}
+
+// The lobby that carries our links: our world's while we host, else our extras-only lobby; 0 none.
+uint64_t link_lobby() { return hosting() ? g_lobby : g_extras_lobby; }
+
 void publish_links() {
     std::string text;
     AcquireSRWLockShared(&g_link_lock);
     for (uint64_t id : g_links_out) text += (text.empty() ? "" : ",") + std::to_string(id);
     ReleaseSRWLockShared(&g_link_lock);
-    steam::set_lobby_data(g_lobby, kLobbyKeyLinks, text.empty() ? "0" : text.c_str());  // "0": takes links, chose none
+    // "0": takes links, chose none
+    steam::set_lobby_data(link_lobby(), kLobbyKeyLinks, text.empty() ? "0" : text.c_str());
 }
 
-// Game thread, every frame: while we host, our links are chosen again every kLinkPick seconds.
+// Game thread, every frame: while a lobby of ours carries links, our links are chosen again every kLinkPick seconds,
+// and at once in a new lobby (our world opens: the links go on in its lobby). While a lobby of ours is on its way
+// (our world's, or the extras-only one we keep) the links wait for it.
 void pick_links() {
-    if (!hosting()) {
+    static uint64_t picked_for = 0;
+    const uint64_t lobby = link_lobby();
+    if (!lobby && ((g_role == Role::Host && g_step == Step::HostLobby) || !extras_off())) return;
+    if (!lobby) {
         AcquireSRWLockExclusive(&g_link_lock);
         const bool had = !g_links_out.empty() || !g_links_in.empty();
         g_links_out.clear();
@@ -8135,23 +8225,29 @@ void pick_links() {
         g_link_names.clear();
         g_link_game.clear();
         ReleaseSRWLockExclusive(&g_link_lock);
-        if (had) LOG_INFO("[coop] Online extras: our links with other worlds end (we no longer host)");
+        if (had) LOG_INFO("[coop] Online extras: our links with other worlds end (no lobby of ours carries them)");
         g_link_picked = -1e9;
+        picked_for = 0;
         return;
+    }
+    if (lobby != picked_for) {
+        picked_for = lobby;
+        g_link_picked = -1e9;
     }
     if (now() - g_link_picked < kLinkPick) return;
     if (g_link_picked < 0) publish_links();  // our lobby says it takes links from the start
     g_link_picked = now();
     const int gen = ++g_link_gen;
-    steam::find_lobbies({{"ptdesc", "1"}}, 50, [gen](std::vector<uint64_t> found) {
-        if (gen != g_link_gen || !hosting()) return;
+    // Every lobby of protocol 10 (steam.cpp's filter; Remastered only with CrossPlay off): hosts' and extras-only ones.
+    steam::find_lobbies({}, 50, [gen](std::vector<uint64_t> found) {
+        if (gen != g_link_gen || !link_lobby()) return;
         const uint64_t me = steam::self();
         std::map<uint64_t, std::string> names;
         std::map<uint64_t, uint8_t> games;
         std::vector<uint64_t> candidates;
         for (uint64_t l : found) {
             const uint64_t owner = steam::lobby_owner(l);
-            if (l == g_lobby || !owner || owner == me || !same_version(lobby_version(l))) continue;
+            if (l == link_lobby() || !owner || owner == me || !same_version(lobby_version(l))) continue;
             const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
             if (links.empty()) continue;  // a build that takes no links (a PTDE one: no carrier for them, D77)
             names[owner] = links;
@@ -8483,6 +8579,7 @@ void pump_game_frames() {
     crossplay::drain_to_game(&frame_to_game);
     release_held();
     crossplay::tick();
+    extras_lobby_tick();
     pick_links();
     carry_extras();
     log_session_keys();

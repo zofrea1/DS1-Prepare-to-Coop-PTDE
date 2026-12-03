@@ -1563,15 +1563,25 @@ has made it a member. Lobbies carry `ptdesc_edition` (`ptde` or `dsr`).
 Remastered's network databases are fed by FromSoftware's servers, which the cut-off stops, so the mod feeds them from
 other Prepare to Co-op games: messages, bloodstains, ghosts, vagrants, the bells, miracle resonance, curse statues and
 the Gravelord Servants' invitations travel as the mod's own messages (`NetExtra`) between the games of a session and
-between linked hosts. While a Remastered game hosts (its world open), its own lobby search picks, every 60 s, up to
-three other Prepare to Co-op hosts to link with (protocol 10 lobbies of either edition, the same version), and
-publishes them as `ptdesc_links`. A link is mutual: the games it picked, and up to eight whose lobbies name it, are let
-in, and they send each other only `NetExtra`. Alone with its world closed, a Remastered game gets no extras.
+between linked games. Every 60 s a Remastered game's own lobby search picks up to three other Prepare to Co-op games to
+link with (protocol 10 lobbies of either edition, the same version, that carry `ptdesc_links`), and publishes them as
+`ptdesc_links`. A link is mutual: the games it picked, and up to eight whose lobbies name it, are let in, and they send
+each other only `NetExtra`.
 
-A Prepare to Die Edition host links with Remastered hosts only, and sends `NetExtra` only to Remastered games: between
-Prepare to Die Edition games the extras stay on the game's own network, byte for byte as in 2.8.0 (copies there could
-not be told from the game's own deliveries, so bells would toll twice and vagrants be copied instead of handed on).
-Every game of either edition gets the extras of both.
+The links live in the world's lobby while the game hosts (its world open). Alone in its own world with the world closed,
+the game keeps an extras-only lobby for them instead (2.9.0): `ptdesc_extras` 1, the link keys, its edition
+(`ptdesc_edition`) and its version, never `ptdesc` 1 or `ptdesc_key`, so no search for a world to join, invade or help
+lists it; only the link searches and the usage census find it. It links exactly as a world's lobby does. It gives way to
+the world's lobby when the world opens, and closes when the game goes into another world (from the game session's join
+on; a search, or a world that turns it away, keeps it) and at the title screen (no character for 10 seconds). So every
+2.9.0 game in its own world gets the other Prepare to Co-op players' extras, of both editions unless `CrossPlay` is off,
+whether its world is open or not.
+
+A Prepare to Die Edition game links with Remastered games only, and only with `CrossPlay` on: in its world's lobby while
+it hosts, else in its own extras-only lobby. It sends `NetExtra` only to Remastered games: between Prepare to Die
+Edition games the extras stay on the game's own network, byte for byte as in 2.8.0 (copies there could not be told from
+the game's own deliveries, so bells would toll twice and vagrants be copied instead of handed on). Every game of either
+edition gets the extras of both.
 
 ### Title screen and art
 

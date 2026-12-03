@@ -2124,17 +2124,19 @@ bool host_loading() {
     return false;
 }
 
-// A guest: why the host's reports cannot be held against our enemies' growth now (null: they can). While the host's
-// game loads, and after it until its character is in our world again, its enemies are not settled and what we have of
-// its reports may be from before the load: xplay13 (2026-12-02, R<->R) cut whole enemies to the host's numbers of
-// before its death reload 1.2 s and 0.9 s before its character came back (272/272 -> 238, 306/306 -> 267), after
-// host_loading() had gone false. Its character is also missing while it plays in another map, where it does not run
-// our enemies.
+// A guest: why the host's reports cannot be held against our enemies' growth now (null: they can). From the host's
+// death (its world reloads after it) through its load, and after it until its character is in our world again, its
+// enemies are not settled and what we have of its reports may be from before the load: xplay13 (2026-12-02, R<->R)
+// cut whole enemies to the host's numbers of before its death reload 1.2 s and 0.9 s before its character came back
+// (272/272 -> 238, 306/306 -> 267), after host_loading() had gone false. In xplay14 (2026-12-03) the host's dead
+// character stayed in our world through its reload, so its own report of being down counts too. Its character is also
+// missing while it plays in another map, where it does not run our enemies.
 const char* host_unsettled() {
     const uint64_t host = session::world_owner();
     for (const auto& t : spectate::teammates()) {
         if (t.id != host) continue;
         if (t.loading) return "the host's game is loading";
+        if (!t.alive) return "the host is down (its world reloads after)";
         if (!t.chr) return "the host's character is not in our world (its reload, or another map)";
         return nullptr;
     }

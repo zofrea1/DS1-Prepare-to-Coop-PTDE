@@ -300,13 +300,19 @@ const wchar_t* dialog_text(uint32_t id) {
 // Remastered passes the character and the third argument as object pointers (PTDE 32-bit values).
 using CanUseFn = char (*)(int32_t, uintptr_t, uintptr_t, int, int, char);
 
-// An answer-3 item the game's rule refused for our character: once per item and play region, and once when it is
-// let through again (the check runs every frame for the quick bar's item and for each item the menu shows).
+// An answer-3 item the game's rule holds unusable for our character: once per item and play region, and once when it
+// is usable again. The check runs every frame for the quick bar's item and for each item the menu shows, not only for a
+// use, and the game holds these items unusable for 0.5 s as its menu opens (xplay21f: "refuses it here" 1.4 s before
+// that use went through), so a state is logged only once it has held for kRefusedHold: Firelink Shrine's, not the
+// menu's moment.
+constexpr ULONGLONG kRefusedHold = 1500;  // ms
 void log_refused(int32_t goods, uintptr_t chr, bool ok) {
     struct Seen {
         int32_t goods;
         int region;
         bool ok;
+        bool told;        // this unusable spell is in the log
+        ULONGLONG since;  // when it began
     };
     static Seen seen[16] = {};
     static int lines = 0;
@@ -316,7 +322,7 @@ void log_refused(int32_t goods, uintptr_t chr, bool ok) {
         if (e.goods == goods) s = &e;
     }
     if (!s) {
-        if (ok) return;  // never refused: nothing to say
+        if (ok) return;  // never unusable: nothing to say
         for (Seen& e : seen) {
             if (e.goods == 0) {
                 s = &e;
@@ -324,22 +330,34 @@ void log_refused(int32_t goods, uintptr_t chr, bool ok) {
             }
         }
         if (!s) return;
-        *s = Seen{goods, -3, true};
+        *s = Seen{goods, -3, true, false, 0};
     }
-    if (s->ok == ok && (ok || s->region == region)) return;
-    s->ok = ok;
-    s->region = region;
-    if (++lines > 60) return;
+    const ULONGLONG t = GetTickCount64();
     if (ok) {
-        LOG_INFO("[coop] Item %d: the game's own rule lets it be used again (play region %d)", goods, region);
+        if (s->ok) return;
+        s->ok = true;
+        if (!s->told) return;  // a moment's state, never logged
+        s->told = false;
+        if (++lines <= 60) LOG_INFO("[coop] Item %d: usable again by the game's own rule (play region %d)", goods, region);
         return;
     }
+    if (s->ok || s->region != region) {
+        s->ok = false;
+        s->region = region;
+        s->told = false;
+        s->since = t;
+    }
+    if (s->told || t - s->since < kRefusedHold) return;
+    s->told = true;
+    if (++lines > 60) return;
     uint8_t flags = 0;
     read8(chr + kChrMultiFlags, &flags);
     const bool floor_ok = (flags & kChrMultiOk) != 0;
-    const char* other = region >= 0 && floor_ok ? "; another of the game's tests refused it" : "";
-    LOG_INFO("[coop] Item %d: the game's own rule refuses it here (play region %d%s; the floor %s multiplayer items%s)",
-             goods, region, region < 0 ? ": none, as in all of Firelink Shrine, which refuses it in both editions" : "",
+    const char* other = region >= 0 && floor_ok ? "; another of the game's tests holds it" : "";
+    LOG_INFO("[coop] Item %d: not usable here by the game's own rule, for %.1f s now (play region %d%s; the floor %s "
+             "multiplayer items%s)",
+             goods, (t - s->since) / 1000.0, region,
+             region < 0 ? ": none, as in all of Firelink Shrine, which refuses it in both editions" : "",
              floor_ok ? "allows" : "refuses", other);
 }
 

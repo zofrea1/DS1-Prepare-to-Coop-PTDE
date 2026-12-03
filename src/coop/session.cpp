@@ -12084,6 +12084,22 @@ int remote_player_down(uint32_t chr, std::string* name) {
     return p->dead ? 1 : 0;
 }
 
+bool host_number(int number) {
+    if (g_role == Role::None || !g_host) return true;
+    constexpr uint32_t kChrPgd = 0x414;   // PlayerIns -> its PlayerGameData (a remote player's record)
+    constexpr uint32_t kPgdNumber = 0x8;  // the player number (party.cpp)
+    bool other = false;
+    for (const auto& [chr, id] : g_chr_peer) {
+        uint32_t pgd = 0;
+        uint32_t n = 0;
+        if (!read32(chr + kChrPgd, &pgd) || !pgd || !read32(pgd + kPgdNumber, &n)) continue;
+        if (static_cast<int>(n) != number) continue;
+        if (id == g_host) return true;
+        other = true;
+    }
+    return !other && number == 1;
+}
+
 void remember_rest_point() {
     if (!game::in_game() || !game::own_world()) return;
     RestPoint r;

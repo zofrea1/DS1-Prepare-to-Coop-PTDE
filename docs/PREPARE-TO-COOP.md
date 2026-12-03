@@ -5,6 +5,12 @@ limits of the game's own co-op. A mod for Dark Souls: Prepare to Die Edition bui
 which it includes: its `xinput1_3.dll` is the FPS Unlock plus the co-op, switched on by
 `PrepareToCoop` in `PTDE-Coop-FPS-Unlock.ini` (or the older `PTDE-FPS-Unlock.ini`). The co-op works with the FPS unlock on or off.
 
+Since 2.9.0 the same mod runs on Dark Souls: Remastered too (`dinput8.dll`, the Remastered FPS Unlock plus the co-op,
+with `DSR-Coop-FPS-Unlock.ini`), and the two editions play together. Prepare to Die Edition stays the master design:
+the Remastered build is a port of it, and a bug found in either is fixed in Prepare to Die Edition first. This page
+describes Prepare to Die Edition; [Dark Souls: Remastered](#dark-souls-remastered-290) below says where Remastered
+differs, and how cross-play works.
+
 It is inspired by Yui's **Seamless Co-op** mod for Dark Souls Remastered (`ds1sc.dll`, called ds1sc
 below), which only exists for Remastered. Nothing of that mod is used: its behaviour was studied by reverse engineering and written again
 for PTDE's engine. The goal of this first stage is a faithful port: the same items, the same rules, the same
@@ -102,7 +108,7 @@ it is encoded as WMV9 with Windows' own encoder, like the original, then built i
 | Rule | Prepare to Co-op (as in ds1sc) |
 | --- | --- |
 | Guests | Keep their own body (human or hollow), level, items and progress. They pick up items, get their own enemy drops and boss rewards, rest at bonfires, level up and talk to NPCs. A drop the world gives once (an enemy that never comes back, a boss's rewards) reaches every player of the session: a player whose game did not roll it (loading, in a map their game had not loaded, or down when it died) gets their own roll into the inventory a few seconds later, and in a session such an enemy's floor drop goes into the inventory too (see One-time drops). The host's game decides its NPCs' deaths, and a scripted death waits while another player stands at the NPC (Oscar dies once the guest who talked to him walks away, not in the middle of the talk because the host stands in the hall). |
-| Joining | A guest arrives at the host's last bonfire (where the host last rested). |
+| Joining | A guest arrives at the host's last bonfire (where the host last rested; 2.9.0: also when the host has not rested since starting the game, where the game stands a player at that bonfire; while the host's last bonfire is still the Undead Asylum's and the host has left the Asylum, beside the host). |
 | Deaths | You respawn at your last bonfire in the host's world (the host's, until you rest at one yourself). The session goes on, the host's death included. A death keeps the world as it is: the enemies killed since the last rest stay dead in your reload, as they are for everyone else, host or guest. They come back at a rest, or for everyone after a team wipe. The enemies the others had hurt keep their wounds in your reload too. Every death is announced. After any load (a death, bonfire travel) each player's game builds the other players' characters again, and a player who died is rebuilt for the others as soon as they are back on their feet. |
 | Messages | Joins, departures, deaths and the like appear in the box at the bottom of the screen that the game uses for "Phantom X summoned", and fade by themselves. The game's own summon texts and its "phantom returned home" / "sent home" boxes, which wait for a button, are not shown during a session. |
 | Bosses and areas | Defeating a boss or crossing into another area no longer ends the session. Joining is never locked. Players roam the host's world freely. |
@@ -171,12 +177,28 @@ The mod keeps an invisible Steam lobby (`ISteamMatchmaking`, `SteamMatchMaking00
 password, and talks to the other players on a private peer-to-peer channel (`ISteamNetworking`, channel 9;
 the game itself uses channels 0 and 1).
 
+Steam keeps one lobby search out at a time: a `RequestLobbyList` made while another is out cancels the one out, which
+is never answered. After a load the game searches for players to link with, several times in a row (`0x722D10`), and
+until 2.8.0 those searches cancelled the mod's, so a join made right after a load could fail once with "Failed to
+find session". Since 2.9.0 `coop/steam.cpp` queues the mod's searches (a join's, a group's, the links', the count's,
+a covenant's): one out at a time, sent only while none of the game's is out (the game's answer is seen through its
+call result's handler, `0x7223C0`). One the game's search cancels goes again 0.1 s after the game's answer, the same
+search asked for twice shares one answer, and one with no answer in 6 s is given up, as a lost one was.
+
 1. The host's game opens a session the way touching a white sign does (`CreateSession`, `0xD2D4F0`). The
    room's empty-room timer and lock are kept off.
 2. A guest finds the lobby, asks the host (`Hello`), and the host's game builds the same invitation it sends a
    summoned phantom (join type, flag and the session's `NRSessionSearchResult`, code at `0xDB44EE`).
 3. The guest deserialises it and joins with the game's own guest code path (`JoinSession`, `0xD2D320`, as at
-   `0xDB47A4`). The arrival point is where the host last rested at a bonfire. The game then loads the guest
+   `0xDB47A4`). The arrival point is where the host last rested at a bonfire. The host keeps that rest point in
+   memory only, so a host who has not rested since starting the game has none; until 2.8.0 its welcome then gave the
+   host's own spot, which can be inside an object (a guest stood inside Firelink Shrine's lever). Since 2.9.0 the
+   welcome also names the host's last bonfire's map (`WelcomeMore2.arrival`), and the guest's game places the join's
+   load with the game's own bonfire placement (`0xEFAA0C`: the bonfire's spawn point, `0xDE2150`, else the map's
+   default point), once, for a load into another player's world in that bonfire's map; the host's spot goes as the
+   join point only if that placement does not take. A host whose last bonfire is still the Undead Asylum's, once it
+   has left the Asylum, sends its spot instead (the Asylum is left only by the crow). A 2.8.0 joiner, which does not
+   know the placement, gets the host's rest point there when there is one, else the host's spot. The game then loads the guest
    into the host's world ("other world": separate event-flag store, own world saved for the return).
 4. On arrival the game would turn the guest into a white phantom (`0xEA15B0`); the guest keeps their own
    chr type instead.
@@ -500,8 +522,12 @@ map base + 4000 + the play region's number (the Undead Burg's play regions 10100
 Shrine, the Undead Asylum and Ash Lake have none). The game keeps the player's play region at `PlayerIns+0x284`
 and turns it into the point's id the same way (`0xD6BB50`: id / 1000 * 9000 + 4000 + id). The host picks the
 point of its own play region from the loaded maps' regions (`WorldPointManImp`, `[0x137D6E8]`, as `0xD6C490`
-looks one up), else the nearest point of its own map within 30 m across and 6 m up or down, else its own position,
-and sends it in its answer as the invader's arrival (the game's summon position, `GameMan+0xA80`/`+0xAB0`, map
+looks one up), else the nearest point of its own map within 30 m across and 6 m up or down, else (2.9.0) its last
+bonfire when that bonfire is in the map the host stands in (the invader's game places them there with the game's own
+bonfire placement, as for a co-op guest; a 2.8.0 invader gets the host's rest point there), else its own position, as
+up to 2.8.0: an invasion is never refused for want of a point. A blade of the Darkmoon arrives the same way (2.8.0:
+always on the host's position). The host
+sends it in its answer as the invader's arrival (the game's summon position, `GameMan+0xA80`/`+0xAB0`, map
 `+0xAA4`). The play region's own point is the game's choice; the nearest point is the mod's, for the places that have
 none (Firelink Shrine, the Undead Asylum, Ash Lake, the stretches between play regions). Until 1.3.0 it was any
 point within 50 m in a straight line: from Firelink that could be one of the New Londo Ruins below, behind a lift
@@ -937,6 +963,16 @@ start whatever the rate. The update loop (`0xE1F950`) decodes every update that 
 `0xD30140`, back to `0xE1F980`); the gap is zeroed after each, so the second of two in one frame jumps. Enemies take
 only the newest position each frame (`0xE556F0` overwrites, `0xE55360` takes it once).
 
+An enemy's actions (type 0x21: the states of its two animation layers, a record of two words per enemy) go out only
+when they change (the AI update's test at `0xE241A8`, mark `0xE562D0`), and a copy takes a record once. The game's
+own co-op never needed more, but a copy made later, by its game's own block load, a death reload or a join, or one
+woken again by distance, stood in its map's starting animation until the enemy's state next changed at its owner (five
+minutes for one Undead Burg hollow in testing). Since 2.9.0 (`netrate.cpp`), the game whose AI moves enemies marks
+their records again, at most 32 a frame, for the game's own sender: once each time another player arrives in the map
+index (block) where they are (the other player's character's floor, `HitIns+0xF`, turns to that block), and for every
+block 1 s after another player's character is new here. A copy that the network moves and that wakes near us takes its
+record again 0.5 s later (local; nothing sent). These are the game's own packets, so a 2.8.0 game takes them too.
+
 `NetworkTickRate` (the host's, sent behind the state message, 1.3.0; 6 to 60, default 30) sets the player update's
 reload to 30 / rate frames and the enemies' round to 0.25 x 6 / rate s in every game of the session. One update goes a
 frame at most, so a game drawing fewer frames than the rate sends every frame; with the FPS Unlock's added reload its
@@ -1018,6 +1054,12 @@ reading), with a pre-upload hook that takes only `<name>/<YYYY-MM-DD_HH-MM-SS>.l
 thumbnails or tag scanning. The log holds the Steam names and ids of the players met, their characters' names and
 the PC's name, so it is sent only when the player turns it on.
 
+On Remastered the log is `DSR-FPS-Unlock.log` (the kept one `DSR-FPS-Unlock.log.prev`), and it goes to the name's
+folder with `-DSR` added (`MyPC-DSR`), apart from Prepare to Die Edition's. Remastered links its C runtime as a DLL, so
+its close goes through its import of `exit` (`0x137F57`, after the game's loop) and `ExitProcess` is not among its
+imports: `exit` and `_exit` are watched in its place, so the log goes before the C runtime's exit handlers run (on
+Prepare to Die Edition it goes after them); `TerminateProcess` is watched as on Prepare to Die Edition.
+
 ### Update check
 
 Releases keep the co-op protocol as long as they can, so players of different versions still play together (1.0.0 to
@@ -1025,7 +1067,9 @@ Releases keep the co-op protocol as long as they can, so players of different ve
 at each start (`CheckForUpdates`, on by default) a thread of the mod
 asks GitHub's API for the repository's latest release (`api.github.com/repos/zofrea1/DS1-Prepare-to-Coop-PTDE/
 releases/latest`, WinHTTP, 5 s timeouts, drafts and pre-releases left out) and compares its tag with this build's
-version. A newer one is announced in a box at the top of the title screen, drawn by the mod's Direct3D overlay (a
+version. Since 2.9.0 one release holds both editions' zips, and a newer release counts only when it carries this
+edition's (`Prepare-to-Coop-v<version>-PTDE.zip`, Remastered's `-REMASTERED.zip`), so a release made for one edition
+alone is not announced to the other's players (every release up to 2.8.0 carries its `-PTDE.zip`). A newer one is announced in a box at the top of the title screen, drawn by the mod's Direct3D overlay (a
 Windows message box would take the focus from a game in exclusive fullscreen), until a character is loaded. An answer
 that comes after that is only logged and shown at the next start: a map load has no character either, and the game's
 PlayerGameData lives from start to exit, so a later visit to the title screen cannot be told apart from a load. No
@@ -1039,6 +1083,15 @@ As in ds1sc, during a session "host" passes and "client" fails for every event, 
 game runs the world's events; events 11005844, 11015846, ... 11810150 (the Asylum crow) fail every
 multiplayer test, and 11020301, 11200005, 11200006, 11305000, 11510230, 11600200 act as in single player. The
 event id is `FrpgEventIns+0x28` (constructor `0xBC4150`). `GuestWorldEvents = false` restores the game's rule.
+
+Seventeen map events wait for the host's approval in a session (`WAIT For Network Approval`, `1000[09]`, `0xBBFBF5`):
+Firelink Shrine's and New Londo's lifts, and events in the Undead Burg, Darkroot Basin, the Catacombs, Sen's Fortress
+and Anor Londo. Alone the wait passes at once; the host's game approves and goes on; any other game waits up to the
+event's timeout (3 s, Sen's Fortress 10 s) for the host's approval, which the host's game gives only for a run its own
+copy took. With the host elsewhere, a guest waited the whole timeout on every ride. Since 2.9.0 a co-op guest's game,
+and an invader's copy of a lift a co-op player's game calls for it, passes the wait as alone (the member count call at
+`0xBBFC0E` answers 1). The host keeps the game's rule, and the run still reaches the other games by the event sync the
+game sends when its conditions pass.
 
 Each game bids for the enemies around it (`0xE6D250`: authority, engagement, nearness to its player) and the
 session host's game hands each enemy to the highest bid; the others follow it over the network. The events switch
@@ -1375,10 +1428,186 @@ is not in the table.
   getter (`0xD1B650`) and applied with `ChrIns::ApplySpEffect` (vtable slot 125).
 - **Save file:** the save manager's extension (`0x733FC0`).
 
+## Dark Souls: Remastered (2.9.0)
+
+The Remastered build is this page's mod ported to Remastered's 64-bit engine, module by module (`src/dsr/coop`, the
+same file names as `src/coop`), with the game's functions, addresses and layouts found again in Remastered's
+executable. Items, rules, messages and settings are the same, and the protocol between the games is shared
+(`src/shared/protocol.h`). Prepare to Die Edition stays the master design: a difference is made only where Remastered
+forces it, and a bug found in either is fixed in Prepare to Die Edition first, then in its Remastered twin. This
+section lists what differs.
+
+### Files and settings
+
+| | Prepare to Die Edition | Remastered |
+| --- | --- | --- |
+| DLL | `xinput1_3.dll` (32-bit), with the PTDE FPS Unlock | `dinput8.dll` (64-bit), with the Remastered FPS Unlock |
+| INI | `PTDE-Coop-FPS-Unlock.ini` (else `PTDE-FPS-Unlock.ini`) | `DSR-Coop-FPS-Unlock.ini` (else `DSR-FPS-Unlock.ini`) |
+| Log, crash dump | `PTDE-FPS-Unlock.log`, `PTDE-FPS-Unlock-crash.dmp` | `DSR-FPS-Unlock.log`, `DSR-FPS-Unlock-crash.dmp` |
+| Co-op save | `DRAKS0005.co2` in `Documents\NBGI\DarkSouls` | `DRAKS0005.ptc` in `Documents\NBGI\DARK SOULS REMASTERED\<number>` |
+| Achievements helper | `PTC-Achievements.exe` (32-bit), runs as Dark Souls (app 211420) | `PTC-Achievements.exe` (64-bit), runs as Dark Souls: Remastered (app 570940) |
+| Release zip | `Prepare-to-Coop-v<version>-PTDE.zip` | `Prepare-to-Coop-v<version>-REMASTERED.zip`, in the same release |
+| Build | `build.bat` | `build_dsr.bat` |
+| Logs uploaded to | `<name>/` | `<name>-DSR/` |
+
+`tools/make_ini_dsr.ps1` writes the Remastered INI from the same `PrepareToCoop.ini`, changing only the texts
+Remastered forces: the file names, the save's extension (`ptc`: on Remastered `DRAKS0005.co2` is Seamless Co-op's save,
+and a co-op character never shares another mod's file), the game's own player count (6), the update check's download,
+the log upload's folder, `LinkUnmoddedGames` (nothing on Remastered: unmodded Remastered players are on FromSoftware's
+servers, never on Spacewar) and `GameNetLog` (Remastered's executable was built without the game's network messages;
+only its lobby calls are logged). The Remastered FPS Unlock's own INI follows. Its `StartOffline` is left to the co-op
+while the co-op is on (`DsrExtension.runs_networking`).
+
+### The cut-off from FromSoftware's servers
+
+Prepare to Die Edition's own online service was switched off in 2022, so on Prepare to Die Edition Spacewar is all
+there is. Remastered's online play still runs on FromSoftware's servers, and a game whose executable protection is
+switched off (below) must never reach them. So with `PrepareToCoop = true` (`coop/cutoff.cpp`):
+
+1. Before dearxan runs (from DllMain): the game runs as Steam's Spacewar (app 480, `SteamAppId` and `SteamGameId`);
+   the process's name lookups (`getaddrinfo`, `GetAddrInfoW`, `GetAddrInfoExA/W`, `gethostbyname`) refuse every
+   FromSoftware host name, each refusal logged; and the game's login code is checked byte for byte, read only (Arxan is
+   still on then).
+2. In dearxan's callback, before any other hook: the function that gives the login request its server address
+   (`0x7F67C0`, called by the login request `0x7FE2C0`) answers with an address that cannot resolve
+   (`tcp://fromsoftware-login-blocked.invalid:10901`), so any login runs the game's own failed-login path, and each
+   attempt is logged.
+3. Once the co-op is on: the boot flow's login step takes the game's own offline path, the state the login dialog's
+   Cancel leads to, without trying the login. No dialog, nothing sent; the title screen shows the game as offline. 2
+   stays as the backstop for a later login (the title menu's Log In).
+
+If 1 cannot go in, Arxan is left on and the co-op stays off. If dearxan fails, or 2 cannot go in after it, the co-op
+stays off for that run with the name lookups still refused, and a message box says why; the game is never closed. With
+`PrepareToCoop = false` none of this is done, and the DLL is the plain Remastered FPS Unlock.
+
+The game's own multiplayer then has nothing to reach: the vanilla summon signs and invasions are off as on Prepare to
+Die Edition (`coop/vanillamp.cpp`: the sign touch's `CreateSession` fails), and the game's network databases
+(messages, bloodstains, ghosts and the rest), which FromSoftware's servers fed, are fed by the mod from other Prepare to
+Co-op games (below).
+
+### Arxan
+
+Remastered's executable is wrapped by Arxan: parts of its code are encrypted and run through stubs, and guard routines
+check its code and put patched bytes back. With the co-op on, the DLL runs dearxan 0.5.8 (by tremwil; its pinned
+release library, SHA-256 checked, linked in) from its DllMain, after step 1 above. dearxan calls back at the game's
+entry point, before its C runtime and `WinMain`, with Arxan neutered, and the co-op's hooks go in there, step 2 first.
+If dearxan finds no Arxan, the executable is not the 1.03.1 Steam build the co-op is made for, and the co-op stays off.
+The addresses the co-op uses were found in the unwrapped image, code Arxan had moved behind stubs included; mid-function
+hooks use SafetyHook with Zydis. The plain FPS Unlock never neuters Arxan: it works around it as on its own.
+
+### Sessions
+
+On Prepare to Die Edition the game's own session traffic goes over the game's own Steam channels. Remastered's sessions
+are brokered by FromSoftware's servers, and their frames may be encrypted with keys those servers give. With the
+cut-off, every game frame of a session travels in the mod's own channel, between Remastered games too: the game's
+low-level send and receive poll are taken at its `ISteamNetworking` interface (the vtable copy it calls), and each
+frame goes reliable or unreliable as the game asked. A session that never logged in sets no keys, so its frames are
+plain (the log says so once per session). The game's own session parsers therefore see only players the mod let in, so
+the 2022 remote code execution cannot be reached from outside a session (and Remastered's game bounds that copy itself).
+
+The join is Prepare to Die Edition's, with Remastered's invitation: the host's game-lobby Steam id, the join type and
+flag, in place of Prepare to Die Edition's serialised search result. A joiner's game frames wait until the host's game
+has made it a member. Lobbies carry `ptdesc_edition` (`ptde` or `dsr`).
+
+- **Players.** Remastered's game holds six players (Prepare to Die Edition's four). `MaxPlayers` keeps the same range
+  (2 to 64) and default (8): the party list is widened to 72 entries, and the HUD's per-piece rectangles grow with the
+  floating bars.
+- **Movement.** Remastered already sends its players' gait in its own packets, so the mod does not send it again; the
+  two fixes Prepare to Die Edition's gait got in 2026-11 are applied to Remastered's own. `NetworkTickRate` is
+  Prepare to Die Edition's `netrate.cpp` at the Remastered twins of its sites (Remastered counts 60 FPS frames where
+  Prepare to Die Edition counts 30); the player update's reload is the one patch it shares with the Remastered FPS
+  Unlock's ghost fix, and, as on Prepare to Die Edition, the FPS Unlock writes it (`netsample.h`).
+- **Bosses.** Remastered's own co-op boss buff (`ApplyMultiDoping`) does nothing, as the mod's own scaling replaces it.
+  Remastered added "IF Multiplayer Count" conditions to some events; they are answered with a count of 1, so each takes
+  the branch of Prepare to Die Edition's version of that event.
+- **Covenants.** Remastered's common event 911 gives each covenant's item on one of nine flags its talk scripts set on
+  joining. Those nine are kept per player, as talk flags, so one player's covenant does not hand every other player its
+  item.
+- **The Indictment** names up to six invaders (Remastered's dialog has six lines, Prepare to Die Edition's three).
+- **Shared drops.** A Remastered drop record has 12 bytes Prepare to Die Edition's lacks (its source, its dropper, a
+  weapon tier); the mod's copy of another player's drop gets our own game's values there, as vagrants do. Only the
+  game's pickup record reads them, and with no login it is never sent anywhere.
+
+### Online extras
+
+Remastered's network databases are fed by FromSoftware's servers, which the cut-off stops, so the mod feeds them from
+other Prepare to Co-op games: messages, bloodstains, ghosts, vagrants, the bells, miracle resonance, curse statues and
+the Gravelord Servants' invitations travel as the mod's own messages (`NetExtra`) between the games of a session and
+between linked hosts. While a Remastered game hosts (its world open), its own lobby search picks, every 60 s, up to
+three other Prepare to Co-op hosts to link with (protocol 10 lobbies of either edition, the same version), and
+publishes them as `ptdesc_links`. A link is mutual: the games it picked, and up to eight whose lobbies name it, are let
+in, and they send each other only `NetExtra`. Alone with its world closed, a Remastered game gets no extras.
+
+A Prepare to Die Edition host links with Remastered hosts only, and sends `NetExtra` only to Remastered games: between
+Prepare to Die Edition games the extras stay on the game's own network, byte for byte as in 2.8.0 (copies there could
+not be told from the game's own deliveries, so bells would toll twice and vagrants be copied instead of handed on).
+Every game of either edition gets the extras of both.
+
+### Title screen and art
+
+Remastered's logo is the texture `Title` (2048 x 512, BC3), with REMASTERED under DARK SOULS. The mod swaps
+PREPARE TO CO-OP EDITION in for REMASTERED, lettered from Prepare to Die Edition's edition lines and evenly spaced, as
+block patches applied as the game creates the texture (its Direct3D 11 `CreateTexture2D`). The opening movie,
+`frpg_title.bik`, is the game's own: no movie file is made. The game decodes it into Y, Cr and Cb planes and uploads
+them, and the mod paints the edition line into each decoded Y plane before the upload, with REMASTERED's own fade,
+scale and drift for that frame (fitted by `tools/title_movie_dsr.py`), so the movie ends on the logo. The Death Knell
+and Vigil Soapstone icons and the YOUR TEAM DIED band are made the same way, at twice Prepare to Die Edition's size, from
+Remastered's own atlases.
+
+### Closing the game
+
+Remastered's game shuts the Steam API down after its loop, and Steam then unloads its DLLs while the process still runs
+its exit. The co-op's threads that call Steam (its network thread, and SteamPauseGuard's canary and queue) are stopped
+first: the game's `SteamAPI_Shutdown` import is hooked, and the original is called once they have ended (up to 2 s
+for each).
+The game's own crash as it closes, a use of its physics' freed constraint filter, is the FPS Unlock's `FixExitCrash`.
+
+### Cross-play
+
+Prepare to Die Edition and Remastered players of 2.9.0 join each other's sessions, with either edition hosting.
+
+- **Protocol.** A Prepare to Die Edition game keeps protocol 9 toward Prepare to Die Edition players, so 1.5.0 to
+  2.8.0 still play with it, and speaks protocol 10 only with Remastered players. A host's lobby carries
+  `ptdesc_xproto` (the protocol it speaks with the other edition) and, from a Remastered host, `ptdesc_xplay` (the
+  version of its translation tables, which a joiner echoes); a hello says which game the sender runs.
+- **Membership.** Membership never crosses between the games: each build makes the members that come from the other
+  game itself, at its own session layer. The Remastered build makes synthetic members for Prepare to Die Edition
+  players; the Prepare to Die Edition build makes a Remastered player a member through the game's own accept
+  (`0x72B6E0`), and a Prepare to Die Edition guest joins a Remastered host through its own game's join, fed the
+  lobby entry it waits for (`LobbyEnter_t`) by the mod.
+- **Game frames.** They cross in the mod's channel in Prepare to Die Edition's layout. Every conversion of layouts,
+  handles and animations is done by the Remastered build (`coop/crossplay.cpp`, with tables generated from both games'
+  data): each packet type passes, is converted, has its handles remapped, or is dropped. Hits on another player are
+  converted. Types 13, 32 and 36 have no reader or no sender in Remastered and are dropped both ways, and so is
+  every Remastered type above Prepare to Die Edition's highest (59) but those converted (76, a SpEffect on the
+  sender's own player, becomes 34) or answered for the Prepare to Die Edition player (68, 75). Fields only Remastered
+  has get the values Remastered's own game writes, never blind zeros, with one exception: a Prepare to Die Edition
+  player's item drop carries no dropper, so Remastered's weapon-tier pickup rule never blocks it.
+- **Event syncs** (type 47). Of the 62 events the two games run differently, 31 differ only by instructions
+  Remastered inserted (its Multiplayer Count condition, extra flag tests) and are mapped through generated tables;
+  the other 31 (each map's events 0 and 50, 11005033 and 11005391 in the Depths, 11015103 in the Undead Burg,
+  11315398 in the Tomb of the Giants, 11515381 in Anor Londo, the Kiln's event 21, and 21 of the Battle of Stoicism
+  arena's events in `m12_01`, 11210100 to 11210890) are dropped between the
+  editions, as are the syncs of events only one game has. Each game then runs those events by itself, and the mod's
+  own flag and event-end sharing still carries their outcome.
+- **Remaps.** The two games' maps list their enemies in the same order, except the Catacombs (`m13_00`: one more
+  character at place 4) and the Artorias of the Abyss areas (`m12_01`: six more at place 8); objects differ in
+  `m10_01`, `m12_01`, `m13_00` and `m16_00`, collisions in `m10_01`, `m10_02`, `m12_01` and `m14_01`. Enemy net handles (the game's
+  packets 3, 4, 19, 33, 39 and 50, and the mod's own messages that name enemies, places or floors) are remapped by
+  themselves, and what names a part only Remastered has is dropped toward Prepare to Die Edition. The game's packets
+  20/21 (which game moves which enemy), 48/49 (NPC summons) and 53 are dropped between the editions while `m12_01` or
+  `m13_00` is in use in the Remastered game.
+- **Remastered-only content** (its changed Battle of Stoicism arena, the Character Fade Out events) is not part of
+  mixed sessions: the arena's events run in each game by itself, as above, and its matches need FromSoftware's
+  servers in any case.
+- **`CrossPlay = false`.** A Prepare to Die Edition host publishes no `ptdesc_xproto` and answers a protocol 10 hello
+  that its version is not taken; its guests never join a Remastered lobby. A Remastered game's searches skip Prepare
+  to Die Edition lobbies, and Prepare to Die Edition joiners are refused.
+
 ## Differences from the Remastered mod
 
 - **Eight players, not six:** PTDE's engine keeps three remote players in a world; 1.4.0 widens it to seven
-  (`MaxPlayers`, docs/MORE-PLAYERS.md).
+  (`MaxPlayers`, docs/MORE-PLAYERS.md). On Remastered (2.9.0) the game's own six are widened the same way.
 - **Party HP across areas** (ds1sc shows the HP of players in other areas) is not implemented yet.
 - **Invasion rewards:** the Remastered mod's covenant reward for a winning invader is not reproduced; the side that
   wins an invasion gets Humanity instead (`InvasionRewards`).

@@ -8611,10 +8611,14 @@ void pump_game_frames() {
     }
     if (g_role != Role::Guest) g_joined.clear();
     // Who may be a member of our game's session: the host's admitted players; a guest's host and the fellow guests
-    // whose games joined (g_joined).
+    // whose games joined (g_joined) and whose game we know (their Info, note_fellow_game). Until a fellow's Info came,
+    // game_of says Remastered: under a PTDE host a PTDE fellow was then made a member at once, and our game's first
+    // frames for it (its connect among them) went untranslated, which its game drops. The host's word that it
+    // arrived can come before that Info (xplay21b, seen from the PTDE side).
     std::map<uint64_t, uint8_t> members;
     for (const auto& [id, game] : next) {
-        if (g_role != Role::Guest || id == g_host || g_joined.count(id)) members.emplace(id, game);
+        const bool fellow_known = g_joined.count(id) && g_peer_game.count(id);
+        if (g_role != Role::Guest || id == g_host || fellow_known) members.emplace(id, game);
     }
     std::vector<PtdeFrameOut> out;
     std::vector<ControlOut> control;
@@ -8740,6 +8744,12 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             GameFrameMsg m{};
             uint8_t game = 0;
             if (!as(&m) || !m.size || m.size > kGameFrameMax || size < sizeof(m) + m.size) return;
+            if (g_role == Role::Guest && from != g_host && m.game == kGamePtde && !g_peer_game.count(from) &&
+                in_route(from)) {
+                // A fellow guest's frame before its Info said which game it runs (the host's word that it arrived can
+                // come first, xplay21b): the frame says so, as a PTDE guest takes its host's.
+                note_fellow_game(from, m.game);
+            }
             if (!game_frame_peer(from, &game) || game != m.game) {
                 static int lines = 0;
                 if (++lines <= 20) {

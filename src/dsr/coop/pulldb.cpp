@@ -107,6 +107,35 @@ constexpr uintptr_t kParamListTotal = 0x50;                                     
 
 constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
 
+// The soapstone's write, traced in the log (xplay21f: a message written did not register after d6b6be8). The kneel's
+// event (0x14035CD50, Arxan-split) calls 0x797900 only for the player (vt+0x150), with a text chosen (MenuMan
+// [0x1C88D98] +0x8B4 its template, +0x8B8 its word; 0x71C370) and a place found ([0x1C74E08] +0xBF0, 0x2CA670; the
+// place +0xBE0, 0x2CA650). The place is set each frame (0x24F6B0 -> 0x2CA610, at 0x250B8B) while the player's floor
+// lets multiplayer items be used (chr+0x2A8 bit 5, items.cpp) and the menus allow it, and cleared at 0x250E72. Past
+// the three connection tests nothing refuses: 0x7979A0 keeps the request (0x797BC0, which fails only on memory) in
+// the own list (+0x50 its count) whatever becomes of its item.
+constexpr uintptr_t kMenuManVar = 0x1C88D98;
+constexpr uintptr_t kMenuTemplate = 0x8B4, kMenuWord = 0x8B8;
+constexpr uintptr_t kPlaceVar = 0x1C74E08;
+constexpr uintptr_t kPlaceFound = 0xBF0;
+constexpr uintptr_t kChrMultiFlags = 0x2A8;
+constexpr uint8_t kChrMultiOk = 0x20;  // bit 5
+constexpr uintptr_t kMsgOwnCount = 0x50;
+
+// Remastered's Arxan puts back patches in the functions it checks, some 20 s after a load (DS1 FPS Unlock's patch
+// watch, 2026-12-01: 3 of its 131). Each site written here is read back every frame: when the game's own bytes are
+// back, that is logged and ours are written again.
+struct Watched {
+    uintptr_t rva;
+    const char* what;
+    size_t n;
+    uint8_t ours[24];
+    uint8_t orig[24];
+    int put_back;
+};
+std::vector<Watched> g_watched;
+double g_written_at = 0;
+
 using RegisterFn = uintptr_t* (*)(uintptr_t item, uintptr_t* job);
 using MessageAddFn = void (*)(uintptr_t db, const uint8_t* record, uintptr_t, uintptr_t);
 
@@ -242,6 +271,75 @@ int deliver(uintptr_t db) {
     return added;
 }
 
+// After a site is written (patch or detour): its bytes now are ours, `orig` the game's.
+void watch(uintptr_t rva, const char* what, const uint8_t* orig, size_t n) {
+    Watched w{};
+    w.rva = rva;
+    w.what = what;
+    w.n = (std::min)(n, sizeof(w.ours));
+    if (!read(va(rva), w.ours, w.n)) return;
+    std::memcpy(w.orig, orig, w.n);
+    g_watched.push_back(w);
+}
+
+// Every frame: a site whose game bytes are back is logged and written again.
+void watch_patches() {
+    for (Watched& w : g_watched) {
+        uint8_t cur[sizeof(w.ours)];
+        if (!read(va(w.rva), cur, w.n) || std::memcmp(cur, w.ours, w.n) == 0) continue;
+        const bool game = std::memcmp(cur, w.orig, w.n) == 0;
+        ++w.put_back;
+        if (w.put_back <= 5 || w.put_back % 100 == 0) {
+            LOG_INFO("[coop] Online extras: %s (0x%llX) was put back to %s %.0f s after it was written (%d time(s))%s",
+                     w.what, static_cast<unsigned long long>(w.rva), game ? "the game's own bytes" : "other bytes",
+                     now() - g_written_at, w.put_back, game ? "; written again" : "; left alone");
+        }
+        if (game) patch(w.rva, nullptr, w.ours, w.n);
+    }
+}
+
+bool watched_intact(uintptr_t rva) {
+    for (const Watched& w : g_watched) {
+        uint8_t cur[sizeof(w.ours)];
+        if (w.rva == rva) return read(va(w.rva), cur, w.n) && std::memcmp(cur, w.ours, w.n) == 0;
+    }
+    return false;
+}
+
+// The write's inputs, logged when one changes (at most 80 lines; the place flag's own changes at most every 10 s).
+void trace_write() {
+    static int lines = 0;
+    static uint32_t last_text = ~0u;
+    static uint64_t last_own = ~0ull;
+    static uint8_t last_found = 0xFF;
+    static double found_logged = -1e9;
+    if (lines >= 80) return;
+    uintptr_t menu = 0, place = 0;
+    uint16_t text = 0, word = 0;
+    uint8_t found = 0, flags = 0;
+    uint64_t own = 0;
+    if (!read_ptr(va(kMenuManVar), &menu) || !menu || !read(menu + kMenuTemplate, &text) ||
+        !read(menu + kMenuWord, &word)) {
+        return;
+    }
+    if (read_ptr(va(kPlaceVar), &place) && place) read8(place + kPlaceFound, &found);
+    const uintptr_t me = game::player();
+    if (me) read8(me + kChrMultiFlags, &flags);
+    if (const uintptr_t db = message_db()) read(db + kMsgOwnCount, &own);
+    const uint32_t both = static_cast<uint32_t>(text) << 16 | word;
+    const bool changed = both != last_text || own != last_own;
+    if (!changed && (found == last_found || now() - found_logged < 10.0)) return;
+    if (found != last_found) found_logged = now();
+    last_text = both;
+    last_own = own;
+    last_found = found;
+    ++lines;
+    LOG_INFO("[coop] Online extras: message write: text %u word %u, place found %u (our floor lets multiplayer "
+             "items be used: %s), action %d, our own messages %llu, the write's connection tests %s", text, word,
+             found, flags & kChrMultiOk ? "yes" : "no", me ? game::chr_action(me) : -1,
+             static_cast<unsigned long long>(own), watched_intact(kMessageGate) ? "jumped past" : "in place");
+}
+
 // The game's connection state, once and at each change (the tests the patches above jump past; for the logs).
 void log_net_state() {
     uintptr_t dbs = 0;
@@ -286,6 +384,12 @@ bool install() {
         LOG_INFO("[coop] Online extras: messages are written here too; ours go to the Prepare to Co-op games we are "
                  "linked with, and theirs come into our game's list at its own interval and counts");
     }
+    g_written_at = now();
+    watch(kMessageGate, "the message write's connection tests", kMessageGateHead, sizeof(kMessageGateHead));
+    watch(kMessageLoadPlace, "the message placement's connection tests", kMessageLoadPlaceHead,
+          sizeof(kMessageLoadPlaceHead));
+    watch(kMessageRegister, "the message register request's detour", kMessageRegisterCode,
+          sizeof(kMessageRegisterCode));
     return ok;
 }
 
@@ -300,7 +404,15 @@ std::vector<std::vector<uint8_t>> own_messages() {
         uint8_t r[kRequestRead];
         if (!read(req, r, sizeof(r))) return;
         // Written here (offline: no author) or by this player's game online before.
-        if (std::memcmp(r, zero, 16) != 0 && std::memcmp(r, mine, 16) != 0) return;
+        static std::set<uint64_t> told;
+        uint64_t rid = 0;
+        std::memcpy(&rid, r + 0x10, sizeof(rid));
+        if (std::memcmp(r, zero, 16) != 0 && std::memcmp(r, mine, 16) != 0) {
+            if (told.size() < 64 && told.insert(rid).second) {
+                LOG_INFO("[coop] Online extras: a message in our game's own list has another author; not sent");
+            }
+            return;
+        }
         std::vector<uint8_t> m(kMessageSize);
         std::memcpy(m.data(), mine, 16);
         std::memcpy(m.data() + pullitems::kIdAt, r + 0x10, 8);
@@ -308,7 +420,21 @@ std::vector<std::vector<uint8_t>> own_messages() {
         std::memcpy(m.data() + pullitems::kPosAt, r + 0x20, 12);
         std::memcpy(m.data() + pullitems::kAngleAt, r + 0x2C, 4);
         std::memcpy(m.data() + pullitems::kTemplateAt, r + 0x30, 8);  // template, word, ratings
-        if (pullitems::message_ok(m.data(), m.size(), me)) out.push_back(std::move(m));
+        if (pullitems::message_ok(m.data(), m.size(), me)) {
+            out.push_back(std::move(m));
+        } else if (told.size() < 64 && told.insert(rid).second) {
+            uint32_t map = 0;
+            uint16_t text = 0, word = 0;
+            float pos[3] = {}, angle = 0;
+            std::memcpy(&map, r + 0x18, 4);
+            std::memcpy(pos, r + 0x20, 12);
+            std::memcpy(&angle, r + 0x2C, 4);
+            std::memcpy(&text, r + 0x30, 2);
+            std::memcpy(&word, r + 0x32, 2);
+            LOG_INFO("[coop] Online extras: a message in our game's own list fails our check, not sent: id %016llx, "
+                     "map %08X, at (%.1f, %.1f, %.1f) facing %.2f, text %u word %u",
+                     static_cast<unsigned long long>(rid), map, pos[0], pos[1], pos[2], angle, text, word);
+        }
     });
     return out;
 }
@@ -339,6 +465,8 @@ void tick() {
     static double next = 0;
     if (!g_installed || !game::in_game()) return;
     log_net_state();
+    watch_patches();
+    trace_write();
     if (now() < next || game::loading() || game::loading_screen()) return;
     const uintptr_t db = message_db();
     if (!db) return;

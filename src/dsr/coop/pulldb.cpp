@@ -4,8 +4,12 @@
 // Remastered: the pull databases (pulldb.h). PTDE's games pass messages to each other as node packets (slot 1
 // 0xBDDF30, kind 0); Remastered's FrpgNetBloodMessageDb (FrpgNetManImp [0x1C8A9A0] + 0xB58; PTDE [0x137E204] + 0xB40)
 // sent its own to FromSoftware's server and asked the server for others' (online-extras-design.md section 3):
-//  * Writing one: the soapstone's write (the kneel's event: player, a text chosen [0x1C88D98]+0x8B4, a place found
-//    [0x1C74E08]+0xBF0, then 0x797900; PTDE 0xE50930 -> 0xBDE240) refuses while FrpgNetManImp +8 (online) is clear,
+//  * Writing one: the message menu's YES (0x6892A0) sets its write request (MenuMan [0x1C88D98] +0x2D4 = 1, menu
+//    request 0xA9), and the menu's event condition (FrpgEventConditionBloodMenu, 0x4C8770) then calls the write for
+//    the player (0x35CD50: a text chosen, MenuMan +0x8B4, a place found, [0x1C74E08]+0xBF0; then 0x797900; PTDE
+//    0xE50930 -> 0xBDE240). The game adds that condition when the menu opens (0x688710 -> 0x486C00 -> 0x49AB30,
+//    its timeout 300 s) only while it is online (GameMan +0xB7D, 0x2CB0E0, cutoff.cpp): offline nothing ever called
+//    the write (xplay21f), so that test is NOPed. The write refuses while FrpgNetManImp +8 (online) is clear,
 //    which it always is here (D64: the game runs offline, cutoff.cpp), and while +0x9EB or +0x9E9 is 1: the marks
 //    0x77C1B0 sets once a connection the game had is lost (PTDE +0x9DF, +0x9DD). All three are the connection, which
 //    is Prepare to Co-op's here, so the gate jumps past them (c587362 skipped only the first, and the write still
@@ -98,6 +102,13 @@ static const uint8_t kMessageGateCode[24] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x54,
                                              0x01, 0x74, 0x4B, 0x80, 0xB9, 0xE9, 0x09, 0x00, 0x00, 0x01, 0x74, 0x42};
 static const uint8_t kMessageGateHead[2] = {0x80, 0x79};
 static const uint8_t kMessageGateJmp[2] = {0xEB, 0x16};
+// The message menu's write condition, added when the menu opens (rbx = the event manager [0x1C7B1B0]): call 0x2CB0E0
+// (online) ; test al, al ; jz 0x486C40 (no condition). The jz becomes two NOPs: the condition is added offline too.
+constexpr uintptr_t kMessageFlow = 0x486C09;
+static const uint8_t kMessageFlowCode[9] = {0xE8, 0xD2, 0x44, 0xE4, 0xFF, 0x84, 0xC0, 0x74, 0x2E};
+constexpr uintptr_t kMessageFlowTest = 0x486C10;  // the jz
+static const uint8_t kMessageFlowHead[2] = {0x74, 0x2E};
+static const uint8_t kMessageFlowNops[2] = {0x90, 0x90};
 // The map-load placement's (r14 = FrpgNetManImp): cmp byte [r14+8], 0 ; jz 0x79956C (our own only) ; cmp byte
 // [r14+9EBh], 1 ; jz 0x79956C ; cmp byte [r14+9E9h], 1 ; jnz 0x799575 (all). The first becomes jmp 0x799575.
 constexpr uintptr_t kMessageLoadPlace = 0x799551;
@@ -156,17 +167,18 @@ constexpr uintptr_t kStainAdd = 0x79ECD0;         // (db, item) -> the item if i
 constexpr uintptr_t kGameAlloc = 0xCC3E10;        // (size, alignment, heap), as at 0x79F2DD
 constexpr uintptr_t kGameHeapVar = 0x1B68F70;
 
-// The soapstone's write, traced in the log (xplay21f: a message written did not register after d6b6be8). The kneel's
-// event (0x14035CD50, Arxan-split) calls 0x797900 only for the player (vt+0x150), with a text chosen (MenuMan
-// [0x1C88D98] +0x8B4 its template, +0x8B8 its word; 0x71C370) and a place found ([0x1C74E08] +0xBF0, 0x2CA670; the
-// place +0xBE0, 0x2CA650). The place is set each frame (0x24F6B0 -> 0x2CA610, at 0x250B8B) while the player's floor
-// lets multiplayer items be used (chr+0x2A8 bit 5, items.cpp) and the menus allow it, and cleared at 0x250E72. Past
-// the three connection tests nothing refuses: 0x7979A0 keeps the request (0x797BC0, which fails only on memory) in
-// the own list (+0x50 its count) whatever becomes of its item.
+// The soapstone's write, traced in the log (xplay21f: a message written did not register after d6b6be8). The menu's
+// condition (0x4C8770) takes the write request (MenuMan +0x2D4 == 1; cleared once taken) unless [0x1C74E08] +0xB3C is
+// set, and its write (0x14035CD50, Arxan-split) calls 0x797900 only for the player (vt+0x150), with a text chosen
+// (MenuMan [0x1C88D98] +0x8B4 its template, +0x8B8 its word; 0x71C370) and a place found ([0x1C74E08] +0xBF0,
+// 0x2CA670; the place +0xBE0, 0x2CA650). The place is set each frame (0x24F6B0 -> 0x2CA610, at 0x250B8B) while the
+// player's floor lets multiplayer items be used (chr+0x2A8 bit 5, items.cpp) and the menus allow it, and cleared at
+// 0x250E72. Past the three connection tests nothing refuses: 0x7979A0 keeps the request (0x797BC0, which fails only
+// on memory) in the own list (+0x50 its count) whatever becomes of its item.
 constexpr uintptr_t kMenuManVar = 0x1C88D98;
-constexpr uintptr_t kMenuTemplate = 0x8B4, kMenuWord = 0x8B8;
+constexpr uintptr_t kMenuTemplate = 0x8B4, kMenuWord = 0x8B8, kMenuWriteRequest = 0x2D4;
 constexpr uintptr_t kPlaceVar = 0x1C74E08;
-constexpr uintptr_t kPlaceFound = 0xBF0;
+constexpr uintptr_t kPlaceFound = 0xBF0, kPlaceNoWrite = 0xB3C;
 constexpr uintptr_t kChrMultiFlags = 0x2A8;
 constexpr uint8_t kChrMultiOk = 0x20;  // bit 5
 constexpr uintptr_t kMsgOwnCount = 0x50;
@@ -467,32 +479,40 @@ void trace_write() {
     static uint32_t last_text = ~0u;
     static uint64_t last_own = ~0ull;
     static uint8_t last_found = 0xFF;
+    static int32_t last_request = -1;
     static double found_logged = -1e9;
     if (lines >= 80) return;
     uintptr_t menu = 0, place = 0;
     uint16_t text = 0, word = 0;
-    uint8_t found = 0, flags = 0;
+    uint8_t found = 0, flags = 0, no_write = 0;
+    int32_t request = 0;
     uint64_t own = 0;
     if (!read_ptr(va(kMenuManVar), &menu) || !menu || !read(menu + kMenuTemplate, &text) ||
-        !read(menu + kMenuWord, &word)) {
+        !read(menu + kMenuWord, &word) || !read(menu + kMenuWriteRequest, &request)) {
         return;
     }
-    if (read_ptr(va(kPlaceVar), &place) && place) read8(place + kPlaceFound, &found);
+    if (read_ptr(va(kPlaceVar), &place) && place) {
+        read8(place + kPlaceFound, &found);
+        read8(place + kPlaceNoWrite, &no_write);
+    }
     const uintptr_t me = game::player();
     if (me) read8(me + kChrMultiFlags, &flags);
     if (const uintptr_t db = message_db()) read(db + kMsgOwnCount, &own);
     const uint32_t both = static_cast<uint32_t>(text) << 16 | word;
-    const bool changed = both != last_text || own != last_own;
+    const bool changed = both != last_text || own != last_own || request != last_request;
     if (!changed && (found == last_found || now() - found_logged < 10.0)) return;
     if (found != last_found) found_logged = now();
     last_text = both;
     last_own = own;
     last_found = found;
+    last_request = request;
     ++lines;
-    LOG_INFO("[coop] Online extras: message write: text %u word %u, place found %u (our floor lets multiplayer "
-             "items be used: %s), action %d, our own messages %llu, the write's connection tests %s", text, word,
-             found, flags & kChrMultiOk ? "yes" : "no", me ? game::chr_action(me) : -1,
-             static_cast<unsigned long long>(own), watched_intact(kMessageGate) ? "jumped past" : "in place");
+    LOG_INFO("[coop] Online extras: message write: text %u word %u, write request %d (+0xB3C %u), place found %u "
+             "(our floor lets multiplayer items be used: %s), action %d, our own messages %llu, the menu's online "
+             "test %s, the write's connection tests %s", text, word, request, no_write, found,
+             flags & kChrMultiOk ? "yes" : "no", me ? game::chr_action(me) : -1, static_cast<unsigned long long>(own),
+             watched_intact(kMessageFlowTest) ? "passed" : "in place",
+             watched_intact(kMessageGate) ? "jumped past" : "in place");
 }
 
 // The game's connection state, once and at each change (the tests the patches above jump past; for the logs).
@@ -521,6 +541,12 @@ bool install() {
     if (!ok) {
         LOG_ERROR("[coop] Online extras: the game's message write (0x%llX) does not match this build (%s); messages "
                   "cannot be written here", static_cast<unsigned long long>(kMessageGate), last_error());
+    }
+    if (!bytes_match(kMessageFlow, kMessageFlowCode, sizeof(kMessageFlowCode)) ||
+        !patch(kMessageFlowTest, kMessageFlowHead, kMessageFlowNops, sizeof(kMessageFlowNops))) {
+        LOG_ERROR("[coop] Online extras: the message menu's write condition (0x%llX) does not match this build (%s); "
+                  "messages cannot be written here", static_cast<unsigned long long>(kMessageFlow), last_error());
+        ok = false;
     }
     if (!bytes_match(kMessageLoadPlace, kMessageLoadPlaceCode, sizeof(kMessageLoadPlaceCode)) ||
         !patch(kMessageLoadPlace, kMessageLoadPlaceHead, kMessageLoadPlaceJmp, sizeof(kMessageLoadPlaceJmp))) {
@@ -570,6 +596,7 @@ bool install() {
     }
     g_written_at = now();
     watch(kMessageGate, "the message write's connection tests", kMessageGateHead, sizeof(kMessageGateHead));
+    watch(kMessageFlowTest, "the message menu's online test", kMessageFlowHead, sizeof(kMessageFlowHead));
     watch(kMessageLoadPlace, "the message placement's connection tests", kMessageLoadPlaceHead,
           sizeof(kMessageLoadPlaceHead));
     watch(kMessageRegister, "the message register request's detour", kMessageRegisterCode,

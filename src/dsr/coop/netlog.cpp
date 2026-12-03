@@ -15,8 +15,8 @@
 //   left out: every item comes over Prepare to Co-op's own channel from a Prepare to Co-op game, and the Remastered
 //   game makes no node search of its own (steam.cpp). The Gravelord guard keeps its rule for the curse's end.
 // - Messages, bloodstains, ghosts, curse statues and the Gravelord invitations are pull databases on Remastered
-//   (online-extras-design.md section 3). Messages and bloodstains are carried (pulldb.cpp): ours are logged as sent,
-//   the linked games' as they arrive. Ghosts, curse statues and the Gravelord invitations are not carried yet: their
+//   (online-extras-design.md section 3). Messages, bloodstains and ghosts are carried (pulldb.cpp): ours are logged
+//   as sent, the linked games' as they arrive. Curse statues and the Gravelord invitations are not carried yet: their
 //   lines come once the carrier hands them over.
 #include "netlog.h"
 

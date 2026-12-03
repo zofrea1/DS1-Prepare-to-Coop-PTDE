@@ -24,6 +24,18 @@
 //    sender makes, checked whole first (add_stain).
 //  * To a Remastered game our own goes with its replay inflated by the game's own inflate (0xBD9720: eax the item,
 //    the 0x400-byte buffer on the stack, ret 4) and stored (pullitems::make_stain), as every carried replay is.
+// FrpgNetWanderingGhostDb ([0x137E204] + 0xB3C, ctor 0xBE10B0; Remastered +0xB50):
+//  * Our own: the ghost manager's update (0xDAFA20) hands a replay of our last seconds (the recorder's, 0xE44D30, the
+//    look 0xBFC530) to 0xBE0EE0 (through 0xBE0FD0), which makes the item (author FrpgNetManImp +0xA00, the seconds it
+//    lasts and its plays from the database's +0x2C and +0x30: 40.0 and 8), compresses the replay (0xBE0030), marks it
+//    taken (+0x3E) and adds it (0xBE0C50). The item's list (+0x24) keeps ours with the others'; ours are those taken
+//    whose author is our Steam id (a played one is taken too).
+//  * A linked game's: slot 1 (0xBE1080, as the stain's) takes kind 1 and hands the packet to 0xBE0FF0 (nothing while
+//    the database's +0x39 is set): the item from the data (0xBDFDD0, pullitems.h), its add (0xBE0C50: the place
+//    range, at most the database's seconds, the same author and id merged: plays added, the fewer seconds kept).
+//    Played (the update: 0xBE05E0 picks an untaken one), it is inflated into 0x400 bytes (0xBDFC30, as the stain's
+//    inflate) and read by 0xDB59C0 as a bloodstain's replay is, so a Remastered game's is checked whole first
+//    (add_ghost).
 #include "pulldb.h"
 
 #include "hook.h"
@@ -33,6 +45,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace coop::pulldb {
@@ -51,6 +65,16 @@ constexpr uint32_t kStainReceive = 0x00BDB540;    // slot 1
 // +0x04), +0x30 the replay's size, +0x34 its compressed size, +0x38 the compressed replay.
 constexpr uint32_t kStainItemHead = 0x04, kStainItemRaw = 0x30, kStainItemSize = 0x34, kStainItemData = 0x38;
 uint32_t g_stain_inflate = 0x00BD9720;  // eax = the item, push the 0x400-byte buffer; ret 4 (0xBDA190's call)
+constexpr uint32_t kGhostDbOffset = 0xB3C;        // FrpgNetWanderingGhostDb (0xBE0FD0 reads it); Remastered 0xB50
+constexpr uint32_t kGhostItemsHead = 0x24;        // its items' list: its head node (node +8 the item)
+constexpr uint32_t kGhostReceive = 0x00BE1080;    // slot 1: kind 1 -> 0xBE0FF0 (refused while the db's +0x39 is set)
+// An item (FrpgNetWanderingGhostDbItem, 0x44 bytes, made from the node packet by 0xBDFDD0): +0x04 author (16), +0x14
+// id, +0x1C map, +0x20 place (the packet's 0x28 bytes from +0x04), +0x2C the replay's size, +0x30 its compressed
+// size, +0x34 the compressed replay, +0x38 the seconds left (float), +0x3C the plays left (u8), +0x3E taken (ours,
+// made by 0xBE0EE0, or played, 0xBE05E0).
+constexpr uint32_t kGhostItemHead = 0x04, kGhostItemRaw = 0x2C, kGhostItemSize = 0x30, kGhostItemData = 0x34,
+                   kGhostItemSeconds = 0x38, kGhostItemPlays = 0x3C, kGhostItemTaken = 0x3E;
+uint32_t g_ghost_inflate = 0x00BDFC30;  // eax = the item, push the 0x400-byte buffer; ret 4 (0xBE05E0's call)
 constexpr uint32_t kPacketVtable = 0x011D6FE0;    // FrpgNetDbPacket
 
 struct Packet {
@@ -71,6 +95,11 @@ uint32_t message_db() {
 uint32_t stain_db() {
     uint32_t nm = 0, db = 0;
     return read32(kNetManVar, &nm) && nm && read32(nm + kStainDbOffset, &db) ? db : 0;
+}
+
+uint32_t ghost_db() {
+    uint32_t nm = 0, db = 0;
+    return read32(kNetManVar, &nm) && nm && read32(nm + kGhostDbOffset, &db) ? db : 0;
 }
 
 bool read_bytes(uint32_t addr, uint8_t* out, size_t n) {
@@ -95,6 +124,25 @@ __declspec(naked) void __stdcall inflate_item(uint32_t /*item*/, uint8_t* /*out*
 bool inflate_stain(uint32_t item, uint8_t* out) {
     __try {
         inflate_item(item, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// The game's inflate of a wandering ghost's replay (`out`: 0x400 bytes), as inflate_item.
+__declspec(naked) void __stdcall inflate_ghost_item(uint32_t /*item*/, uint8_t* /*out*/) {
+    __asm {
+        mov eax, [esp + 4]
+        push dword ptr [esp + 8]
+        call dword ptr [g_ghost_inflate]
+        ret 8
+    }
+}
+
+bool inflate_ghost(uint32_t item, uint8_t* out) {
+    __try {
+        inflate_ghost_item(item, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -176,6 +224,69 @@ std::vector<uint8_t> own_stain() {
     out.resize(pullitems::make_stain(first, replay, raw, out.data()));
     if (pullitems::stain_ok(out.data(), out.size(), me)) last = std::move(out);
     return last;
+}
+
+std::vector<uint8_t> own_ghost() {
+    static uint32_t last_item = 0;
+    static uint64_t last_id = 0;
+    static std::vector<uint8_t> last;
+    const uint32_t db = ghost_db();
+    const uint64_t me = steam::self();
+    uint32_t head = 0, node = 0, item = 0;
+    uint64_t id = 0;
+    if (!db || !me || !read32(db + kGhostItemsHead, &head) || !head || !read32(head, &node)) return {};
+    uint8_t mine[16];
+    pullitems::put_author(mine, me);
+    for (int i = 0; node && node != head && i < 4096; ++i) {  // ours are added last: the last of them is the newest
+        uint32_t it = 0;
+        uint8_t author[16] = {}, taken = 0;
+        uint64_t n = 0;
+        if (read32(node + 8, &it) && it && read_bytes(it + kGhostItemTaken, &taken, 1) && taken &&
+            read_bytes(it + kGhostItemHead, author, sizeof(author)) && std::memcmp(author, mine, 16) == 0 &&
+            read_bytes(it + kGhostItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&n), sizeof(n))) {
+            item = it;
+            id = n;
+        }
+        if (!read32(node, &node)) break;
+    }
+    if (!item) return {};
+    if (item == last_item && id == last_id) return last;  // inflated once
+    last_item = item;
+    last_id = id;
+    last.clear();
+    uint32_t raw = 0, size = 0, data = 0;
+    float seconds = 0;
+    uint8_t plays = 0;
+    uint8_t first[pullitems::kStainRawAt] = {};
+    uint8_t replay[pullitems::kReplayMax] = {};
+    if (!read32(item + kGhostItemRaw, &raw) || !read32(item + kGhostItemSize, &size) ||
+        !read32(item + kGhostItemData, &data) || !data || !size || raw > sizeof(replay) ||
+        !read_bytes(item + kGhostItemHead, first, pullitems::kGhostTimeAt) ||
+        !read_bytes(item + kGhostItemSeconds, reinterpret_cast<uint8_t*>(&seconds), sizeof(seconds)) ||
+        !read_bytes(item + kGhostItemPlays, &plays, 1) || !inflate_ghost(item, replay) ||
+        !pullitems::replay_frames(true, replay, raw)) {
+        return last;
+    }
+    const float s = std::isfinite(seconds) ? (std::min)((std::max)(seconds, 1.0f), 255.0f) : 1.0f;
+    first[pullitems::kGhostTimeAt] = static_cast<uint8_t>(s);
+    first[pullitems::kGhostCountAt] = (std::max)(plays, static_cast<uint8_t>(1));
+    std::vector<uint8_t> out(pullitems::kStainHead + raw + 11);
+    out.resize(pullitems::make_stain(first, replay, raw, out.data()));
+    if (pullitems::ghost_ok(out.data(), out.size(), me)) last = std::move(out);
+    return last;
+}
+
+bool add_ghost(const uint8_t* data, size_t size) {
+    const uint32_t db = ghost_db();
+    uint8_t replay[pullitems::kReplayMax];
+    if (!db || !pullitems::stain_replay(data, size, replay)) return false;  // whole, as PTDE's player trusts it
+    std::vector<uint8_t> buf(data, data + size);
+    Packet p{};
+    p.vtable = kPacketVtable;
+    p.kind = pullitems::kGhostKind;
+    p.data = reinterpret_cast<uint32_t>(buf.data());
+    p.size = static_cast<uint32_t>(buf.size());
+    return receive(kGhostReceive, db, &p);
 }
 
 bool add_stain(const uint8_t* data, size_t size) {

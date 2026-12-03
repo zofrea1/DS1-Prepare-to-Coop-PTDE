@@ -7970,6 +7970,9 @@ void log_session_keys() {
 //  * bloodstains: our own (the game's own list holds the last, pulldb::own_stain, read once a second) go as messages
 //    do, with the replay in PTDE's form (pullitems.h); a linked game's, checked whole (pullitems::stain_ok), is kept
 //    for the game's next list (pulldb::stain_received) and passed on.
+//  * wandering ghosts: our newest (the game adds one every 25 s, pulldb::own_ghost) goes as a bloodstain does; a
+//    linked game's, checked whole (pullitems::ghost_ok), goes into the game's list at once (pulldb::ghost_received:
+//    a ghost lasts 40 s) and is passed on.
 constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
 constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
 constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
@@ -8487,6 +8490,42 @@ void carry_stains() {
     }
 }
 
+// Our newest wandering ghost, once a second, as our bloodstain: to every linked game it has not gone to yet. The next
+// one (25 s on) replaces it.
+OwnItem g_own_ghost;
+uint64_t g_own_ghost_id = 0;
+
+void carry_ghosts() {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    const std::vector<uint8_t> g = pulldb::own_ghost();
+    if (g.empty()) return;
+    uint64_t id = 0;
+    std::memcpy(&id, g.data() + pullitems::kIdAt, sizeof(id));
+    if (id != g_own_ghost_id) {
+        g_own_ghost_id = id;
+        g_own_ghost = OwnItem{};
+        g_own_ghost.seq = ++g_extra_seq;
+        netlog::extra(true, kDbWanderingGhost, pullitems::kGhostKind, g.data(), g.size(), 0);
+    }
+    const uint64_t me = steam::self();
+    size_t n = 0;
+    for (uint64_t to : linked_nodes()) {
+        if (!g_own_ghost.sent.insert(to).second) continue;
+        send_extra(to, kDbWanderingGhost, pullitems::kGhostKind, me, kGameRemastered, g_own_ghost.seq, 2, g.data(),
+                   g.size());
+        ++n;
+    }
+    static int lines = 0;
+    if (n && ++lines <= 20) {
+        uint32_t map = 0;
+        std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
+        LOG_INFO("[coop] Online extras: our wandering ghost in m%02u_%02u went to %zu linked game(s) (%zu bytes with "
+                 "its replay)", map >> 24, (map >> 16) & 0xFF, n, g.size());
+    }
+}
+
 bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& bytes) {
     uintptr_t dbs = 0, db = 0;
     if (!read_ptr(va(kNetDbsVar), &dbs) || !dbs || !read_ptr(dbs + db_at, &db) || !db) return false;
@@ -8517,6 +8556,16 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         return;
     }
+    if (m.db == kDbWanderingGhost &&
+        (m.kind != pullitems::kGhostKind || !pullitems::ghost_ok(body, m.size, m.origin))) {
+        static int lines = 0;
+        if (++lines <= 20) {
+            LOG_INFO("[coop] Online extras: a malformed wandering ghost from %s (author %016llx, %u bytes) was dropped",
+                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     static_cast<unsigned>(m.size));
+        }
+        return;
+    }
     if (m.db == kDbBloodStain && (m.kind != pullitems::kStainKind || !pullitems::stain_ok(body, m.size, m.origin))) {
         static int lines = 0;
         if (++lines <= 20) {
@@ -8539,6 +8588,20 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
                         static_cast<uint8_t>(m.hops - 1), from);
+        }
+    } else if (m.db == kDbWanderingGhost) {
+        const bool in = pulldb::ghost_received(body, m.size);
+        static int lines = 0;
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[coop] Online extras: a wandering ghost from %s (%016llx, %s) for m%02u_%02u: %s",
+                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF,
+                     in ? "in our game's list" : "turned down by our game");
+        }
+        if (m.hops > 0) {
+            spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
         }
     } else if (m.db == kDbBloodStain) {
         pulldb::stain_received(body, m.size);
@@ -8731,6 +8794,7 @@ void pump_game_frames() {
     carry_extras();
     carry_messages();
     carry_stains();
+    carry_ghosts();
     pulldb::tick();
     log_session_keys();
 }

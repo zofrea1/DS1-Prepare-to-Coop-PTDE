@@ -1080,6 +1080,60 @@ void test_stains() {
     check(!pullitems::stain_ok(bad_map.data(), bad_map.size(), me), "bloodstain of no map refused");
 }
 
+// A wandering ghost: a bloodstain's layout with two bytes (its seconds and plays) where the facing was.
+void test_ghosts() {
+    const std::vector<uint8_t> p = ptde_replay(5);
+    const uint64_t me = 0x0110000135EBA8D0ull;
+    uint8_t head[pullitems::kStainRawAt] = {};
+    pullitems::put_author(head, me);
+    const uint64_t id = 0x1234567890ull;
+    const uint32_t map = 0x0E010000;
+    const float place[3] = {12.5f, -30.0f, 140.25f};
+    std::memcpy(head + pullitems::kIdAt, &id, 8);
+    std::memcpy(head + pullitems::kMapAt, &map, 4);
+    std::memcpy(head + pullitems::kPosAt, place, 12);
+    head[pullitems::kGhostTimeAt] = 40;
+    head[pullitems::kGhostCountAt] = 8;
+    std::vector<uint8_t> g(pullitems::kStainHead + p.size() + 11);
+    g.resize(pullitems::make_stain(head, p.data(), p.size(), g.data()));
+    check(g.size() == 0x34 + 0x9E + 5 * 0x10 + 11 && pullitems::ghost_ok(g.data(), g.size(), me), "ghost made");
+    check(g[0x28] == 40 && g[0x29] == 8 && g[0x2A] == 0 && g[0x2B] == 0, "ghost's seconds and plays at +0x28 / +0x29");
+    uint8_t r[pullitems::kReplayMax] = {};
+    check(pullitems::stain_replay(g.data(), g.size(), r) == 5 && std::memcmp(r, p.data(), p.size()) == 0,
+          "ghost's replay read back");
+    check(!pullitems::ghost_ok(g.data(), g.size(), me + 1), "ghost of another author refused");
+    check(!pullitems::ghost_ok(g.data(), g.size() - 1, me), "ghost cut short refused");
+    std::vector<uint8_t> no_time = g;
+    no_time[pullitems::kGhostTimeAt] = 0;
+    check(!pullitems::ghost_ok(no_time.data(), no_time.size(), me), "ghost of no seconds refused");
+    std::vector<uint8_t> no_plays = g;
+    no_plays[pullitems::kGhostCountAt] = 0;
+    check(!pullitems::ghost_ok(no_plays.data(), no_plays.size(), me), "ghost of no plays refused");
+    std::vector<uint8_t> far = g;
+    const float inf = std::numeric_limits<float>::infinity();
+    std::memcpy(far.data() + pullitems::kPosAt + 8, &inf, 4);
+    check(!pullitems::ghost_ok(far.data(), far.size(), me), "ghost at no place refused");
+    std::vector<uint8_t> no_id = g;
+    std::memset(no_id.data() + pullitems::kIdAt, 0, 8);
+    check(!pullitems::ghost_ok(no_id.data(), no_id.size(), me), "ghost of no id refused");
+    const std::vector<uint8_t> big = ptde_replay(pullitems::kReplayFramesMax);
+    std::vector<uint8_t> gb(pullitems::kStainHead + big.size() + 11);
+    gb.resize(pullitems::make_stain(head, big.data(), big.size(), gb.data()));
+    check(gb.size() <= protocol::kNetExtraMax && pullitems::ghost_ok(gb.data(), gb.size(), me),
+          "ghost of 0x1C frames within NetExtra's 0x400 bytes");
+    std::vector<uint8_t> lie = p;
+    const uint32_t fewer = 2;
+    std::memcpy(lie.data(), &fewer, 4);  // two frames claimed, five there
+    std::vector<uint8_t> gl(pullitems::kStainHead + lie.size() + 11);
+    gl.resize(pullitems::make_stain(head, lie.data(), lie.size(), gl.data()));
+    check(!pullitems::ghost_ok(gl.data(), gl.size(), me), "ghost whose frame count is not its size refused");
+    // Remastered's form and back, as each side converts it.
+    uint8_t d[pullitems::kReplayMax] = {}, back[pullitems::kReplayMax] = {};
+    const size_t dn = pullitems::replay_to_dsr(r, 5, d);
+    const size_t bn = pullitems::replay_to_ptde(d, pullitems::replay_frames(false, d, dn), back);
+    check(bn == p.size() && std::memcmp(back, p.data(), bn) == 0, "ghost's replay round trip through Remastered's");
+}
+
 }  // namespace
 
 int main() {
@@ -1101,6 +1155,7 @@ int main() {
     test_ptc_messages();
     test_ptc_entities_bullets_floors();
     test_stains();
+    test_ghosts();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

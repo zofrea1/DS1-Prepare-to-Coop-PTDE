@@ -1417,6 +1417,23 @@ uintptr_t g_event_step_orig = 0;
 uintptr_t g_cur_event = 0;
 // Map events whose run mirrored a flag into a co-op guest's own world (see after_set_flag, mirror_event_done).
 std::set<uintptr_t> g_mirroring_events;
+// Map events whose run another player's game started: hk_event_sync took it, or the Demon Ruins lift's held run was
+// handed to our copy (hand_held_run). What our copy writes for that run is witnessed, not our own doing
+// (after_set_flag, mirror_event_done). Our own run of the event (hk_run_send) or its finish ends it; cleared on loads.
+std::set<uintptr_t> g_taken_runs;
+
+// True while the event's current run is another player's game's (the run's player +0x58, kEventPlayer: 10000 is
+// ours; the host's approval of our own run names us by its own numbering, so that alone does not count).
+bool taken_run(uintptr_t ev) {
+    uint32_t who = 0;
+    return ev && g_taken_runs.count(ev) != 0 && read32(ev + 0x58, &who) && who != 10000;
+}
+
+// A run of another player's game taken by our copy. A type 2 (the host's approval) of a run of ours keeps it ours.
+void note_taken_run(uintptr_t ev, uint32_t type, uint32_t who) {
+    if ((type & 0xFFFF) != 1 && who == 10000) return;
+    if (g_taken_runs.size() < 4096) g_taken_runs.insert(ev);
+}
 
 // The Demon Ruins lift's look at where it stands, before each of its instructions (one game moves the lift, below).
 bool g_lift_someone = false;
@@ -1608,8 +1625,8 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
     // D57: 4047 ("leaving in progress") is not taken home either: Remastered's Gwyndolin and Four Kings events raise it
     // in the host's world (note_leaving_flag), and in our own world it would skip the game's leave handling.
     if (!g_state.guest || host_disaster_flag(id) || id == kFlagLeaving) return;
-    // Home keeps what our own game did in the host's world: our map events (also on a run another player's game
-    // started in a map we were in), our talks, our pickups. A change another player's game made and only sent us
+    // Home keeps what our own game did in the host's world: our map events (not a run another player's game started,
+    // which is witnessed: below), our talks, our pickups. A change another player's game made and only sent us
     // (applied here, apply_remote_flag) stays in the host's world, but a boss's defeat: a boss that dies while we are
     // in the world is dead for us too, wherever we stood (its souls and items come as well: world.cpp, drops.cpp).
     // Until 1.4.0 every change of the session went home, and with it what our game merely heard of: angeline's own
@@ -1625,15 +1642,24 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
     // in these ranges in normal play (kScriptClearedFlags). Neither undoes anything at home now. Another player's off
     // never goes home, and neither do those states, on or off: the guest's own world's scripts decide them there.
     // An NPC's aligned step keeps both: its old state's off is part of the step.
-    if (g_applying_remote) {
+    // A run another player's game started is witnessed too, whatever writes its flags here (xplay20, 2026-12-03: the
+    // host's lift ride still came home). Our copy took that run (hk_event_sync, g_taken_runs) and writes its Set Event
+    // Flag and Batch Set Event Flags itself, through this setter (0x7D0AA5 and 0x7D1260; PTDE 0xBC1CEA and 0xBC209D);
+    // its end goes through mirror_event_done. The event value counters (2003[31], 2003[32]) write their bits past the
+    // setter in both games and never come home. A run our own game started (hk_run_send) goes home as before, on and
+    // off.
+    const bool from_run = !g_applying_remote && GetCurrentThreadId() == g_main_thread && taken_run(g_cur_event);
+    const bool witnessed = g_applying_remote || from_run;
+    const char* from = from_run ? "a run another player's game started" : "another player's game";
+    if (witnessed) {
         const bool boss = world::boss_defeat_flag(id);
         const bool npc_step = id >= 1000 && id <= 1999 && g_npc_aligned == 1;
         if (!boss && (g_state.invader || !(world::goes_home_witnessed(id) || npc_step))) return;
         if (!npc_step && (!(value & 0xFF) || script_cleared_flag(id))) {
             static int lines = 0;
             if (++lines <= 40) {
-                LOG_INFO("[coop] Flag %d %s in the host's world, from another player's game: not taken home (%s)", id,
-                         (value & 0xFF) ? "on" : "off",
+                LOG_INFO("[coop] Flag %d %s in the host's world, from %s: not taken home (%s)", id,
+                         (value & 0xFF) ? "on" : "off", from,
                          (value & 0xFF) ? "a state the maps' scripts turn off again; ours decide it at home"
                                         : "witnessed progress only adds");
             }
@@ -1671,16 +1697,16 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
     }
     if (g_cur_event && g_mirroring_events.size() < 4096) g_mirroring_events.insert(g_cur_event);
     if (const char* name = world::world_event_name(id)) {
-        LOG_INFO("[coop] World event in the host's world (flag %d %s%s): %s in our own world too", id,
-                 (value & 0xFF) ? "on" : "off", g_applying_remote ? ", from another player's game" : "", name);
+        LOG_INFO("[coop] World event in the host's world (flag %d %s%s%s): %s in our own world too", id,
+                 (value & 0xFF) ? "on" : "off", witnessed ? ", from " : "", witnessed ? from : "", name);
     } else if ((value & 0xFF) && world::npc_death_flag(id, nullptr, nullptr)) {
-        LOG_INFO("[coop] An NPC died in the host's world (flag %d%s): dead in our own world too, their other states "
-                 "cleared", id, g_applying_remote ? ", from another player's game" : "");
-    } else if (g_applying_remote && (world::world_progress_flag(id) || (id >= 1000 && id <= 1999))) {
+        LOG_INFO("[coop] An NPC died in the host's world (flag %d%s%s): dead in our own world too, their other states "
+                 "cleared", id, witnessed ? ", from " : "", witnessed ? from : "");
+    } else if (witnessed && (world::world_progress_flag(id) || (id >= 1000 && id <= 1999))) {
         static int lines = 0;
         if (++lines <= 120) {
-            LOG_INFO("[coop] Witnessed in the host's world (flag %d %s, from another player's game%s): in our own world "
-                     "too", id, (value & 0xFF) ? "on" : "off", id < 2000 ? ", an NPC's step on the same step at home" : "");
+            LOG_INFO("[coop] Witnessed in the host's world (flag %d %s, from %s%s): in our own world too", id,
+                     (value & 0xFF) ? "on" : "off", from, id < 2000 ? ", an NPC's step on the same step at home" : "");
         }
     }
 }
@@ -2858,7 +2884,10 @@ void mirror_event_done(uintptr_t ev, bool was_on) {
     const int flag = event_done_flag(ev);
     if (flag < 0) return;
     const bool mirrored = g_mirroring_events.erase(ev) != 0;
-    const bool witnessed = !was_on && world::goes_home_witnessed(flag);
+    // The end of a run another player's game started comes home only as progress (after_set_flag): not a state the
+    // maps' scripts clear again (an event that others re-arm, 11010782).
+    const bool witnessed =
+        !was_on && world::goes_home_witnessed(flag) && !(taken_run(ev) && script_cleared_flag(flag));
     // A step of an NPC's that did not line up was not taken home: the event stays undone there, so its step can
     // still come at home.
     if (g_unaligned_events.erase(ev) != 0 && !witnessed) return;
@@ -2908,6 +2937,7 @@ uintptr_t hk_event_finish(uintptr_t ev, uintptr_t restart, uintptr_t c, uintptr_
     t_finishing_event = ev;
     const uintptr_t r = reinterpret_cast<FinishFn>(g_event_finish_orig)(ev, restart, c, d);
     t_finishing_event = outer;
+    if (!g_taken_runs.empty()) g_taken_runs.erase(ev);  // the next run says whose it is
     return r;
 }
 
@@ -4094,11 +4124,17 @@ void hk_event_sync(uintptr_t e, uintptr_t conn, uint32_t type, uintptr_t data, u
     }
     if (!saved || !g_world_events || !seamless_rules()) return;
     const int by = *ptr<int>(e + kEventPlayer);
-    if (by < 10001 || by > 10010) return;
     if (static_cast<uint32_t>(by) == who && *ptr<uint16_t>(pc) == at) return;  // the packet changed nothing
+    if (by < 10001 || by > 10010) {
+        if (by > 10010) note_taken_run(e, type, who);  // a player past slot 9: taken without a look at its map
+        return;
+    }
     const int id = *ptr<int>(e + kEventId);
     const int map = event_map(id);
-    if (map == -1) return;
+    if (map == -1) {
+        note_taken_run(e, type, who);  // not a map's event: taken wherever its player is
+        return;
+    }
     const int theirs = remote_player_map(by);
     if (theirs == -1) {
         // No map for the run's player: no character here has the run's slot (chr+0x570; PTDE +0x410), or their game
@@ -4118,6 +4154,7 @@ void hk_event_sync(uintptr_t e, uintptr_t conn, uint32_t type, uintptr_t data, u
             LOG_INFO("[coop] Event %d: a run from player %d taken (map not known); remote player ids: %s", id, by,
                      used ? ids : "none");
         }
+        note_taken_run(e, type, who);
         return;
     }
     if ((static_cast<uint32_t>(theirs) & 0xFFFF0000) == static_cast<uint32_t>(map) || lift_end_map(id, theirs)) {
@@ -4129,6 +4166,7 @@ void hk_event_sync(uintptr_t e, uintptr_t conn, uint32_t type, uintptr_t data, u
             LOG_INFO("[coop] Event %d: a run from player %d (%s) taken here: line %u -> %u", id, by,
                      lift_end_map(id, theirs) ? "at the lift's other end" : "in its map", at, *ptr<uint16_t>(pc));
         }
+        note_taken_run(e, type, who);
         return;
     }
     *ptr<uint16_t>(pc) = at;
@@ -4158,6 +4196,7 @@ uint32_t g_held_runs = 0;
 
 namespace {
 void hk_run_send(uintptr_t ev) {
+    if (!g_taken_runs.empty()) g_taken_runs.erase(ev);  // our own run of the event: what it writes is ours again
     if (g_hold_runs) {
         ++g_held_runs;
         return;
@@ -4362,6 +4401,7 @@ void hand_held_run(uintptr_t ev, int id) {
     uint32_t slot = 0;
     if (g_lift_driver_chr && read32(g_lift_driver_chr + kChrSlot, &slot) && slot < 64) {
         *ptr<uint32_t>(ev + kEventPlayer) = 10001 + slot;
+        if (g_taken_runs.size() < 4096) g_taken_runs.insert(ev);
     }
     *ptr<uint32_t>(ev + kEventPassedWait) = g_lift_held.wait;
     *ptr<uint16_t>(word) = g_lift_held.groups;
@@ -9535,6 +9575,7 @@ void tick() {
     if (game::loading() && !g_host_killed.empty()) g_host_killed.clear();
     if (game::loading() && !g_gains.empty()) g_gains.clear();  // a load frees the characters
     if (game::loading() && !g_mirroring_events.empty()) g_mirroring_events.clear();
+    if (game::loading() && !g_taken_runs.empty()) g_taken_runs.clear();
     if (game::loading() && g_lift_held.at) g_lift_held = {};  // the lift's copy is made again after a load
     // The same for the events whose NPC step did not line up: a load frees them, and a later run at the same address
     // would be taken for one (its end not marked done at home; Grok d6d05cb9). Nor are they kept past the session.

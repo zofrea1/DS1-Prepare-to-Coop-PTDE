@@ -200,9 +200,12 @@ int can_use(int32_t id) {
         // the White and Red Sign Soapstones the note that vanilla summons are off; the Red Eye Orb, the Cracked Red Eye
         // Orb, the Blue Eye Orb and the Dragon Eye CovenantItems' invasion and blade, or the note that vanilla
         // invasions are off. They take the game's rule as on PTDE, without the offline bit.
+        // The Orange Guidance Soapstone writes a message, which Prepare to Co-op carries to the games we are linked
+        // with (pulldb.cpp; the write's own online test is off there too).
         case 109:
         case 100: case 101:
         case 102: case 111: case 113: case 114:
+        case 106:
             return 3;
         default:
             return -1;

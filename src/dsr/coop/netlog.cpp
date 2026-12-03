@@ -14,8 +14,10 @@
 // - The search for Prepare to Co-op lobby owners (ptc_game) and the census of the Dark Souls games on Spacewar are
 //   left out: every item comes over Prepare to Co-op's own channel from a Prepare to Co-op game, and the Remastered
 //   game makes no node search of its own (steam.cpp). The Gravelord guard keeps its rule for the curse's end.
-// - Messages, bloodstains, ghosts, curse statues and the Gravelord invitations are pull databases on Remastered, not
-//   carried yet (online-extras-design.md section 3): their lines come once the carrier hands them over.
+// - Messages, bloodstains, ghosts, curse statues and the Gravelord invitations are pull databases on Remastered
+//   (online-extras-design.md section 3). Messages are carried (pulldb.cpp): ours are logged as sent, the linked games'
+//   as they arrive. Bloodstains, ghosts, curse statues and the Gravelord invitations are not carried yet: their lines
+//   come once the carrier hands them over.
 #include "netlog.h"
 
 #include "bells.h"

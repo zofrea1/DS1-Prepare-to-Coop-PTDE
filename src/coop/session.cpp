@@ -21,6 +21,7 @@
 #include "players.h"
 #include "party.h"
 #include "partylist.h"
+#include "pulldb.h"
 #include "rules.h"
 #include "spectate.h"
 #include "steam.h"
@@ -35,6 +36,7 @@
 #include "version.h"
 #include "../title.h"
 #include "../shared/protocol.h"
+#include "../shared/pullitems.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -7689,6 +7691,10 @@ void sync_ptde_fellows() {
 //    from a linked game (stdcall 0xFA0E60(db, id), as its packet handler 0xFA10A0 does; then the bells, as netlog's
 //    hook does for the game's own arrivals), a vagrant into the vagrant list (vagrants::received). An event is passed
 //    on to our other Remastered targets with hops - 1.
+//  * Our game's messages (pulldb::own_messages: the message database's list of those we wrote, read once a second):
+//    each to every Remastered target it has not gone to yet, hops 2, in the node packet's layout (pullitems.h). A
+//    Remastered game's message, checked (pullitems::message_ok: well formed, its author its origin), goes into the
+//    message database as a linked game's kind-0 node packet (pulldb::add_message) and is passed on as an event is.
 constexpr uint32_t kTriggerSend = 0x00FA0D50;  // eax = id
 constexpr uint32_t kEventAdd = 0x00FA0E60;     // stdcall(db, id)
 constexpr uint32_t kNetManVar = 0x0137E204;
@@ -8030,6 +8036,74 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         netlog::extra_arrived("ItemVagrant");
         LOG_INFO("[net] Vagrants: one came from a Remastered game (%s): %s", steam::persona(from).c_str(),
                  ok ? "in our game's list" : "our game turned it down");
+    } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
+        static int lines = 0;
+        // A malformed message, or one not its origin's own, is dropped (netsafe), never handed on.
+        if (!pullitems::message_ok(body, m.size, m.origin)) {
+            if (++lines <= 40) {
+                LOG_INFO("[net] A malformed message from a Remastered game (%s, author %016llx) was dropped",
+                         steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin));
+            }
+            return;
+        }
+        const bool ok = pulldb::add_message(body);
+        netlog::extra_arrived("BloodMessage");
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[net] A message from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
+                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
+                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+        }
+        if (m.hops > 0) {
+            AcquireSRWLockShared(&g_link_lock);
+            const std::set<uint64_t> targets = g_extra_targets;
+            ReleaseSRWLockShared(&g_link_lock);
+            for (uint64_t to : targets) {
+                if (to == from || to == m.origin) continue;
+                send_extra(to, kDbBloodMessage, m.kind, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), body,
+                           pullitems::kMessageSize);
+            }
+        }
+    }
+}
+
+// Our own messages, once a second: each to every Remastered target it has not gone to yet (one seq for it, so a game
+// that had it passed on drops a second copy). A message gone from the game's list (a seventh written) goes no more.
+struct OwnItem {
+    uint32_t seq = 0;
+    std::set<uint64_t> sent;
+};
+std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
+
+void carry_messages(const std::set<uint64_t>& targets) {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
+    std::set<uint64_t> ids;
+    const uint64_t me = steam::self();
+    for (const auto& m : own) {
+        uint64_t id = 0;
+        std::memcpy(&id, m.data() + pullitems::kIdAt, sizeof(id));
+        ids.insert(id);
+        OwnItem& o = g_own_messages[id];
+        if (!o.seq) o.seq = ++g_extra_seq;
+        size_t n = 0;
+        for (uint64_t to : targets) {
+            if (!o.sent.insert(to).second) continue;
+            send_extra(to, kDbBloodMessage, pullitems::kMessageKind, me, kGamePtde, o.seq, 2, m.data(), m.size());
+            ++n;
+        }
+        if (n) {
+            uint32_t map = 0;
+            std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[net] Our message in m%02u_%02u went to %u Remastered game(s) too", map >> 24, (map >> 16) & 0xFF,
+                     static_cast<unsigned>(n));
+        }
+    }
+    for (auto it = g_own_messages.begin(); it != g_own_messages.end();) {
+        it = ids.count(it->first) ? std::next(it) : g_own_messages.erase(it);
     }
 }
 
@@ -8062,6 +8136,7 @@ void pump_extras() {
         }
     }
     ReleaseSRWLockExclusive(&g_link_lock);
+    carry_messages(targets);
     std::vector<int32_t> events;
     std::vector<std::vector<uint8_t>> vagrants_out;
     AcquireSRWLockExclusive(&g_extra_lock);

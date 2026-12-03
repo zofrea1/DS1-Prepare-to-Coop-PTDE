@@ -20,6 +20,7 @@
 #include "players.h"
 #include "party.h"
 #include "partylist.h"
+#include "pulldb.h"
 #include "rules.h"
 #include "spectate.h"
 #include "steam.h"
@@ -34,6 +35,7 @@
 #include "version.h"
 #include "../title.h"
 #include "../../shared/protocol.h"
+#include "../../shared/pullitems.h"
 #include "crossplay.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -8015,6 +8017,11 @@ void log_session_keys() {
 // What comes in goes to the log first (netlog::extra, which also rings the bells); then a vagrant to the game's list
 // (vagrants::received), a raw bonfire or resonance item to its database's push handler as the server's push does
 // (0x7F96D0: handler(db, &{0, vector}) with the db at [0x1C8A9A0] + 0xB68 / 0xB88).
+// The pull databases (pulldb.cpp; online-extras-design.md section 3), whose items the game asked the server for:
+//  * messages: our own (the game's list of those we wrote, pulldb::own_messages, read once a second) go to every
+//    linked game, PTDE's layout with our Steam id as the author (pullitems.h), passed on twice (hops 2), and to each
+//    game linked later; a linked game's message, checked (pullitems::message_ok: its author is its origin), is kept
+//    for the game's next list (pulldb::message_received, pulldb::tick) and passed on as an event is.
 constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
 constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
 constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
@@ -8066,6 +8073,7 @@ void hk_relay_queue(uintptr_t queue, RelayRequest* req) {
 }
 
 bool install_extras() {
+    pulldb::install();
     void* orig =
         detour(kRelayQueue, kRelayQueueCode, sizeof(kRelayQueueCode), reinterpret_cast<void*>(&hk_relay_queue));
     if (!orig) {
@@ -8380,6 +8388,17 @@ void spread_event(int32_t id, uint64_t origin, uint8_t game, uint32_t seq, uint8
     }
 }
 
+// A pull database's item (PTDE's layout) to every linked game but `except`; a PTDE game's own item already went over
+// PTDE's node network to the PTDE games: to Remastered games only (D77).
+void spread_item(uint8_t db, uint8_t kind, const uint8_t* data, size_t size, uint64_t origin, uint8_t game,
+                 uint32_t seq, uint8_t hops, uint64_t except) {
+    for (uint64_t to : linked_nodes()) {
+        if (to == except || to == origin) continue;
+        if (game != kGameRemastered && game_of_peer(to) != kGameRemastered) continue;
+        send_extra(to, db, kind, origin, game, seq, hops, data, size);
+    }
+}
+
 void spread_raw(uint8_t db, uint8_t relay_kind, const std::vector<uint8_t>& bytes, uint64_t origin, uint32_t seq,
                 uint8_t hops, uint64_t except) {
     for (uint64_t to : linked_nodes()) {
@@ -8437,6 +8456,49 @@ void carry_extras() {
     }
 }
 
+// Our own messages, once a second: each to every linked game it has not gone to yet (one seq for it, so a game
+// that had it passed on drops a second copy). A message gone from the game's list (a seventh written) goes no more.
+struct OwnItem {
+    uint32_t seq = 0;
+    std::set<uint64_t> sent;
+};
+std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
+
+void carry_messages() {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
+    std::set<uint64_t> ids;
+    const std::vector<uint64_t> links = linked_nodes();
+    const uint64_t me = steam::self();
+    for (const auto& m : own) {
+        uint64_t id = 0;
+        std::memcpy(&id, m.data() + pullitems::kIdAt, sizeof(id));
+        ids.insert(id);
+        OwnItem& o = g_own_messages[id];
+        if (!o.seq) {
+            o.seq = ++g_extra_seq;
+            netlog::extra(true, kDbBloodMessage, pullitems::kMessageKind, m.data(), m.size(), 0);
+        }
+        size_t n = 0;
+        for (uint64_t to : links) {
+            if (!o.sent.insert(to).second) continue;
+            send_extra(to, kDbBloodMessage, pullitems::kMessageKind, me, kGameRemastered, o.seq, 2, m.data(), m.size());
+            ++n;
+        }
+        if (n) {
+            uint32_t map = 0;
+            std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[coop] Online extras: our message in m%02u_%02u went to %zu linked game(s)", map >> 24,
+                     (map >> 16) & 0xFF, n);
+        }
+    }
+    for (auto it = g_own_messages.begin(); it != g_own_messages.end();) {
+        it = ids.count(it->first) ? std::next(it) : g_own_messages.erase(it);
+    }
+}
+
 bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& bytes) {
     uintptr_t dbs = 0, db = 0;
     if (!read_ptr(va(kNetDbsVar), &dbs) || !dbs || !read_ptr(dbs + db_at, &db) || !db) return false;
@@ -8458,6 +8520,15 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;
     const uint8_t* body = data + sizeof(m);
+    // A malformed message, or one not its origin's own, is dropped here (netsafe), never kept nor passed on.
+    if (m.db == kDbBloodMessage && !pullitems::message_ok(body, m.size, m.origin)) {
+        static int lines = 0;
+        if (++lines <= 20) {
+            LOG_INFO("[coop] Online extras: a malformed message from %s (author %016llx) was dropped",
+                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin));
+        }
+        return;
+    }
     if (!netlog::extra(false, m.db, m.kind, body, m.size, m.origin)) return;
     if (m.db == kDbEventMeddle && m.kind == kPtdeKindEvent && m.size >= 4) {
         int32_t id = 0;
@@ -8466,6 +8537,12 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= vagrants::kPtdeDataSize) {
         if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
                                                 steam::persona(from).c_str());
+    } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
+        pulldb::message_received(body);
+        if (m.hops > 0) {
+            spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
+                        static_cast<uint8_t>(m.hops - 1), from);
+        }
     } else if ((m.kind & kExtraRaw) && (m.db == kDbBonfire || m.db == kDbResonanceMagic)) {
         const std::vector<uint8_t> bytes(body, body + m.size);
         const bool bonfire = m.db == kDbBonfire;
@@ -8646,6 +8723,8 @@ void pump_game_frames() {
     extras_lobby_tick();
     pick_links();
     carry_extras();
+    carry_messages();
+    pulldb::tick();
     log_session_keys();
 }
 

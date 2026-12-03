@@ -2809,16 +2809,17 @@ int event_done_flag(uintptr_t ev) {
 
 // A boss whose defeat flag is its own event's end (the Stray Demon's 11810900: IF dead, Handle Boss Defeat, END)
 // never went home through the flag setter, not even for the player who killed it. One our game saw die here (the
-// flag was off when the event ended: not a boss the host's world had killed before we came) goes home as well.
+// flag was off when the event ended: not a boss the host's world had killed before we came) goes home as well, and so
+// does other world progress our game saw end here (goes_home_witnessed: the Catacombs' lever wall 11300900, xplay15b).
 void mirror_event_done(uintptr_t ev, bool was_on) {
     const int flag = event_done_flag(ev);
     if (flag < 0) return;
     const bool mirrored = g_mirroring_events.erase(ev) != 0;
-    const bool boss = !was_on && world::goes_home_witnessed(flag);
+    const bool witnessed = !was_on && world::goes_home_witnessed(flag);
     // A step of an NPC's that did not line up was not taken home: the event stays undone there, so its step can
     // still come at home.
-    if (g_unaligned_events.erase(ev) != 0 && !boss) return;
-    if ((!mirrored && !boss) || g_hold_runs) return;
+    if (g_unaligned_events.erase(ev) != 0 && !witnessed) return;
+    if ((!mirrored && !witnessed) || g_hold_runs) return;
     const uintptr_t efm = game::event_flag_man();
     uintptr_t active = 0;
     if (!efm || !read_ptr(efm + kEfmActive, &active) || active != efm + kEfmVisitedStore) return;
@@ -2833,7 +2834,9 @@ void mirror_event_done(uintptr_t ev, bool was_on) {
     --g_flag_quiet;
     if (++g_done_lines <= 40) {
         LOG_INFO("[coop] Event %d (slot %d) finished in the host's world: done in our own world too%s", id, slot,
-                 boss && !mirrored ? " (a boss we saw die)" : "");
+                 !witnessed || mirrored          ? ""
+                 : world::boss_defeat_flag(flag) ? " (a boss we saw die)"
+                                                 : " (world progress we saw)");
     }
 }
 

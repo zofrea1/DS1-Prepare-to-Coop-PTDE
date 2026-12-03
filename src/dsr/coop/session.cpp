@@ -4580,8 +4580,10 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         finish(kMsgConnectTimeout);
         return;
     }
-    // Deaths in the host's world respawn at the host's last bonfire (until the guest rests at one there).
-    if (w.bonfire >= 0 && !g_invade) *ptr<int>(game::game_man() + game::kGmLastBonfire) = w.bonfire;
+    // Deaths in the host's world respawn at the host's last bonfire (until the guest rests at one there). Our game's
+    // last bonfire stays our own world's until the join has taken us there (guest_arrived writes it). Written here, a
+    // join left before its load kept the host's bonfire as ours, and the trip home and the save took it (xplay14,
+    // 2026-12-03: a join stalled at step 2 was left, and 1022960 became the Catacombs' 1302960).
     g_join_seen = false;
     set_step(Step::Joining);
     say(g_invade ? kMsgBreakInStart : kMsgGuestStart);
@@ -4683,6 +4685,38 @@ void warp_home() {
     if (own >= 0) *ptr<int>(game::game_data_man() + kGdmNextChrType) = own;
 }
 
+// ---------------------------------------------------------------- our save keeps our own last bonfire
+// The game's save (0x2C61C0, PTDE 0xEBA1F0: rcx GameMan, rdx the buffer, r8d its size, al true when written; its one
+// call, 0x2C9E0E, PTDE 0xEBABAC, on the game thread) writes GameMan+0xB34 as it stands (PTDE +0xB04). In someone
+// else's world (GameMan+0xB7F 0, PTDE +0xB4F) it saves the map to come back to (0x2C99F0, PTDE 0xEB93A0: +0xB00,
+// PTDE +0xAD0) instead of the one we stand in, so the save loads at home. There a co-op guest's or a blade's last
+// bonfire is the session's (our respawn in the host's world, guest_arrived), and a quit to the title or any other save
+// there gave our own world the host's bonfire. In someone else's world the save gets our own (g_home_bonfire), and the
+// game's field is put back once the save has it (unless the save wrote its own default there: it has no map).
+constexpr uintptr_t kSaveWorldCall = 0x2C9E0E;  // PTDE 0xEBABAC: call 0x2C61C0
+constexpr uintptr_t kSaveWorld = 0x2C61C0;      // PTDE 0xEBA1F0
+using SaveWorldFn = uint8_t (*)(uintptr_t, void*, uint32_t);
+uintptr_t g_save_world = 0;
+
+uint8_t hk_save_world(uintptr_t game_man, void* buffer, uint32_t size) {
+    const uintptr_t gm = game::game_man();
+    const bool away = gm && g_role == Role::Guest && !g_invade && g_home_bonfire >= 0 && !game::own_world();
+    const int held = away ? *ptr<int>(gm + game::kGmLastBonfire) : -1;
+    const bool ours = away && held != g_home_bonfire;
+    if (ours) {
+        *ptr<int>(gm + game::kGmLastBonfire) = g_home_bonfire;
+        static int told = -2;
+        if (told != held) {
+            told = held;
+            LOG_INFO("[coop] A save in the host's world: our own last bonfire %d goes into it, not our respawn here %d",
+                     g_home_bonfire, held);
+        }
+    }
+    const uint8_t saved = reinterpret_cast<SaveWorldFn>(g_save_world)(game_man, buffer, size);
+    if (ours && *ptr<int>(gm + game::kGmLastBonfire) == g_home_bonfire) *ptr<int>(gm + game::kGmLastBonfire) = held;
+    return saved;
+}
+
 std::string key_text(const std::vector<int32_t>& v) {
     std::string s;
     for (int32_t id : v) s += (s.empty() ? "" : " ") + std::to_string(id);
@@ -4729,11 +4763,10 @@ void guest_go_home(const std::wstring& why, const char* reason) {
     }
 }
 
-// What guest_on_welcome set up for a join that did not happen, taken back: our own last bonfire (a co-op guest's death
-// respawns at the host's), the join step and the guest's or invader's rules. Until 1.4.0 a join that ran out of time
-// left the host's bonfire as our own last one.
+// What guest_on_welcome set up for a join that did not happen, taken back: the join step and the guest's or invader's
+// rules. Our own last bonfire it leaves alone (guest_arrived takes the host's into it). Until 1.4.0 a join that ran out
+// of time left the host's bonfire as our own last one.
 void undo_join_setup() {
-    if (!g_invade && g_home_bonfire >= 0) *ptr<int>(game::game_man() + game::kGmLastBonfire) = g_home_bonfire;
     game::set_join_step(0);
     reset_rules();
 }
@@ -4750,9 +4783,8 @@ bool retry_join() {
     g_join_retried = true;
     LOG_INFO("[coop] The join fell through before the load (session state 0, join step %d): asking %s again",
              game::join_step(), steam::persona(g_host).c_str());
-    // As before the join: guest_on_welcome put the host's bonfire into ours (a co-op guest's deaths respawn there),
-    // and set the rules that make us a guest or an invader.
-    if (!g_invade && g_home_bonfire >= 0) *ptr<int>(game::game_man() + game::kGmLastBonfire) = g_home_bonfire;
+    // As before the join: guest_on_welcome set the rules that make us a guest or an invader (our own last bonfire it
+    // leaves alone).
     game::set_join_step(0);
     reset_rules();
     g_hello_tries = 0;
@@ -4764,8 +4796,8 @@ bool retry_join() {
 
 void guest_arrived() {
     set_step(Step::InWorld);
-    // Our respawn in the host's world: the host's bonfire (or our own rest there). A rest at home while the join loaded
-    // wrote our own bonfire into the game's last bonfire since guest_on_welcome set it.
+    // Our respawn in the host's world: the host's bonfire (or our own rest there), in the game's last bonfire from here
+    // on; until now it held our own world's (guest_on_welcome). Our saves here keep our own (hk_save_world).
     if (!g_invade && g_guest_bonfire >= 0) {
         if (const uintptr_t gm = game::game_man()) *ptr<int>(gm + game::kGmLastBonfire) = g_guest_bonfire;
     }
@@ -4965,6 +4997,13 @@ void guest_tick() {
         guest_go_home(kMsgFellJoining, "we fell before reaching the other world");
         return;
     }
+    // Where we go back to, while the join has not taken us yet: the game's own last bonfire, which nothing of the
+    // session's is in before guest_arrived. A rest at home meanwhile is the one we come back to.
+    if ((g_step == Step::Joining || g_step == Step::Loading) && game::in_game() && !game::loading() &&
+        game::own_world()) {
+        g_home_bonfire = game::last_bonfire();
+        g_home_map = game::map_id();
+    }
     switch (g_step) {
         case Step::Searching:
             // A lobby list that has not come is asked for once more without restarting the wait (steam.cpp
@@ -5153,6 +5192,11 @@ void guest_tick() {
                         LOG_INFO("[coop] Blade of the Darkmoon: our own chr type %d set back at home",
                                  rules::state().own_chr_type);
                     }
+                }
+                // Home by the game's own load, not our warp_home (a leave as a load began): our own last bonfire
+                // back from the session's.
+                if (!g_invade && g_home_bonfire >= 0) {
+                    *ptr<int>(game::game_man() + game::kGmLastBonfire) = g_home_bonfire;
                 }
                 finish(L"");
             } else if (in_step > 120.0) {
@@ -12430,6 +12474,14 @@ void hk_bar_type(Regs& r) {
     const uint32_t type = static_cast<uint32_t>(r.rax);
     const bool dark = type == 2 || type == 0xC;
     jump_rva(r, dark && !g_invader_bars ? kBarTypeHide : kBarTypeNext);
+}
+
+bool install_save_world() {
+    if (!redirect_call(kSaveWorldCall, kSaveWorld, reinterpret_cast<const void*>(&hk_save_world), &g_save_world)) {
+        return false;
+    }
+    LOG_INFO("[coop] A save made in the host's world keeps our own last bonfire");
+    return true;
 }
 
 bool install_invader_bars() {

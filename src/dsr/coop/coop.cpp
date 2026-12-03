@@ -612,6 +612,9 @@ void coop_install(const CoopConfig& config) {
     }
     if (!coop::session::install_nameplate()) LOG_ERROR("[coop] Companion nameplates were not changed");
     if (!coop::session::install_invader_bars()) LOG_ERROR("[coop] Invaders still see no health bars");
+    if (!coop::session::install_save_world()) {
+        LOG_ERROR("[coop] A save in the host's world still takes the host's bonfire as our own last one");
+    }
     coop::spectate::install();
     coop::visible::install();
     coop::deathtext::install();

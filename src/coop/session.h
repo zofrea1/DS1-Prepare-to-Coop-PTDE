@@ -239,6 +239,8 @@ const std::vector<PeerInfo>& peers();
 bool install_nameplate();
 // An invader sees the floating health bars of the host and its guests, as they see each other's.
 bool install_invader_bars();
+// A save made while we are a co-op guest or a blade in someone else's world keeps our own last bonfire.
+bool install_save_world();
 
 // The host's arrival point for guests: where the host last rested at a bonfire (set on every rest).
 void remember_rest_point();

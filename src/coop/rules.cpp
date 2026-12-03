@@ -694,8 +694,11 @@ void __cdecl before_map_load() {
     g_place_warp = false;
     clear_guest_item_handles();
     // Remember the bonfire for the placement step. The warp map is not written here: the load starter
-    // has already read it, and replacing it now streams one area and spawns into another.
-    if (g_state.guest && !g_state.invader && !g_state.leaving) {
+    // has already read it, and replacing it now streams one area and spawns into another. Only once the join has
+    // taken us into the host's world (join step 4): the join's own load is placed by arm_join_bonfire
+    // (GameMan+0xB08), and a load at home while the join waits is our own world's (our last bonfire stays ours until
+    // guest_arrived).
+    if (g_state.guest && !g_state.invader && !g_state.leaving && game::join_step() == 4) {
         const int bonfire = session::guest_respawn_bonfire();
         if (bonfire >= 0) {
             if (const uint32_t gm = game::game_man()) *ptr<int>(gm + game::kGmLastBonfire) = bonfire;

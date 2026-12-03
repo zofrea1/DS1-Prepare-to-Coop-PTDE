@@ -1549,6 +1549,34 @@ int npc_alignment(int id) {
     return 1;
 }
 
+// The flags in a map flag's range (world::world_progress_flag) that the maps' own scripts turn off again: Set Event
+// Flag or Batch Set Event Flags off or flipped, and the event value counters, with each event's parameters taken from
+// its Initialize Event lines. They are states, not progress: a lift's end (Firelink's 11020302, the Demon Ruins'
+// 11410401, New Londo's 11600201-11600231), an object's position or toggle (Sen's Fortress, the Duke's Archives, the
+// DLC), a pulse that one event sets and the next clears (the Undead Burg's 11010605), the flags a map's load resets
+// (event 0: the Catacombs' 11300000, Anor Londo's 11510301-11510304), random rolls (11026211-11026213), and events that
+// other events re-arm (11010782, 11810211). They were generated from both games' map scripts on 2026-12-03: PTDE's 84,
+// and Remastered's 142, which adds its Battle of Stoicism and other events of its own; PTDE never sets those.
+constexpr int kScriptClearedFlags[] = {
+    11000000, 11000050, 11009000, 11009001, 11009002, 11009010, 11009011, 11009012, 11010050, 11010605, 11010782,
+    11010791, 11020302, 11026211, 11026212, 11026213, 11100050, 11100410, 11200050, 11200210, 11200211, 11200212,
+    11200213, 11200215, 11210063, 11210064, 11210065, 11210066, 11210067, 11210068, 11210069, 11210070, 11210071,
+    11210072, 11210073, 11210080, 11210101, 11210111, 11210121, 11210131, 11210141, 11210340, 11210341, 11210342,
+    11210343, 11210344, 11210345, 11210709, 11210810, 11211900, 11212778, 11212785, 11214350, 11214351, 11214352,
+    11214353, 11214354, 11214355, 11214356, 11214357, 11214358, 11214359, 11217060, 11217070, 11217080, 11217090,
+    11218000, 11218001, 11218102, 11218103, 11218145, 11218348, 11218349, 11218350, 11218351, 11218352, 11218353,
+    11218360, 11218501, 11218502, 11218503, 11218504, 11218505, 11218506, 11218511, 11218512, 11218513, 11218514,
+    11218515, 11218516, 11218990, 11218991, 11218992, 11218993, 11218994, 11218995, 11218996, 11218997, 11218998,
+    11218999, 11219000, 11219902, 11300000, 11300050, 11300402, 11300403, 11310000, 11310050, 11310060, 11313398,
+    11313399, 11400080, 11410050, 11410401, 11500050, 11500101, 11500803, 11500806, 11500809, 11500812, 11510050,
+    11510150, 11510301, 11510302, 11510303, 11510304, 11510460, 11600050, 11600201, 11600211, 11600221, 11600231,
+    11700050, 11700100, 11700102, 11700205, 11810112, 11810211, 11810220, 11810310, 11810314, 11810315
+};
+
+bool script_cleared_flag(int id) {
+    return std::binary_search(std::begin(kScriptClearedFlags), std::end(kScriptClearedFlags), id);
+}
+
 void before_set_flag(int id) {
     g_old_value = -1;
     g_drop_old = -1;
@@ -1592,10 +1620,25 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
     // An NPC's step another player's game made goes home when the NPC stood on the same step at home as in the host's
     // world (npc_alignment 1, the user's choice 2026-11-25: as a step our own game makes); one that does not line up
     // stays in the host's world, as before.
+    // Witnessed progress only ever adds (2026-12-03). Until now an off went home as well. A debug reset of the Burg
+    // gate's 11010621 on a host turned it off in the guest's own world (xplay18), and the maps' scripts turn off states
+    // in these ranges in normal play (kScriptClearedFlags). Neither undoes anything at home now. Another player's off
+    // never goes home, and neither do those states, on or off: the guest's own world's scripts decide them there.
+    // An NPC's aligned step keeps both: its old state's off is part of the step.
     if (g_applying_remote) {
         const bool boss = world::boss_defeat_flag(id);
         const bool npc_step = id >= 1000 && id <= 1999 && g_npc_aligned == 1;
         if (!boss && (g_state.invader || !(world::goes_home_witnessed(id) || npc_step))) return;
+        if (!npc_step && (!(value & 0xFF) || script_cleared_flag(id))) {
+            static int lines = 0;
+            if (++lines <= 40) {
+                LOG_INFO("[coop] Flag %d %s in the host's world, from another player's game: not taken home (%s)", id,
+                         (value & 0xFF) ? "on" : "off",
+                         (value & 0xFF) ? "a state the maps' scripts turn off again; ours decide it at home"
+                                        : "witnessed progress only adds");
+            }
+            return;
+        }
     }
     // An NPC's step that does not line up with their state at home (npc_alignment): not an NPC's death or another
     // named world event, which go home whatever the NPC's state there (the death clears the NPC's other states).

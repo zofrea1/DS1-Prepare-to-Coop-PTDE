@@ -4101,10 +4101,51 @@ void __fastcall hk_objact_test(uint8_t* cond, void* edx, float dt, uint8_t* even
     LOG_INFO("[coop] Lift %d: an invader pulled its lever %d: our game calls it for them", static_cast<int>(id), objact);
 }
 
+// Firelink's lift and New Londo's (kCrossLifts) run in every co-op game as in single player. After a trip Firelink's
+// waits for "the player" to be off its cars ("IF Outside Area" of 10000, lines 22-23 and 29-30) before it listens
+// again. Each game's copy tests its own player there, and the run of that wait reaches the other games, whose copies
+// take it at the same wait (the sync receiver 0xBC4000): the host standing elsewhere let the guest's copy go on while
+// the guest still stood on the car, the guest's copy restarted, found the guest on the car and called it again, and
+// the lift went up and down every 22 s for as long as anyone stood on it, alone or together (xplay14, 2026-12-03).
+// Alone, the lift waits until the player steps off; New Londo's lift, the other one the game keeps from multiplayer,
+// waits for every player ("IF All Players In/Outside Area", 3[07]). That wait now waits for every other player whose
+// character is here as well, as invader_lift_test does for the invaders: one rider off no longer sends it back
+// under the others.
+void rider_lift_test(uint8_t* cond, uint8_t* event) {
+    if (!seamless_rules() || g_remote.empty()) return;
+    if (cond[0x18] != 0 || cond[0x19] != 0 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000 || !(cond[8] & 1)) {
+        return;  // only an "outside" test our own player passes
+    }
+    uint32_t id32 = 0;
+    if (!read32(reinterpret_cast<uint32_t>(event) + kEventId, &id32)) return;
+    const int id = static_cast<int>(id32);
+    bool lift = false;
+    for (const CrossLift& l : kCrossLifts) lift = lift || l.event == id;
+    if (!lift) return;
+    const int area = *reinterpret_cast<int32_t*>(cond + 0x20);
+    for (const RemotePlayer& r : g_remote) {
+        if (!r.known || !r.chr) continue;
+        uint32_t hp = 0;
+        if (!read32(r.chr + 0x2D4, &hp) || static_cast<int>(hp) <= 0) continue;
+        const int pe = player_entity(r.chr);
+        if (!pe || !chr_in_region(pe, area)) continue;
+        cond[8] &= 0xFE;  // another player is still on it: not yet
+        static ULONGLONG last = 0;
+        const ULONGLONG t = GetTickCount64();
+        if (t - last > 10000) {
+            last = t;
+            LOG_INFO("[coop] Lift %d: another player's character %08X is still in area %d: it waits for every player "
+                     "to be off", id, r.chr, area);
+        }
+        return;
+    }
+}
+
 void __fastcall hk_region_side_test(uint8_t* cond, void* edx, float dt, uint8_t* event) {
     using TestFn = void(__fastcall*)(uint8_t*, void*, float, uint8_t*);
     reinterpret_cast<TestFn>(kRegionSideTest)(cond, edx, dt, event);
     if (cond && event && lift_rules()) invader_lift_test(cond, event);
+    if (cond && event && lift_rules()) rider_lift_test(cond, event);
     if (!g_lift_someone || !cond || !event || !lift_rules()) return;
     if (cond[0x18] != 0 || cond[0x19] != 1 || *reinterpret_cast<int32_t*>(cond + 0x1C) != 10000) return;
     const uint32_t ev = reinterpret_cast<uint32_t>(event);

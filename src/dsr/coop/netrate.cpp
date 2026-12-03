@@ -5,6 +5,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "rules.h"
 #include "netsample.h"  // the FPS Unlock's (fps-unlock/src/dsr/netsample.h): the send reload's one writer (D6)
 #include "state.h"  // the Remastered FPS Unlock's (fps-unlock/src/dsr/state.h): the frame step it hands the game
 
@@ -624,26 +625,32 @@ bool queued(uintptr_t table, uint32_t handle) {
 bool entity_active(uintptr_t chr);  // below
 
 // D81's diagnostics (xplay16: copies in the arriving game that had no states and that no resend reached). A character
-// as "handle entity HP map-entity distance", appended to `out` while it has room.
+// as "handle entity HP map-entity distance", and for one this game updates (an active map entity) our bid for it now
+// (rules.cpp net_priority: the game bids only for a character it updates), appended to `out` while it has room.
 constexpr uintptr_t kChrEntityId = 0x2B0;  // PTDE 0x208
 constexpr uintptr_t kChrHp = 0x3E8;        // PTDE 0x2D4
 void describe_chr(char* out, size_t cap, uint32_t handle, uintptr_t chr) {
     const size_t used = std::strlen(out);
-    if (used + 64 >= cap) return;
+    if (used + 72 >= cap) return;
     game::Vec3 at{}, me{};
     const bool placed = game::chr_position(chr, &at) && game::position(&me, nullptr);
     const float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
-    std::snprintf(out + used, cap - used, "%s%04X e%d hp%d %s %.0fm", used ? ", " : "", handle,
-                  *ptr<int32_t>(chr + kChrEntityId), *ptr<int32_t>(chr + kChrHp),
-                  entity_active(chr) ? "active" : "inactive", placed ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f);
+    const bool active = entity_active(chr);
+    char bid[20] = "";
+    if (active) std::snprintf(bid, sizeof(bid), " bid %u", rules::bid_for(chr));
+    std::snprintf(out + used, cap - used, "%s%04X e%d hp%d %s %.0fm%s", used ? ", " : "", handle,
+                  *ptr<int32_t>(chr + kChrEntityId), *ptr<int32_t>(chr + kChrHp), active ? "active" : "inactive",
+                  placed ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f, bid);
 }
 // An arrival walk's characters left out, by why: moved by another game (or by none), ours with no record, ours whose
 // record is not its states now (the game keeps it until they change), already on the list for the next packet.
 struct WalkSkips {
     int other, zero, stale, queued;
-    char zero_list[512], stale_list[512], other_list[1024];
+    char zero_list[512], stale_list[512];
 };
 WalkSkips g_skips;
+void log_others(uintptr_t table, uint32_t block, const char* who, bool later);  // below
+void others_later(uint32_t block, const char* who);
 
 // One frame of the walk, through the pages before `end`: true when it is through (or cannot go on).
 bool resend_walk(uintptr_t wcm, uintptr_t table, uint32_t end) {
@@ -667,14 +674,7 @@ bool resend_walk(uintptr_t wcm, uintptr_t table, uint32_t end) {
                 const uintptr_t moving = *ptr<uintptr_t>(chr + kChrMoving);
                 const uint32_t handle = g_resend_page << 11 | g_resend_index;
                 if (!moving || moving != *ptr<uintptr_t>(chr + kChrOwnAi)) {
-                    if (g_block_walk) {
-                        ++g_skips.other;
-                        const size_t used = std::strlen(g_skips.other_list);
-                        if (used + 8 < sizeof(g_skips.other_list)) {
-                            std::snprintf(g_skips.other_list + used, sizeof(g_skips.other_list) - used, "%s%04X",
-                                          used ? " " : "", handle);
-                        }
-                    }
+                    if (g_block_walk) ++g_skips.other;
                     continue;
                 }
                 const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
@@ -742,10 +742,8 @@ void resend_tick() {
                  "[%s]; %d of ours whose record is not their states now [%s]; %d already queued",
                  g_blocks[0].block, g_blocks[0].who, g_skips.other, g_skips.zero, g_skips.zero_list, g_skips.stale,
                  g_skips.stale_list, g_skips.queued);
-        if (g_skips.other) {
-            LOG_INFO("[coop] Map index %u at %s's arrival, moved by another game here: %s", g_blocks[0].block,
-                     g_blocks[0].who, g_skips.other_list);
-        }
+        log_others(table, g_blocks[0].block, g_blocks[0].who, false);
+        others_later(g_blocks[0].block, g_blocks[0].who);
     }
     g_block_walk = false;
     --g_block_count;
@@ -875,6 +873,81 @@ void watch_arrival(uintptr_t table, double c) {
     g_watch_block = -1;
 }
 
+// D81's diagnostics, the owner's side (xplay17): the copies of map index `block` another game moves here, split by
+// whether our game updates them (an active map entity: the game bids for it, our bid shown) or not (no bid from us:
+// the game's own priority, 0x330E70, says nothing for a character it does not update). Logged at the arrival's walk
+// and kWatchFor later, beside the arriving game's 10 s line: a copy on both games' lists at the same time is moved by
+// no game, and a bid above 0 for it in either game would mean the hand-out left it out.
+void log_others(uintptr_t table, uint32_t block, const char* who, bool later) {
+    static int lines = 0;
+    if (lines >= 100) return;
+    char updated[900] = "", idle[900] = "";
+    int n_updated = 0, n_idle = 0;
+    bool walked = false;
+    __try {
+        if (block < *ptr<uint32_t>(table + 8)) {
+            const uintptr_t page = *ptr<uintptr_t>(table + 0x10 + block * 8);
+            const uint32_t n = page ? *ptr<uint32_t>(page + kPageCount) : 0;
+            const uintptr_t chrs = page ? *ptr<uintptr_t>(page + kPageChrs) : 0;
+            const uintptr_t entries = chrs ? *ptr<uintptr_t>(chrs + 8) : 0;
+            if (entries && n <= 0x800) {
+                walked = true;
+                const uint32_t chr_count = *ptr<uint32_t>(chrs);
+                for (uint32_t idx = 0; idx < n && idx < chr_count; ++idx) {
+                    const uintptr_t chr = *ptr<uintptr_t>(entries + idx * 0x38);
+                    if (!chr) continue;
+                    const uintptr_t net = *ptr<uintptr_t>(chr + kChrNetAi);
+                    if (!net || *ptr<uintptr_t>(chr + kChrMoving) != net) continue;
+                    const uint32_t handle = block << 11 | idx;
+                    if (entity_active(chr)) {
+                        ++n_updated;
+                        describe_chr(updated, sizeof(updated), handle, chr);
+                        continue;
+                    }
+                    ++n_idle;
+                    const size_t used = std::strlen(idle);
+                    if (used + 6 < sizeof(idle)) {
+                        std::snprintf(idle + used, sizeof(idle) - used, "%s%04X", used ? " " : "", handle);
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (!walked || (!n_updated && !n_idle)) return;
+    ++lines;
+    LOG_INFO("[coop] Map index %u%s %s's arrival, moved by another game here: %d updated here [%s]; %d not updated "
+             "here (no bid from us) [%s]",
+             block, later ? ", 10 s after" : " at", who, n_updated, updated, n_idle, idle);
+}
+
+struct Later {
+    uint32_t block;
+    char who[96];
+    double due;
+};
+Later g_later[4];
+int g_later_count = 0;
+
+void others_later(uint32_t block, const char* who) {
+    if (g_later_count >= 4) return;
+    Later& l = g_later[g_later_count++];
+    l.block = block;
+    std::snprintf(l.who, sizeof(l.who), "%s", who ? who : "?");
+    l.due = clock_now() + kWatchFor;
+}
+
+void others_tick(uintptr_t table, double c) {
+    for (int i = 0; i < g_later_count;) {
+        if (c < g_later[i].due) {
+            ++i;
+            continue;
+        }
+        log_others(table, g_later[i].block, g_later[i].who, true);
+        g_later[i] = g_later[--g_later_count];
+    }
+}
+
 // The record of a handle, and its flag byte; false if the page does not hold it.
 bool record_of(uintptr_t table, uint32_t handle, uint32_t** rec, uint8_t** flags, uintptr_t* chr) {
     const uint32_t pi = handle >> 11, idx = handle & 0x7FF;
@@ -909,6 +982,7 @@ void rearm_tick() {
         g_rearm_count = 0;
         std::memset(g_page_ptr, 0, sizeof(g_page_ptr));
         g_my_block = g_watch_block = -1;
+        g_later_count = 0;
     }
     if (!table) return;
     const double c = clock_now();
@@ -982,6 +1056,7 @@ void rearm_tick() {
             }
         }
         watch_arrival(table, c);
+        others_tick(table, c);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

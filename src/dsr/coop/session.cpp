@@ -2817,9 +2817,9 @@ bool boss_fight_in_world() {
 // region we stand in (the collision's PlayRegionID, PlayerIns+0x354, PTDE +0x284; one point per play region in the
 // maps' MSBs). Where our play region has none (connecting stretches the multiplayer walls used to close, Firelink
 // Shrine, the Undead Asylum), the nearest point of our own map within kNearPoint across and kNearRise up or down;
-// with none in reach, false: host_answer then uses our last bonfire if it is in our map. Until 1.3.0 that was any
-// point within 50 m in a straight line: from Firelink, the New Londo Ruins' points below it, and the invader stood
-// behind a lift the host had not used yet.
+// with none in reach, false: host_answer then uses our last bonfire if it is in our map, else puts them on us. Until
+// 1.3.0 that was any point within 50 m in a straight line: from Firelink, the New Londo Ruins' points below it, and the
+// invader stood behind a lift the host had not used yet.
 // A blade of the Darkmoon arrives so too; up to 2.8.0 it stood on the host, wherever the host stood. PTDE's game keeps
 // the local player's own black invasion point in GameMan+0x24 (0xD6BB50: area/block * 10000 + 4000 + region, set on
 // every load); the one join it makes from no sign, type -11 (a dark spirit by 0xEA15B0), is stood there (0xEA1F40,
@@ -2965,12 +2965,11 @@ void host_answer(const Pending& p) {
         const auto& st = rules::state();
         // Where the joiner stands. A co-op guest: at our last bonfire, where we last rested there, else where their
         // game stands a player at that bonfire (kArrivalBonfire, rules::arm_join_bonfire), in whatever map it is (the
-        // README's rule), unless that map is one they could not walk out of to us. An invader or a blade of the
-        // Darkmoon: at a black invasion point (invader_arrival), else at that bonfire only when it is in the map we
-        // stand in (they must be able to walk to us); with neither they are answered busy. Never on our own spot, which
-        // can be inside an object (a PTDE guest put on its host by Firelink Shrine's lever stood inside it, 2026-12-02
-        // 20:54), but for a co-op guest when we have no bonfire to give, or of 2.8.0 when we have not rested at it: as
-        // 2.8.0 did.
+        // README's rule), unless that map is one they could not walk out of to us; else on us, as 2.8.0 did, which can
+        // be inside an object (a PTDE guest put on its host by Firelink Shrine's lever stood inside it, 2026-12-02
+        // 20:54). An invader or a blade of the Darkmoon: at a black invasion point (invader_arrival), else at that
+        // bonfire only when it is in the map we stand in (they must be able to walk to us), else on us, as 2.8.0 did
+        // (the user, 2026-12-03: never refused for want of a point; little risk for those roles).
         // A 2.8.0 joiner (p.arrival false) stands on the welcome's point whatever `arrival` says: for one, that point
         // is always in the welcome's map.
         const int bonfire = game::last_bonfire();
@@ -3011,16 +3010,11 @@ void host_answer(const Pending& p) {
                          bonfire, static_cast<uint32_t>(bonfire_map));
             }
         } else if (spirit) {
-            // Nowhere of the game's to stand them: no bonfire (a character that never rested), our last bonfire in
-            // another map, or a 2.8.0 joiner, who would stand on our spot. They ask again (kBusy), then go on to
-            // another world.
-            w.status = kBusy;
-            busy = std::string("no invasion point near us for ") +
-                   (p.protector ? "a blade of the Darkmoon" : "an invader") +
-                   (bonfire_map == -1     ? ", and no bonfire"
-                    : bonfire_map != our_map ? ", and our last bonfire is in another map"
-                                             : ", and their Prepare to Co-op (2.8.0 or older) cannot be stood at our "
-                                               "bonfire, where we have not rested");
+            LOG_INFO("[coop] %s arrives on us, as up to 2.8.0: %s", who,
+                     bonfire_map == -1        ? "no invasion point near us and no bonfire"
+                     : bonfire_map != our_map ? "no invasion point near us, and our last bonfire is in another map"
+                                              : "no invasion point near us, and their Prepare to Co-op (2.8.0 or "
+                                                "older) cannot be stood at our bonfire, where we have not rested");
         } else if (bonfire_map != -1 && !walk_out) {
             LOG_INFO("[coop] Our last bonfire %d is in the Undead Asylum, which a guest cannot walk out of: the guest "
                      "arrives on us, in map %08X", bonfire, static_cast<uint32_t>(map));
@@ -3037,10 +3031,8 @@ void host_answer(const Pending& p) {
         // The host, the admitted guests, and a joining guest (admitted just below).
         const int joining = !p.invade && !admitted(p.from) ? 1 : 0;
         w.coop_players = static_cast<uint8_t>(1 + coop_guest_count() + joining);
-        if (w.status == kOk) {
-            w.invitation_size = static_cast<uint32_t>(inv.size());
-            std::memcpy(w.invitation, inv.data(), inv.size());
-        }
+        w.invitation_size = static_cast<uint32_t>(inv.size());
+        std::memcpy(w.invitation, inv.data(), inv.size());
     }
     set_admitted(p.from, w.status == kOk);
     if (w.status == kOk && holder) {

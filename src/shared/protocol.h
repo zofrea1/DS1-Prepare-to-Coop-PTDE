@@ -697,8 +697,8 @@ struct HelloMore2 {
 // stands a player at Welcome.bonfire, by the game's own bonfire placement, the welcome's point only if that does
 // not take. A co-op guest is always stood at the bonfire when the welcome's map is that bonfire's (2026-12-02);
 // kArrivalBonfire says so for an invader or a blade of the Darkmoon, whose point is otherwise a black invasion point:
-// the host had none near it, and its last bonfire, in the host's map, stands in for one; never the host's own
-// spot.
+// the host had none near it, and its last bonfire, in the host's map, stands in for one (else the host's own spot,
+// as up to 2.8.0).
 constexpr uint8_t kArrivalPoint = 0;
 constexpr uint8_t kArrivalBonfire = 1;
 struct WelcomeMore2 {

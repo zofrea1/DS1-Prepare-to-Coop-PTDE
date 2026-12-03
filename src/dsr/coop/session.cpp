@@ -8477,9 +8477,13 @@ void carry_messages() {
         std::memcpy(&id, m.data() + pullitems::kIdAt, sizeof(id));
         ids.insert(id);
         OwnItem& o = g_own_messages[id];
+        uint32_t map = 0;
+        std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
         if (!o.seq) {
             o.seq = ++g_extra_seq;
             netlog::extra(true, kDbBloodMessage, pullitems::kMessageKind, m.data(), m.size(), 0);
+            LOG_INFO("[coop] Online extras: our message in m%02u_%02u is in our game's list of our own (%zu linked "
+                     "game(s) now)", map >> 24, (map >> 16) & 0xFF, links.size());
         }
         size_t n = 0;
         for (uint64_t to : links) {
@@ -8488,8 +8492,6 @@ void carry_messages() {
             ++n;
         }
         if (n) {
-            uint32_t map = 0;
-            std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
             LOG_INFO("[coop] Online extras: our message in m%02u_%02u went to %zu linked game(s)", map >> 24,
                      (map >> 16) & 0xFF, n);
         }

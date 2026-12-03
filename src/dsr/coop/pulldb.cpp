@@ -4,10 +4,14 @@
 // Remastered: the pull databases (pulldb.h). PTDE's games pass messages to each other as node packets (slot 1
 // 0xBDDF30, kind 0); Remastered's FrpgNetBloodMessageDb (FrpgNetManImp [0x1C8A9A0] + 0xB58; PTDE [0x137E204] + 0xB40)
 // sent its own to FromSoftware's server and asked the server for others' (online-extras-design.md section 3):
-//  * Writing one: the soapstone's write 0x797900 refuses while FrpgNetManImp +8 (online) is clear, which it always is
-//    here (D64: the game runs offline, cutoff.cpp). PTDE's game is online and takes it. Only that test goes (its jz
-//    becomes two nops), so the gate's other refusals stand. 0x7979A0 then keeps the write request (0x50 bytes) in the
-//    database's own list (+0x40, at most +0x70 = 6, the oldest dropped), and 0x797CD0 makes its item and places it.
+//  * Writing one: the soapstone's write (the kneel's event: player, a text chosen [0x1C88D98]+0x8B4, a place found
+//    [0x1C74E08]+0xBF0, then 0x797900; PTDE 0xE50930 -> 0xBDE240) refuses while FrpgNetManImp +8 (online) is clear,
+//    which it always is here (D64: the game runs offline, cutoff.cpp), and while +0x9EB or +0x9E9 is 1: the marks
+//    0x77C1B0 sets once a connection the game had is lost (PTDE +0x9DF, +0x9DD). All three are the connection, which
+//    is Prepare to Co-op's here, so the gate jumps past them (c587362 skipped only the first, and the write still
+//    did nothing in xplay21e). 0x7979A0 then keeps the write request (0x50 bytes) in the database's own list (+0x40,
+//    at most +0x70 = 6, the oldest dropped) and 0x797CD0 makes its item, adds it (0x797660) and places it
+//    (0x795740) at once: none of that waits for the server's answer, which only gives the item its server id (+0x40).
 //  * Registering it: 0x797CD0 has the item's register request built by 0x79D670 (item, &job) while the item has no
 //    server id (+0x40), and queues the job (0x1410DF4B0 skips a null one). The builder is detoured to build none:
 //    nothing goes to FromSoftware's server. Our own messages are read from the own list instead (own_messages).
@@ -20,7 +24,9 @@
 //    0x796E80 drops others' oldest above it, to 0x60.
 //  * Placing others' messages when their map loads: 0x7994E0 (db, block) places every item of the block's map while
 //    FrpgNetManImp +8 is set (and +0x9EB, +0x9E9 are not 1), else only our own; offline, others' messages vanished
-//    once their map was left and loaded again. The same +8 test goes there (its jz becomes two nops).
+//    once their map was left and loaded again. The same three tests go there (a jump past them).
+//  * Rating: reading a message keeps it for the rating menu (0x799960) and a rating goes to the server by the item's
+//    server id (0x799C70, 0x79A830); both only while connected, so ratings stay off here (not carried).
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
 // with the game's counts for each map they are in, the map we are in first.
 #include "pulldb.h"
@@ -69,17 +75,23 @@ constexpr size_t kRequestRead = 0x38;
 // +0x40) and +0x38 u32 its server area (item +0x44, which the list request counts by; 0 here, as it is offline).
 constexpr size_t kRecordSize = 0x3C;
 
-// The write's online test: cmp byte [rcx+8], 0 ; jz 0x797968 (refused).
+// The write's connection tests (rcx = FrpgNetManImp): cmp byte [rcx+8], 0 ; jz 0x797968 (refused) ; cmp byte
+// [rcx+9EBh], 1 ; jz 0x797968 ; cmp byte [rcx+9E9h], 1 ; jz 0x797968. The first becomes jmp 0x797926 (the write).
 constexpr uintptr_t kMessageGate = 0x79790E;
-static const uint8_t kMessageGateCode[6] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x54};
-constexpr uintptr_t kMessageGateJz = 0x797912;
-static const uint8_t kMessageGateJzCode[2] = {0x74, 0x54};
-static const uint8_t kTwoByteNop[2] = {0x66, 0x90};
-// The map-load placement's online test: cmp byte [r14+8], 0 ; jz 0x79956C (our own only).
+static const uint8_t kMessageGateCode[24] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x54, 0x80, 0xB9, 0xEB, 0x09, 0x00, 0x00,
+                                             0x01, 0x74, 0x4B, 0x80, 0xB9, 0xE9, 0x09, 0x00, 0x00, 0x01, 0x74, 0x42};
+static const uint8_t kMessageGateHead[2] = {0x80, 0x79};
+static const uint8_t kMessageGateJmp[2] = {0xEB, 0x16};
+// The map-load placement's (r14 = FrpgNetManImp): cmp byte [r14+8], 0 ; jz 0x79956C (our own only) ; cmp byte
+// [r14+9EBh], 1 ; jz 0x79956C ; cmp byte [r14+9E9h], 1 ; jnz 0x799575 (all). The first becomes jmp 0x799575.
 constexpr uintptr_t kMessageLoadPlace = 0x799551;
-static const uint8_t kMessageLoadPlaceCode[7] = {0x41, 0x80, 0x7E, 0x08, 0x00, 0x74, 0x14};
-constexpr uintptr_t kMessageLoadPlaceJz = 0x799556;
-static const uint8_t kMessageLoadPlaceJzCode[2] = {0x74, 0x14};
+static const uint8_t kMessageLoadPlaceCode[27] = {0x41, 0x80, 0x7E, 0x08, 0x00, 0x74, 0x14, 0x41, 0x80,
+                                                  0xBE, 0xEB, 0x09, 0x00, 0x00, 0x01, 0x74, 0x0A, 0x41,
+                                                  0x80, 0xBE, 0xE9, 0x09, 0x00, 0x00, 0x01, 0x75, 0x09};
+static const uint8_t kMessageLoadPlaceHead[2] = {0x41, 0x80};
+static const uint8_t kMessageLoadPlaceJmp[2] = {0xEB, 0x22};
+// FrpgNetManImp's connection state, logged when it changes: +8 online, +0x9E9 and +0x9EB the lost-connection marks.
+constexpr uintptr_t kNetOnlineAt = 0x8, kNetLostAt = 0x9E9, kNetLostToo = 0x9EB;
 // The register request's builder: mov r11, rsp ; push rbx ; sub rsp, 0C0h ; mov qword [rsp+28h], -2
 constexpr uintptr_t kMessageRegister = 0x79D670;
 static const uint8_t kMessageRegisterCode[20] = {0x4C, 0x8B, 0xDC, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00,
@@ -230,19 +242,35 @@ int deliver(uintptr_t db) {
     return added;
 }
 
+// The game's connection state, once and at each change (the tests the patches above jump past; for the logs).
+void log_net_state() {
+    uintptr_t dbs = 0;
+    uint8_t online = 0, lost = 0, lost_too = 0;
+    if (!read_ptr(va(kNetDbsVar), &dbs) || !dbs || !read8(dbs + kNetOnlineAt, &online) ||
+        !read8(dbs + kNetLostAt, &lost) || !read8(dbs + kNetLostToo, &lost_too)) {
+        return;
+    }
+    static int last = -1;
+    const int state = online << 16 | lost << 8 | lost_too;
+    if (state == last) return;
+    last = state;
+    LOG_INFO("[coop] Online extras: our game's own connection: online %u, lost marks %u %u (the message and "
+             "bloodstain paths go past these)", online, lost, lost_too);
+}
+
 }  // namespace
 
 bool install() {
     if (g_installed) return true;
     g_installed = true;
     bool ok = bytes_match(kMessageGate, kMessageGateCode, sizeof(kMessageGateCode)) &&
-              patch(kMessageGateJz, kMessageGateJzCode, kTwoByteNop, sizeof(kTwoByteNop));
+              patch(kMessageGate, kMessageGateHead, kMessageGateJmp, sizeof(kMessageGateJmp));
     if (!ok) {
         LOG_ERROR("[coop] Online extras: the game's message write (0x%llX) does not match this build (%s); messages "
                   "cannot be written here", static_cast<unsigned long long>(kMessageGate), last_error());
     }
     if (!bytes_match(kMessageLoadPlace, kMessageLoadPlaceCode, sizeof(kMessageLoadPlaceCode)) ||
-        !patch(kMessageLoadPlaceJz, kMessageLoadPlaceJzCode, kTwoByteNop, sizeof(kTwoByteNop))) {
+        !patch(kMessageLoadPlace, kMessageLoadPlaceHead, kMessageLoadPlaceJmp, sizeof(kMessageLoadPlaceJmp))) {
         LOG_ERROR("[coop] Online extras: the game's message placement at a map's load (0x%llX) does not match this "
                   "build (%s); others' messages show only until their map is loaded again",
                   static_cast<unsigned long long>(kMessageLoadPlace), last_error());
@@ -309,7 +337,9 @@ void message_received(const uint8_t* data) {
 
 void tick() {
     static double next = 0;
-    if (!g_installed || now() < next || !game::in_game() || game::loading() || game::loading_screen()) return;
+    if (!g_installed || !game::in_game()) return;
+    log_net_state();
+    if (now() < next || game::loading() || game::loading_screen()) return;
     const uintptr_t db = message_db();
     if (!db) return;
     float every = 0;

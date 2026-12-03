@@ -1156,6 +1156,9 @@ namespace {
 std::mutex g_lock;  // everything below
 FrameSender g_sender = nullptr;
 std::map<uint64_t, Peer> g_peers;  // the PTDE peers of our session (Hello game 0 from a protocol-10 build)
+// PTDE peers that left (peer_gone), until they come again: our game's last frames for one, sent in the frame it left,
+// reach from_game after it, and are counted apart (xplay14: every "to a peer not known as PTDE" was one such).
+std::set<uint64_t> g_gone;
 uint64_t g_ptde_host = 0;
 struct Pending {
     uint64_t from;
@@ -1245,6 +1248,7 @@ void peer_game(uint64_t peer, uint8_t game) {
         // it is busy).
         const auto [it, added] = g_peers.try_emplace(peer);
         it->second.host = peer == g_ptde_host;
+        g_gone.erase(peer);
         if (added) {
             LOG_INFO("[coop] Cross-play: %016llx runs PTDE; its game frames are translated here",
                      static_cast<unsigned long long>(peer));
@@ -1269,7 +1273,10 @@ void peer_game(uint64_t peer, uint8_t game) {
 
 void peer_gone(uint64_t peer) {
     std::lock_guard<std::mutex> lock(g_lock);
-    g_peers.erase(peer);
+    if (g_peers.erase(peer)) {
+        if (g_gone.size() >= 64) g_gone.clear();
+        g_gone.insert(peer);
+    }
     if (g_ptde_host == peer) g_ptde_host = 0;
     for (auto it = g_join_told.begin(); it != g_join_told.end();) it = it->first == peer ? g_join_told.erase(it) : ++it;
     for (auto it = g_in.begin(); it != g_in.end();) it = it->from == peer ? g_in.erase(it) : it + 1;
@@ -1406,7 +1413,7 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
         sender = g_sender;
         auto it = g_peers.find(to);
         if (it == g_peers.end()) {
-            note_drop(true, in.type, "to a peer not known as PTDE");
+            note_drop(true, in.type, g_gone.count(to) ? "to a PTDE player who left" : "to a peer not known as PTDE");
             return true;
         }
         Out out;

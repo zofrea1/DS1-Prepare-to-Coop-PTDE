@@ -2932,10 +2932,12 @@ void host_answer(const Pending& p) {
         const int bonfire_map = bonfire >= 0 ? game::bonfire_map(bonfire) : -1;
         const int our_map = static_cast<int>(static_cast<uint32_t>(game::map_id()) & 0xFFFF0000u);
         const bool spirit = p.invade || p.protector;
-        // The Undead Asylum is not left on foot, only by the crow's cutscene warp, which nothing shows working for a
-        // guest. Its bonfire can be our last one while we are out: the revisit's ride back to Firelink (event
-        // 11810150) keeps it (the first ride, 11810000, makes Firelink's 1022960 the last). A co-op guest put there
-        // could be stranded, so they arrive on us instead. Every other bonfire's map has a way out on foot.
+        // The Undead Asylum is not left on foot, only by the crow's cutscene warp. Its bonfire can be our last one
+        // while we are out: the revisit's ride back to Firelink (event 11810150) keeps it (the first ride, 11810000,
+        // makes Firelink's 1022960 the last). A guest rides back as we do (a session lets the ride play in every
+        // game: rules.cpp, kEventsNoMultiplay), and does after a death there, where their respawn stays until they
+        // rest; a join is not sent on that detour, so the guest arrives on us. Every other bonfire's map has a way
+        // out on foot.
         const bool walk_out = bonfire_map != kAsylumMap || bonfire_map == our_map;
         const bool use_bonfire = bonfire_map != -1 && (spirit ? bonfire_map == our_map : walk_out);
         const bool rested = use_bonfire && g_rest.valid && g_rest.bonfire == bonfire;

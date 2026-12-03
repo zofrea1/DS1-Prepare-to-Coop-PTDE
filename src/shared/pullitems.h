@@ -93,4 +93,169 @@ inline bool message_ok(const uint8_t* m, size_t size, uint64_t origin) {
     return id && map_ok(map) && place_ok(m + kPosAt, m + kAngleAt) && message_text_ok(text, word);
 }
 
+// A bloodstain: PTDE's FrpgNetBloodStainDb node packet, kind 0, its data (0x34 bytes and the replay):
+//   +0x00 its author, +0x10 u64 its id, +0x18 u32 its map, +0x1C its place, +0x28 its facing (as a message's)
+//   +0x2C u32 the replay's size, +0x30 u32 its compressed size, +0x34 the compressed replay (a zlib stream)
+// Remastered's server record keeps the first 0x2C bytes, then two server ids, the two sizes and the replay (+0x3C).
+// The games compress their own replays (deflate, level 9); Prepare to Co-op carries a replay as one stored block
+// (zlib_store) of its PTDE form, which either game's inflate reads. Each sender inflates its own game's replay (its
+// own bytes), so a receiver checks a linked game's replay whole without inflating anything (stain_replay).
+constexpr size_t kStainHead = 0x34;
+constexpr uint8_t kStainKind = 0;  // FrpgNetDbPacket +4 on PTDE (slot 1 0xBDB540 takes kind 0 only)
+constexpr size_t kStainRawAt = 0x2C, kStainSizeAt = 0x30;
+constexpr size_t kStainDataMax = 0x400 - kStainHead;  // NetExtra's data is at most 0x400 bytes (kNetExtraMax)
+
+// The replay (the ghost a bloodstain plays when touched; a wandering ghost's too): ReplayData's serialized form, which
+// each game inflates into 0x400 bytes (PTDE 0xBDA190, Remastered 0x79FD70) and reads (PTDE 0xDB59C0, Remastered
+// 0x413460):
+//   +0x00 u32 frames (Remastered takes 1..0x1C; PTDE's ReplayRecorder keeps as many: its debug menu, 0xE45C30, has
+//         0x1C entries), +0x04 u32, +0x08 u32 (the recorder's; copied as they are)
+//   +0x0C the frames: PTDE 0x10 bytes each, Remastered 0x14. The first 0x10 are the same in both (+0 / +4 the place
+//         and facing packed, 0x4717F0 / 0x14039AC60; +8 the animation, top bits 0x80000000 / 0xC0000000 an event;
+//         +0xC its time); Remastered's last four are read by neither game's player and are written as 0 here.
+//   then the look (PTDE 0xBFC530, Remastered 0x761F70): u32 +0x00, two bytes, 20 u32 equipment ids, then the body
+//         scale (five floats). PTDE keeps the body scale as its ChrBodyScale object, with the method table's address
+//         first (0x70 bytes in all); Remastered without it (0x6C bytes).
+//   then the name: 17 UTF-16 letters with a terminator among them (0x22 bytes)
+// The editions' replays are converted both ways (replay_to_dsr, replay_to_ptde): PTDE's form travels (D2).
+constexpr size_t kReplayHead = 0x0C, kReplayName = 0x22;
+constexpr uint32_t kReplayFramesMax = 0x1C;
+constexpr size_t kPtdeFrame = 0x10, kDsrFrame = 0x14, kPtdeLook = 0x70, kDsrLook = 0x6C;
+constexpr size_t kLookScaleAt = 0x58;      // the body scale (Remastered); PTDE has ChrBodyScale's table here
+constexpr uint32_t kPtdeBodyScaleVtable = 0x01186AC4;  // NS_FRPG::ChrBodyScale's method table in PTDE's image
+constexpr size_t kReplayMax = 0x400;       // the inflated replay's room in either game
+
+inline size_t replay_size(bool ptde, uint32_t frames) {
+    return kReplayHead + frames * (ptde ? kPtdeFrame : kDsrFrame) + (ptde ? kPtdeLook : kDsrLook) + kReplayName;
+}
+
+// A replay of the edition `ptde` (true: PTDE's form), `n` bytes: its frames (1..0x1C), its size exactly theirs, a
+// terminator in its name. 0 if it is not one.
+inline uint32_t replay_frames(bool ptde, const uint8_t* r, size_t n) {
+    uint32_t frames = 0;
+    if (!r || n < kReplayHead) return 0;
+    std::memcpy(&frames, r, 4);
+    if (frames < 1 || frames > kReplayFramesMax || n != replay_size(ptde, frames)) return 0;
+    const uint8_t* name = r + n - kReplayName;
+    for (size_t i = 0; i + 1 < kReplayName; i += 2) {
+        if (!name[i] && !name[i + 1]) return frames;
+    }
+    return 0;
+}
+
+// PTDE's replay (replay_frames(true) passed) in Remastered's form; returns its size.
+inline size_t replay_to_dsr(const uint8_t* p, uint32_t frames, uint8_t* out) {
+    std::memcpy(out, p, kReplayHead);
+    const uint8_t* in = p + kReplayHead;
+    uint8_t* o = out + kReplayHead;
+    for (uint32_t i = 0; i < frames; ++i, in += kPtdeFrame, o += kDsrFrame) {
+        std::memcpy(o, in, kPtdeFrame);
+        std::memset(o + kPtdeFrame, 0, kDsrFrame - kPtdeFrame);
+    }
+    std::memcpy(o, in, kLookScaleAt);                                     // to the body scale
+    std::memcpy(o + kLookScaleAt, in + kLookScaleAt + 4, kDsrLook - kLookScaleAt);  // its floats, not PTDE's table
+    std::memcpy(o + kDsrLook, in + kPtdeLook, kReplayName);
+    return replay_size(false, frames);
+}
+
+// Remastered's replay (replay_frames(false) passed) in PTDE's form; returns its size.
+inline size_t replay_to_ptde(const uint8_t* r, uint32_t frames, uint8_t* out) {
+    std::memcpy(out, r, kReplayHead);
+    const uint8_t* in = r + kReplayHead;
+    uint8_t* o = out + kReplayHead;
+    for (uint32_t i = 0; i < frames; ++i, in += kDsrFrame, o += kPtdeFrame) std::memcpy(o, in, kPtdeFrame);
+    std::memcpy(o, in, kLookScaleAt);
+    const uint32_t table = kPtdeBodyScaleVtable;  // as PTDE's game writes it
+    std::memcpy(o + kLookScaleAt, &table, 4);
+    std::memcpy(o + kLookScaleAt + 4, in + kLookScaleAt, kDsrLook - kLookScaleAt);
+    std::memcpy(o + kPtdeLook, in + kDsrLook, kReplayName);
+    return replay_size(true, frames);
+}
+
+inline uint32_t adler32(const uint8_t* d, size_t n) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + d[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return b << 16 | a;
+}
+
+// `n` bytes (at most 0xFFFF) as a zlib stream of one stored block (no compression; either game inflates it).
+// `out` needs n + 11 bytes. Returns the stream's size.
+inline size_t zlib_store(const uint8_t* in, size_t n, uint8_t* out) {
+    out[0] = 0x78;
+    out[1] = 0x01;
+    out[2] = 0x01;  // the final block, stored
+    out[3] = static_cast<uint8_t>(n);
+    out[4] = static_cast<uint8_t>(n >> 8);
+    out[5] = static_cast<uint8_t>(~n);
+    out[6] = static_cast<uint8_t>(~n >> 8);
+    std::memcpy(out + 7, in, n);
+    const uint32_t a = adler32(in, n);
+    for (int i = 0; i < 4; ++i) out[7 + n + i] = static_cast<uint8_t>(a >> (24 - 8 * i));
+    return n + 11;
+}
+
+// A zlib stream of stored blocks only (zlib_store's): its bytes into `out` (room `cap`); 0 if it is anything else
+// (another block type, a length that does not check, bytes left over, a wrong Adler-32).
+inline size_t zlib_unstore(const uint8_t* z, size_t n, uint8_t* out, size_t cap) {
+    if (n < 2 + 5 + 4 || (z[0] & 0x0F) != 8 || (z[0] >> 4) > 7 || (z[1] & 0x20) || ((z[0] << 8) | z[1]) % 31) return 0;
+    size_t at = 2, got = 0;
+    for (bool last = false; !last;) {
+        if (at + 5 > n) return 0;
+        const uint8_t head = z[at];
+        if ((head >> 1) != 0) return 0;  // stored only (and the header's other bits clear)
+        last = head & 1;
+        const size_t len = z[at + 1] | z[at + 2] << 8, nlen = z[at + 3] | z[at + 4] << 8;
+        if ((len ^ 0xFFFF) != nlen || at + 5 + len > n || got + len > cap) return 0;
+        std::memcpy(out + got, z + at + 5, len);
+        got += len;
+        at += 5 + len;
+    }
+    if (at + 4 != n) return 0;
+    const uint32_t a = adler32(out, got);
+    for (int i = 0; i < 4; ++i) {
+        if (z[at + i] != static_cast<uint8_t>(a >> (24 - 8 * i))) return 0;
+    }
+    return got;
+}
+
+// A carried bloodstain's replay (`size` bytes of the stain): its stored stream unstored into `out` (kReplayMax bytes),
+// as many bytes as the stain's replay size, a PTDE replay. Its frame count, 0 if it is not one.
+inline uint32_t stain_replay(const uint8_t* s, size_t size, uint8_t* out) {
+    if (!s || size <= kStainHead) return 0;
+    uint32_t raw = 0, packed = 0;
+    std::memcpy(&raw, s + kStainRawAt, sizeof(raw));
+    std::memcpy(&packed, s + kStainSizeAt, sizeof(packed));
+    if (packed != size - kStainHead) return 0;
+    const size_t got = zlib_unstore(s + kStainHead, packed, out, kReplayMax);
+    return got && got == raw ? replay_frames(true, out, got) : 0;
+}
+
+// A bloodstain from a linked game: well formed (its place as a message's, its replay as stain_replay reads it), and
+// its author is `origin`.
+inline bool stain_ok(const uint8_t* s, size_t size, uint64_t origin) {
+    if (!s || size <= kStainHead || size > kStainHead + kStainDataMax || !origin) return false;
+    if (author_id(s + kAuthorAt) != origin) return false;
+    uint64_t id = 0;
+    uint32_t map = 0;
+    std::memcpy(&id, s + kIdAt, sizeof(id));
+    std::memcpy(&map, s + kMapAt, sizeof(map));
+    if (!id || !map_ok(map) || !place_ok(s + kPosAt, s + kAngleAt)) return false;
+    uint8_t replay[kReplayMax];
+    return stain_replay(s, size, replay) != 0;
+}
+
+// A bloodstain to carry: `head` (its first kStainRawAt bytes: author, id, map, place, facing) and a PTDE replay of
+// `raw` bytes (replay_frames passed), stored, into `out` (kStainHead + raw + 11 bytes). Returns the stain's size.
+inline size_t make_stain(const uint8_t* head, const uint8_t* replay, size_t raw, uint8_t* out) {
+    std::memcpy(out, head, kStainRawAt);
+    const size_t packed = zlib_store(replay, raw, out + kStainHead);
+    const uint32_t r = static_cast<uint32_t>(raw), p = static_cast<uint32_t>(packed);
+    std::memcpy(out + kStainRawAt, &r, sizeof(r));
+    std::memcpy(out + kStainSizeAt, &p, sizeof(p));
+    return kStainHead + packed;
+}
+
 }  // namespace pullitems

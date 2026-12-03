@@ -29,6 +29,22 @@
 //    server id (0x799C70, 0x79A830); both only while connected, so ratings stay off here (not carried).
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
 // with the game's counts for each map they are in, the map we are in first.
+// FrpgNetBloodStainDb (FrpgNetManImp + 0xB60, ctor 0x79DF20; PTDE [0x137E204] + 0xB44):
+//  * Our own: at a death 0x79EF80 makes the item (0x79F040 -> 0x79F220: 0x7A1540, its replay compressed by
+//    0x7A18A0), adds it to the items (0x79F340 -> 0x79ECD0) and keeps it in the own list (+0x40; the one before moves
+//    to +0x58), then has its register request built (0x7A2380, called at 0x79F194). 0x79EF80 refuses on the same
+//    three connection tests as the message write: the gate jumps past them. The builder is detoured to build none.
+//  * Others': every +0xBC s (param 0x23 +0x64) the update (0x79E440) asks the server for a list while connected
+//    (0x7A0320 -> 0x7A0A30: param +0x60, 8, an area, +0x5C, 0x20, in all), and each record of the reply becomes an
+//    item (0x7A1610: the node packet's first 0x2C bytes, two server ids, the replay's size and compressed size, the
+//    compressed replay at +0x3C) added by 0x79ECD0 (the game's check 0x7A1BE0, the same-author-and-id merge). The
+//    update keeps +0x38 (0x20) of them, the oldest others' dropped (+0x57), and puts the ones of our map near us
+//    in the placed list (+0x70) with no connection test.
+//  * Touched: 0x79FAD0 finds the stain among the placed ones (refused on the three tests: a jump past them); one
+//    with its replay is read (0x7A22F0: inflated into 0x400 bytes by 0x79FD70 -> 0x7A1A00, played), one without
+//    asks the server for it (GetDeadingGhost, 0x7A25D0, detoured to build none).
+// Ours go out with the replay inflated by the game (0x7A1A00) and turned into PTDE's form; the linked games' come in
+// as records at the list interval, with the game's counts, their replay in Remastered's form (pullitems.h).
 #include "pulldb.h"
 
 #include "game.h"
@@ -106,6 +122,39 @@ constexpr uintptr_t kParamListBest = 0xB8, kParamListMore = 0xBC, kParamAreaCap 
 constexpr uintptr_t kParamListTotal = 0x50;                                               // int: 40
 
 constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
+
+constexpr uintptr_t kStainDbAt = 0xB60;  // FrpgNetBloodStainDb (PTDE +0xB44)
+constexpr uintptr_t kStainItemsHead = 0x28, kStainItemsCap = 0x38, kStainOwnHead = 0x48, kStainListEvery = 0xBC;
+// An item (FrpgNetBloodStainDbItem, 0x70 bytes): +0x08 author (16), +0x18 id, +0x20 map, +0x24 / +0x28 server ids,
+// +0x2C place, +0x38 facing, +0x3C the replay's size, +0x40 its compressed size, +0x48 the compressed replay, +0x57
+// dropped. A record (0x7A1610): +0x00 the node packet's first 0x2C bytes, +0x2C / +0x30 server ids, +0x34 the
+// replay's size, +0x38 its compressed size, +0x3C the compressed replay.
+constexpr uintptr_t kStainAuthor = 0x08, kStainId = 0x18, kStainMap = 0x20, kStainPlace = 0x2C, kStainRaw = 0x3C,
+                    kStainDropped = 0x57;
+constexpr size_t kStainItemSize = 0x70;
+constexpr size_t kStainRecordRawAt = 0x34, kStainRecordSizeAt = 0x38, kStainRecordHead = 0x3C;
+constexpr uintptr_t kParamStainArea = 0x60, kParamStainTotal = 0x5C;  // ints: 8, 0x20
+constexpr size_t kStainsKept = 64;  // the linked games' stains kept for our lists (the server's part)
+// The write and the touch: the same three connection tests as the message write's, from the same jump on.
+constexpr uintptr_t kStainGate = 0x79EF8E;  // jz 0x79EFE4 three times; past them 0x79EFA6
+static const uint8_t kStainGateCode[24] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x50, 0x80, 0xB9, 0xEB, 0x09, 0x00, 0x00,
+                                           0x01, 0x74, 0x47, 0x80, 0xB9, 0xE9, 0x09, 0x00, 0x00, 0x01, 0x74, 0x3E};
+constexpr uintptr_t kStainTouch = 0x79FAD7;  // jz 0x79FB28 three times; past them 0x79FAEF
+static const uint8_t kStainTouchCode[24] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x4B, 0x80, 0xB9, 0xEB, 0x09, 0x00, 0x00,
+                                            0x01, 0x74, 0x42, 0x80, 0xB9, 0xE9, 0x09, 0x00, 0x00, 0x01, 0x74, 0x39};
+// The register request's builder: push rbx ; sub rsp, 80h ; mov qword [rsp+28h], -2
+constexpr uintptr_t kStainRegister = 0x7A2380;
+static const uint8_t kStainRegisterCode[18] = {0x40, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+                                               0x48, 0xC7, 0x44, 0x24, 0x28, 0xFE, 0xFF, 0xFF, 0xFF};
+// The replay request's builder: mov r11, rsp ; push rbx ; sub rsp, 110h ; mov qword [rsp+38h], -2
+constexpr uintptr_t kStainReplayRequest = 0x7A25D0;
+static const uint8_t kStainReplayRequestCode[20] = {0x4C, 0x8B, 0xDC, 0x53, 0x48, 0x81, 0xEC, 0x10, 0x01, 0x00,
+                                                    0x00, 0x48, 0xC7, 0x44, 0x24, 0x38, 0xFE, 0xFF, 0xFF, 0xFF};
+constexpr uintptr_t kStainInflate = 0x7A1A00;     // (item, out, room): the item's replay into `out`
+constexpr uintptr_t kStainFromRecord = 0x7A1610;  // (item, record, 0, 0)
+constexpr uintptr_t kStainAdd = 0x79ECD0;         // (db, item) -> the item if it went in (else freed)
+constexpr uintptr_t kGameAlloc = 0xCC3E10;        // (size, alignment, heap), as at 0x79F2DD
+constexpr uintptr_t kGameHeapVar = 0x1B68F70;
 
 // The soapstone's write, traced in the log (xplay21f: a message written did not register after d6b6be8). The kneel's
 // event (0x14035CD50, Arxan-split) calls 0x797900 only for the player (vt+0x150), with a text chosen (MenuMan
@@ -205,6 +254,112 @@ bool add_record(uintptr_t db, const uint8_t* record) {
 // One list round: for each map with messages kept, the map we are in first, as many as the game's request would ask
 // for there (its "best" and "more" counts, fewer when the map already holds messages, to its cap), at most the
 // reply's total in all. Returns how many went in; -1 if nothing was kept for any map.
+struct KeptStain {
+    std::vector<uint8_t> record;  // kStainRecordHead bytes and the stored replay in Remastered's form
+    uint32_t map;
+    double arrived;
+};
+std::map<std::pair<uint64_t, uint64_t>, KeptStain> g_stains;  // game thread: by (author, id)
+
+uintptr_t stain_db() {
+    uintptr_t dbs = 0, db = 0;
+    return read_ptr(va(kNetDbsVar), &dbs) && dbs && read_ptr(dbs + kStainDbAt, &db) ? db : 0;
+}
+
+bool inflate_stain(uintptr_t item, uint8_t* out) {
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, uint8_t*, uint32_t)>(va(kStainInflate))(
+            item, out, static_cast<uint32_t>(pullitems::kReplayMax));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// A record into the game's items as the list reply's are: the item made on the game's heap, then added (which frees
+// it when the game turns it down). True if it went in.
+bool add_stain_record(uintptr_t db, const uint8_t* record) {
+    __try {
+        uintptr_t heap = 0;
+        if (!read_ptr(va(kGameHeapVar), &heap) || !heap) return false;
+        const uintptr_t item =
+            reinterpret_cast<uintptr_t (*)(size_t, size_t, uintptr_t)>(va(kGameAlloc))(kStainItemSize, 8, heap);
+        if (!item) return false;
+        reinterpret_cast<uintptr_t (*)(uintptr_t, const uint8_t*, uintptr_t, uintptr_t)>(va(kStainFromRecord))(
+            item, record, 0, 0);
+        return reinterpret_cast<uintptr_t (*)(uintptr_t, uintptr_t)>(va(kStainAdd))(db, item) == item;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// An int of param 0x23, else its default.
+int32_t param_int(uintptr_t row, uintptr_t at, int32_t fallback) {
+    int32_t v = 0;
+    return row && read(row + at, &v) && v > 0 && v <= 1000 ? v : fallback;
+}
+
+// One list round for the bloodstains, as deliver() for the messages: for each map with stains kept, the map we are in
+// first, as many as the game's request asks for an area (fewer when the map already holds some), at most its total.
+int deliver_stains(uintptr_t db) {
+    if (g_stains.empty()) return -1;
+    std::set<std::pair<uint64_t, uint64_t>> have;
+    std::map<uint32_t, uint32_t> count;
+    each_value(db + kStainItemsHead, [&](uintptr_t item) {
+        uint8_t author[16];
+        uint64_t id = 0;
+        uint32_t map = 0;
+        uint8_t dropped = 0;
+        if (!read(item + kStainAuthor, author, sizeof(author)) || !read(item + kStainId, &id) ||
+            !read(item + kStainMap, &map) || !read8(item + kStainDropped, &dropped)) {
+            return;
+        }
+        have.insert({pullitems::author_id(author), id});
+        if (!dropped) ++count[map];
+    });
+    std::map<uint32_t, std::vector<const KeptStain*>> by_map;
+    for (const auto& k : g_stains) {
+        if (!have.count(k.first)) by_map[k.second.map].push_back(&k.second);
+    }
+    const uintptr_t row = network_param();
+    const uint32_t per_area = static_cast<uint32_t>(param_int(row, kParamStainArea, 8));
+    const int32_t total = param_int(row, kParamStainTotal, 0x20);
+    uintptr_t dbs = 0;
+    uint32_t here = 0xFFFFFFFF;
+    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
+    std::vector<uint32_t> maps;
+    if (by_map.count(here)) maps.push_back(here);
+    for (const auto& m : by_map) {
+        if (m.first != here) maps.push_back(m.first);
+    }
+    static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() * 7));
+    int added = 0;
+    std::string where;
+    for (uint32_t map : maps) {
+        if (added >= total) break;
+        const uint32_t holds = count[map];
+        uint32_t n = per_area > holds ? per_area - holds : 0;
+        n = (std::min)(n, static_cast<uint32_t>(total - added));
+        auto& list = by_map[map];
+        std::shuffle(list.begin(), list.end(), rng);
+        uint32_t in = 0;
+        for (const KeptStain* k : list) {
+            if (in >= n) break;
+            if (add_stain_record(db, k->record.data())) ++in;
+        }
+        if (!in) continue;
+        added += static_cast<int>(in);
+        char b[40];
+        std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u", where.empty() ? "" : ", ", in, map >> 24, (map >> 16) & 0xFF);
+        where += b;
+    }
+    if (added) {
+        LOG_INFO("[coop] Online extras: %d bloodstain(s) of other Prepare to Co-op players went into our game's list "
+                 "(%s; %zu kept)", added, where.c_str(), g_stains.size());
+    }
+    return added;
+}
+
 int deliver(uintptr_t db) {
     std::map<uint32_t, std::vector<const Kept*>> by_map;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -380,6 +535,35 @@ bool install() {
                   static_cast<unsigned long long>(kMessageRegister), last_error());
         ok = false;
     }
+    bool stains = true;
+    if (!bytes_match(kStainGate, kStainGateCode, sizeof(kStainGateCode)) ||
+        !patch(kStainGate, kMessageGateHead, kMessageGateJmp, sizeof(kMessageGateJmp))) {
+        LOG_ERROR("[coop] Online extras: the game's bloodstain write (0x%llX) does not match this build (%s)",
+                  static_cast<unsigned long long>(kStainGate), last_error());
+        stains = false;
+    }
+    if (!bytes_match(kStainTouch, kStainTouchCode, sizeof(kStainTouchCode)) ||
+        !patch(kStainTouch, kMessageGateHead, kMessageGateJmp, sizeof(kMessageGateJmp))) {
+        LOG_ERROR("[coop] Online extras: the game's bloodstain touch (0x%llX) does not match this build (%s)",
+                  static_cast<unsigned long long>(kStainTouch), last_error());
+        stains = false;
+    }
+    if (!detour(kStainRegister, kStainRegisterCode, sizeof(kStainRegisterCode),
+                reinterpret_cast<void*>(&hk_register))) {
+        LOG_ERROR("[coop] Online extras: the game's bloodstain register request (0x%llX) does not match this build "
+                  "(%s)", static_cast<unsigned long long>(kStainRegister), last_error());
+        stains = false;
+    }
+    if (!detour(kStainReplayRequest, kStainReplayRequestCode, sizeof(kStainReplayRequestCode),
+                reinterpret_cast<void*>(&hk_register))) {
+        LOG_ERROR("[coop] Online extras: the game's bloodstain replay request (0x%llX) does not match this build (%s)",
+                  static_cast<unsigned long long>(kStainReplayRequest), last_error());
+        stains = false;
+    }
+    if (stains) {
+        LOG_INFO("[coop] Online extras: bloodstains are made and touched here too; ours go to the Prepare to Co-op "
+                 "games we are linked with, and theirs come into our game's list at its own interval and counts");
+    }
     if (ok) {
         LOG_INFO("[coop] Online extras: messages are written here too; ours go to the Prepare to Co-op games we are "
                  "linked with, and theirs come into our game's list at its own interval and counts");
@@ -390,7 +574,12 @@ bool install() {
           sizeof(kMessageLoadPlaceHead));
     watch(kMessageRegister, "the message register request's detour", kMessageRegisterCode,
           sizeof(kMessageRegisterCode));
-    return ok;
+    watch(kStainGate, "the bloodstain write's connection tests", kMessageGateHead, sizeof(kMessageGateHead));
+    watch(kStainTouch, "the bloodstain touch's connection tests", kMessageGateHead, sizeof(kMessageGateHead));
+    watch(kStainRegister, "the bloodstain register request's detour", kStainRegisterCode, sizeof(kStainRegisterCode));
+    watch(kStainReplayRequest, "the bloodstain replay request's detour", kStainReplayRequestCode,
+          sizeof(kStainReplayRequestCode));
+    return ok && stains;
 }
 
 std::vector<std::vector<uint8_t>> own_messages() {
@@ -461,19 +650,97 @@ void message_received(const uint8_t* data) {
     }
 }
 
+std::vector<uint8_t> own_stain() {
+    static uintptr_t last_item = 0;
+    static uint64_t last_id = 0;
+    static std::vector<uint8_t> last;
+    const uintptr_t db = stain_db();
+    const uint64_t me = steam::self();
+    uintptr_t head = 0, node = 0, holder = 0, item = 0;
+    uint64_t id = 0;
+    if (!db || !me || !read_ptr(db + kStainOwnHead, &head) || !head || !read_ptr(head, &node) || !node ||
+        node == head || !read_ptr(node + 0x10, &holder) || !holder || !read_ptr(holder, &item) || !item ||
+        !read(item + kStainId, &id)) {
+        return {};
+    }
+    if (item == last_item && id == last_id) return last;  // inflated once
+    last_item = item;
+    last_id = id;
+    last.clear();
+    uint32_t map = 0, raw = 0;
+    uint8_t place[16];  // the place and the facing, as the node packet has them
+    uint8_t replay[pullitems::kReplayMax] = {};
+    if (!read(item + kStainMap, &map) || !read(item + kStainPlace, place, sizeof(place)) ||
+        !read(item + kStainRaw, &raw) || raw > sizeof(replay) || !inflate_stain(item, replay)) {
+        return last;
+    }
+    const uint32_t frames = pullitems::replay_frames(false, replay, raw);
+    if (!frames) {
+        LOG_INFO("[coop] Online extras: our bloodstain's replay (%u bytes) is not one we can carry; not sent", raw);
+        return last;
+    }
+    uint8_t ptde[pullitems::kReplayMax];
+    const size_t n = pullitems::replay_to_ptde(replay, frames, ptde);
+    uint8_t first[pullitems::kStainRawAt] = {};
+    pullitems::put_author(first + pullitems::kAuthorAt, me);
+    std::memcpy(first + pullitems::kIdAt, &id, sizeof(id));
+    std::memcpy(first + pullitems::kMapAt, &map, sizeof(map));
+    std::memcpy(first + pullitems::kPosAt, place, sizeof(place));
+    std::vector<uint8_t> out(pullitems::kStainHead + n + 11);
+    out.resize(pullitems::make_stain(first, ptde, n, out.data()));
+    if (pullitems::stain_ok(out.data(), out.size(), me)) last = std::move(out);
+    return last;
+}
+
+void stain_received(const uint8_t* data, size_t size) {
+    uint8_t ptde[pullitems::kReplayMax];
+    const uint32_t frames = pullitems::stain_replay(data, size, ptde);
+    if (!frames) return;
+    uint8_t dsr[pullitems::kReplayMax];
+    const size_t n = pullitems::replay_to_dsr(ptde, frames, dsr);
+    uint64_t id = 0;
+    std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
+    KeptStain& k = g_stains[std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id)];
+    k.record.assign(kStainRecordHead + n + 11, 0);
+    std::memcpy(k.record.data(), data, pullitems::kStainRawAt);  // author, id, map, place, facing; no server ids
+    const uint32_t raw = static_cast<uint32_t>(n);
+    const uint32_t packed = static_cast<uint32_t>(pullitems::zlib_store(dsr, n, k.record.data() + kStainRecordHead));
+    std::memcpy(k.record.data() + kStainRecordRawAt, &raw, sizeof(raw));
+    std::memcpy(k.record.data() + kStainRecordSizeAt, &packed, sizeof(packed));
+    std::memcpy(&k.map, data + pullitems::kMapAt, sizeof(k.map));
+    k.arrived = now();
+    while (g_stains.size() > kStainsKept) {
+        auto oldest = g_stains.begin();
+        for (auto it = g_stains.begin(); it != g_stains.end(); ++it) {
+            if (it->second.arrived < oldest->second.arrived) oldest = it;
+        }
+        g_stains.erase(oldest);
+    }
+}
+
 void tick() {
-    static double next = 0;
+    static double next = 0, next_stains = 0;
     if (!g_installed || !game::in_game()) return;
     log_net_state();
     watch_patches();
     trace_write();
-    if (now() < next || game::loading() || game::loading_screen()) return;
-    const uintptr_t db = message_db();
-    if (!db) return;
-    float every = 0;
-    if (!read(db + kMsgListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
-    const int added = deliver(db);
-    next = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+    if (game::loading() || game::loading_screen()) return;
+    if (now() >= next) {
+        if (const uintptr_t db = message_db()) {
+            float every = 0;
+            if (!read(db + kMsgListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
+            const int added = deliver(db);
+            next = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+        }
+    }
+    if (now() >= next_stains) {
+        if (const uintptr_t db = stain_db()) {
+            float every = 0;
+            if (!read(db + kStainListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
+            const int added = deliver_stains(db);
+            next_stains = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+        }
+    }
 }
 
 }  // namespace coop::pulldb

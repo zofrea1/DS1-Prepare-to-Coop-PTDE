@@ -8,12 +8,14 @@
 #include "crossplay.h"
 
 #include "../../src/shared/protocol.h"
+#include "../../src/shared/pullitems.h"
 #include "aimsync.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -985,6 +987,99 @@ void test_ptc_entities_bullets_floors() {
           "kItemDrop without remaps: as it was");
 }
 
+// A PTDE replay of `frames` frames: count, two words, frames, the look (ChrBodyScale's table at +0x58), a name.
+std::vector<uint8_t> ptde_replay(uint32_t frames) {
+    std::vector<uint8_t> r(pullitems::replay_size(true, frames));
+    for (size_t i = 0; i < r.size(); ++i) r[i] = static_cast<uint8_t>(i * 7 + 3);
+    std::memcpy(r.data(), &frames, 4);
+    const size_t look = pullitems::kReplayHead + frames * pullitems::kPtdeFrame;
+    const uint32_t table = pullitems::kPtdeBodyScaleVtable;
+    std::memcpy(r.data() + look + pullitems::kLookScaleAt, &table, 4);
+    uint8_t* name = r.data() + look + pullitems::kPtdeLook;
+    std::memset(name, 0, pullitems::kReplayName);
+    const char16_t text[] = u"Solaire";
+    std::memcpy(name, text, sizeof(text));
+    return r;
+}
+
+void test_stains() {
+    const uint8_t wiki[] = {'W', 'i', 'k', 'i', 'p', 'e', 'd', 'i', 'a'};
+    check(pullitems::adler32(wiki, sizeof(wiki)) == 0x11E60398u, "Adler-32 of \"Wikipedia\"");
+    const std::vector<uint8_t> p = ptde_replay(3);
+    check(p.size() == 0x9E + 3 * 0x10 && pullitems::replay_frames(true, p.data(), p.size()) == 3, "PTDE replay read");
+    uint8_t d[pullitems::kReplayMax] = {};
+    const size_t dn = pullitems::replay_to_dsr(p.data(), 3, d);
+    const size_t look = pullitems::kReplayHead + 3 * pullitems::kDsrFrame;
+    check(dn == 0x9A + 3 * 0x14 && pullitems::replay_frames(false, d, dn) == 3, "replay to Remastered: 0x14 a frame");
+    check(std::memcmp(d + pullitems::kReplayHead + pullitems::kDsrFrame, p.data() + pullitems::kReplayHead +
+                      pullitems::kPtdeFrame, pullitems::kPtdeFrame) == 0 &&
+              d[pullitems::kReplayHead + 0x10] == 0 && d[pullitems::kReplayHead + 0x13] == 0,
+          "replay frames copied, Remastered's last four bytes 0");
+    const size_t plook = pullitems::kReplayHead + 3 * pullitems::kPtdeFrame;
+    check(std::memcmp(d + look + pullitems::kLookScaleAt, p.data() + plook + pullitems::kLookScaleAt + 4, 0x14) == 0,
+          "body scale moved up over PTDE's table");
+    uint8_t back[pullitems::kReplayMax] = {};
+    const size_t bn = pullitems::replay_to_ptde(d, 3, back);
+    check(bn == p.size() && std::memcmp(back, p.data(), bn) == 0, "replay round trip (PTDE's table put back)");
+
+    uint8_t z[pullitems::kReplayMax + 16];
+    const size_t zn = pullitems::zlib_store(p.data(), p.size(), z);
+    uint8_t u[pullitems::kReplayMax] = {};
+    check(zn == p.size() + 11 && z[0] == 0x78 && z[1] == 0x01 && z[2] == 0x01, "zlib stored stream");
+    check(pullitems::zlib_unstore(z, zn, u, sizeof(u)) == p.size() && std::memcmp(u, p.data(), p.size()) == 0,
+          "zlib stored stream read back");
+    check(pullitems::zlib_unstore(z, zn - 1, u, sizeof(u)) == 0, "zlib stream cut short refused");
+    z[2] = 0x03;  // a fixed-Huffman block
+    check(pullitems::zlib_unstore(z, zn, u, sizeof(u)) == 0, "zlib compressed block refused");
+    z[2] = 0x01;
+    z[20] ^= 1;
+    check(pullitems::zlib_unstore(z, zn, u, sizeof(u)) == 0, "zlib stream with a wrong Adler-32 refused");
+    check(pullitems::zlib_unstore(z, zn, u, 10) == 0, "zlib stream larger than its room refused");
+
+    const uint64_t me = 0x0110000135EBA8D0ull;
+    uint8_t head[pullitems::kStainRawAt] = {};
+    pullitems::put_author(head, me);
+    const uint64_t id = 77;
+    const uint32_t map = 0x0A010000;
+    const float place[4] = {-47.9f, -21.8f, -35.6f, 1.5f};
+    std::memcpy(head + pullitems::kIdAt, &id, 8);
+    std::memcpy(head + pullitems::kMapAt, &map, 4);
+    std::memcpy(head + pullitems::kPosAt, place, 16);
+    std::vector<uint8_t> s(pullitems::kStainHead + p.size() + 11);
+    s.resize(pullitems::make_stain(head, p.data(), p.size(), s.data()));
+    check(s.size() == 0x34 + 0x9E + 3 * 0x10 + 11 && pullitems::stain_ok(s.data(), s.size(), me), "bloodstain made");
+    check(!pullitems::stain_ok(s.data(), s.size(), me + 1), "bloodstain of another author refused");
+    check(!pullitems::stain_ok(s.data(), s.size() - 1, me), "bloodstain cut short refused");
+    const std::vector<uint8_t> big = ptde_replay(pullitems::kReplayFramesMax);
+    std::vector<uint8_t> sb(pullitems::kStainHead + big.size() + 11);
+    sb.resize(pullitems::make_stain(head, big.data(), big.size(), sb.data()));
+    check(sb.size() <= protocol::kNetExtraMax && pullitems::stain_ok(sb.data(), sb.size(), me),
+          "bloodstain of 0x1C frames within NetExtra's 0x400 bytes");
+    std::vector<uint8_t> over = ptde_replay(pullitems::kReplayFramesMax + 1);
+    std::vector<uint8_t> so(pullitems::kStainHead + over.size() + 11);
+    so.resize(pullitems::make_stain(head, over.data(), over.size(), so.data()));
+    check(!pullitems::stain_ok(so.data(), so.size(), me), "bloodstain of 0x1D frames refused");
+    std::vector<uint8_t> lie = p;
+    const uint32_t more = 4;
+    std::memcpy(lie.data(), &more, 4);  // four frames claimed, three there
+    std::vector<uint8_t> sl(pullitems::kStainHead + lie.size() + 11);
+    sl.resize(pullitems::make_stain(head, lie.data(), lie.size(), sl.data()));
+    check(!pullitems::stain_ok(sl.data(), sl.size(), me), "bloodstain whose frame count is not its size refused");
+    std::vector<uint8_t> noname = p;
+    std::memset(noname.data() + noname.size() - pullitems::kReplayName, 'A', pullitems::kReplayName);
+    std::vector<uint8_t> sn(pullitems::kStainHead + noname.size() + 11);
+    sn.resize(pullitems::make_stain(head, noname.data(), noname.size(), sn.data()));
+    check(!pullitems::stain_ok(sn.data(), sn.size(), me), "bloodstain whose name has no end refused");
+    std::vector<uint8_t> far = s;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(far.data() + pullitems::kPosAt, &nan, 4);
+    check(!pullitems::stain_ok(far.data(), far.size(), me), "bloodstain at no place refused");
+    std::vector<uint8_t> bad_map = s;
+    const uint32_t m99 = 0x63000000;
+    std::memcpy(bad_map.data() + pullitems::kMapAt, &m99, 4);
+    check(!pullitems::stain_ok(bad_map.data(), bad_map.size(), me), "bloodstain of no map refused");
+}
+
 }  // namespace
 
 int main() {
@@ -1005,6 +1100,7 @@ int main() {
     test_handles_19_39_50();
     test_ptc_messages();
     test_ptc_entities_bullets_floors();
+    test_stains();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

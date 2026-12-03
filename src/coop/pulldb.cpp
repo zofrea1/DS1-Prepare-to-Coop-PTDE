@@ -11,6 +11,19 @@
 //    (0xBDD720, db + 0x24, at most +0x2C = 0x80), its placement when its map is loaded. `from` is not read. Called at
 //    the fixed address, not through the method table, so netlog's slot-1 hook does not count it as the node network's
 //    (session.cpp counts it, netlog::extra_arrived).
+// FrpgNetBloodStainDb ([0x137E204] + 0xB44, ctor 0xBDAF20; Remastered +0xB60):
+//  * Our own: at a death (0xE50A20, the replay recorded: 0x9E + 0x10 a frame, 0xE44D30, the look 0xBFC530) the gate
+//    0xBDB7F0 (FrpgNetManImp +8, not +0x9DF, not +0x9DD) hands it to 0xBDB700, which keeps only the newest in the
+//    +0x3C std::list (node +8 a holder {item, debug menu}; older ones to +0x4C) and adds the item (0xBDB330). The
+//    item (FrpgNetBloodStainDbItem, 0x48 bytes): +0x04 author, +0x14 id, +0x1C map, +0x20 place, +0x2C facing,
+//    +0x30 the replay's size, +0x34 its compressed size, +0x38 the compressed replay (0xBD97F0: deflate level 9).
+//  * A linked game's: slot 1 (0xBDB540, as the message's) takes kind 0 and hands the packet to 0xBDB4B0: the item
+//    from the data (0xBD9540: the node packet layout, pullitems.h), its add with the game's checks (0xBDB330: place,
+//    facing, the same-author-and-id merge). Touched, it is inflated into 0x400 bytes (0xBDA190 -> 0xBD9720) and read
+//    by 0xDB59C0, which trusts the frame count: a Remastered game's replay is taken only as the stored stream its
+//    sender makes, checked whole first (add_stain).
+//  * To a Remastered game our own goes with its replay inflated by the game's own inflate (0xBD9720: eax the item,
+//    the 0x400-byte buffer on the stack, ret 4) and stored (pullitems::make_stain), as every carried replay is.
 #include "pulldb.h"
 
 #include "hook.h"
@@ -31,6 +44,13 @@ constexpr uint32_t kNetManVar = 0x0137E204;
 constexpr uint32_t kMessageDbOffset = 0xB40;      // Remastered 0xB58
 constexpr uint32_t kMsgOwnHead = 0x3C;            // the own requests' list: its head node (node +8 the request)
 constexpr uint32_t kMessageReceive = 0x00BDDF30;  // slot 1
+constexpr uint32_t kStainDbOffset = 0xB44;        // Remastered 0xB60
+constexpr uint32_t kStainOwnHead = 0x3C;          // the own list: its head node (node +8 a holder, holder +0 the item)
+constexpr uint32_t kStainReceive = 0x00BDB540;    // slot 1
+// The item: +0x04 author (16), +0x14 id, +0x1C map, +0x20 place, +0x2C facing (the node packet's 0x2C bytes from
+// +0x04), +0x30 the replay's size, +0x34 its compressed size, +0x38 the compressed replay.
+constexpr uint32_t kStainItemHead = 0x04, kStainItemRaw = 0x30, kStainItemSize = 0x34, kStainItemData = 0x38;
+uint32_t g_stain_inflate = 0x00BD9720;  // eax = the item, push the 0x400-byte buffer; ret 4 (0xBDA190's call)
 constexpr uint32_t kPacketVtable = 0x011D6FE0;    // FrpgNetDbPacket
 
 struct Packet {
@@ -48,9 +68,42 @@ uint32_t message_db() {
     return read32(kNetManVar, &nm) && nm && read32(nm + kMessageDbOffset, &db) ? db : 0;
 }
 
-bool receive(uint32_t db, Packet* p) {
+uint32_t stain_db() {
+    uint32_t nm = 0, db = 0;
+    return read32(kNetManVar, &nm) && nm && read32(nm + kStainDbOffset, &db) ? db : 0;
+}
+
+bool read_bytes(uint32_t addr, uint8_t* out, size_t n) {
     __try {
-        reinterpret_cast<ReceiveFn>(kMessageReceive)(db, 0, 0, p);
+        std::memcpy(out, ptr<const uint8_t>(addr), n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// The game's inflate of an item's replay (`out`: 0x400 bytes).
+__declspec(naked) void __stdcall inflate_item(uint32_t /*item*/, uint8_t* /*out*/) {
+    __asm {
+        mov eax, [esp + 4]
+        push dword ptr [esp + 8]
+        call dword ptr [g_stain_inflate]
+        ret 8
+    }
+}
+
+bool inflate_stain(uint32_t item, uint8_t* out) {
+    __try {
+        inflate_item(item, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+bool receive(uint32_t slot1, uint32_t db, Packet* p) {
+    __try {
+        reinterpret_cast<ReceiveFn>(slot1)(db, 0, 0, p);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -91,7 +144,51 @@ bool add_message(const uint8_t* data) {
     p.kind = pullitems::kMessageKind;
     p.data = reinterpret_cast<uint32_t>(buf);
     p.size = sizeof(buf);
-    return receive(db, &p);
+    return receive(kMessageReceive, db, &p);
+}
+
+std::vector<uint8_t> own_stain() {
+    static uint32_t last_item = 0;
+    static uint64_t last_id = 0;
+    static std::vector<uint8_t> last;
+    const uint32_t db = stain_db();
+    const uint64_t me = steam::self();
+    uint32_t head = 0, node = 0, holder = 0, item = 0, raw = 0, size = 0, data = 0;
+    uint64_t id = 0;
+    if (!db || !me || !read32(db + kStainOwnHead, &head) || !head || !read32(head, &node) || node == head ||
+        !read32(node + 8, &holder) || !holder || !read32(holder, &item) || !item ||
+        !read_bytes(item + kStainItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id))) {
+        return {};
+    }
+    if (item == last_item && id == last_id) return last;  // inflated once
+    last_item = item;
+    last_id = id;
+    last.clear();
+    uint8_t first[pullitems::kStainRawAt];
+    uint8_t replay[pullitems::kReplayMax] = {};
+    if (!read32(item + kStainItemRaw, &raw) || !read32(item + kStainItemSize, &size) ||
+        !read32(item + kStainItemData, &data) || !data || !size || raw > sizeof(replay) ||
+        !read_bytes(item + kStainItemHead, first, sizeof(first)) || !inflate_stain(item, replay) ||
+        !pullitems::replay_frames(true, replay, raw)) {
+        return last;
+    }
+    std::vector<uint8_t> out(pullitems::kStainHead + raw + 11);
+    out.resize(pullitems::make_stain(first, replay, raw, out.data()));
+    if (pullitems::stain_ok(out.data(), out.size(), me)) last = std::move(out);
+    return last;
+}
+
+bool add_stain(const uint8_t* data, size_t size) {
+    const uint32_t db = stain_db();
+    uint8_t replay[pullitems::kReplayMax];
+    if (!db || !pullitems::stain_replay(data, size, replay)) return false;  // whole, as PTDE's reader trusts it
+    std::vector<uint8_t> buf(data, data + size);
+    Packet p{};
+    p.vtable = kPacketVtable;
+    p.kind = pullitems::kStainKind;
+    p.data = reinterpret_cast<uint32_t>(buf.data());
+    p.size = static_cast<uint32_t>(buf.size());
+    return receive(kStainReceive, db, &p);
 }
 
 }  // namespace coop::pulldb

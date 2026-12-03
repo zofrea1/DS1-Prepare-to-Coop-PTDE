@@ -2817,15 +2817,16 @@ bool boss_fight_in_world() {
 // region we stand in (the collision's PlayRegionID, PlayerIns+0x354, PTDE +0x284; one point per play region in the
 // maps' MSBs). Where our play region has none (connecting stretches the multiplayer walls used to close, Firelink
 // Shrine, the Undead Asylum), the nearest point of our own map within kNearPoint across and kNearRise up or down;
-// with none in reach, false: host_answer then uses our last bonfire. Until 1.3.0 that was any point within 50 m in a
-// straight line: from Firelink, the New Londo Ruins' points below it, and the invader stood behind a lift the host had
-// not used yet.
+// with none in reach, false: host_answer then uses our last bonfire if it is in our map. Until 1.3.0 that was any
+// point within 50 m in a straight line: from Firelink, the New Londo Ruins' points below it, and the invader stood
+// behind a lift the host had not used yet.
 // A blade of the Darkmoon arrives so too; up to 2.8.0 it stood on the host, wherever the host stood. PTDE's game keeps
 // the local player's own black invasion point in GameMan+0x24 (0xD6BB50: area/block * 10000 + 4000 + region, set on
 // every load); the one join it makes from no sign, type -11 (a dark spirit by 0xEA15B0), is stood there (0xEA1F40,
 // through 0xDE2240). Any other summon stands where its sign lay (0xDB4250, the only other writer of the join point).
 constexpr float kNearPoint = 30.0f;
 constexpr float kNearRise = 6.0f;
+constexpr int kAsylumMap = 0x12010000;  // m18_01, the Undead Asylum
 
 bool invader_arrival(game::InvasionPoint* ip, bool blade) {
     const char* who = blade ? "the blade of the Darkmoon" : "the invader";
@@ -2963,17 +2964,26 @@ void host_answer(const Pending& p) {
     if (w.status == kOk) {
         const auto& st = rules::state();
         // Where the joiner stands. A co-op guest: at our last bonfire, where we last rested there, else where their
-        // game stands a player at that bonfire (kArrivalBonfire, rules::arm_join_bonfire). An invader or a blade of
-        // the Darkmoon: at a black invasion point (invader_arrival), else at that bonfire too. Never on our own spot,
-        // which can be inside an object (a PTDE guest put on its host by Firelink Shrine's lever stood inside it,
-        // 2026-12-02 20:54), but for a co-op guest when we have no bonfire, or of 2.8.0 when we have not rested at it:
-        // as 2.8.0 did.
+        // game stands a player at that bonfire (kArrivalBonfire, rules::arm_join_bonfire), in whatever map it is (the
+        // README's rule), unless that map is one they could not walk out of to us. An invader or a blade of the
+        // Darkmoon: at a black invasion point (invader_arrival), else at that bonfire only when it is in the map we
+        // stand in (they must be able to walk to us); with neither they are answered busy. Never on our own spot, which
+        // can be inside an object (a PTDE guest put on its host by Firelink Shrine's lever stood inside it, 2026-12-02
+        // 20:54), but for a co-op guest when we have no bonfire to give, or of 2.8.0 when we have not rested at it: as
+        // 2.8.0 did.
         // A 2.8.0 joiner (p.arrival false) stands on the welcome's point whatever `arrival` says: for one, that point
         // is always in the welcome's map.
         const int bonfire = game::last_bonfire();
         const int bonfire_map = bonfire >= 0 ? game::bonfire_map(bonfire) : -1;
-        const bool rested = g_rest.valid && g_rest.bonfire == bonfire;
+        const int our_map = static_cast<int>(static_cast<uint32_t>(game::map_id()) & 0xFFFF0000u);
         const bool spirit = p.invade || p.protector;
+        // The Undead Asylum is not left on foot, only by the crow's cutscene warp, which nothing shows working for a
+        // guest. Its bonfire can be our last one while we are out: the revisit's ride back to Firelink (event
+        // 11810150) keeps it (the first ride, 11810000, makes Firelink's 1022960 the last). A co-op guest put there
+        // could be stranded, so they arrive on us instead. Every other bonfire's map has a way out on foot.
+        const bool walk_out = bonfire_map != kAsylumMap || bonfire_map == our_map;
+        const bool use_bonfire = bonfire_map != -1 && (spirit ? bonfire_map == our_map : walk_out);
+        const bool rested = use_bonfire && g_rest.valid && g_rest.bonfire == bonfire;
         const char* who = p.protector ? "The blade of the Darkmoon" : "The invader";
         game::Vec3 pos{};
         float angle = 0;
@@ -2991,7 +3001,7 @@ void host_answer(const Pending& p) {
             pos = g_rest.pos;
             angle = g_rest.angle;
             if (spirit) LOG_INFO("[coop] %s arrives at our last bonfire %d, where we rested", who, bonfire);
-        } else if (bonfire_map != -1 && p.arrival) {
+        } else if (use_bonfire && p.arrival) {
             // No rest at that bonfire since our game started (the rest point is not saved): their game stands them
             // there. Our position goes with it as the join point, used only if that placement does not take.
             arrival = kArrivalBonfire;
@@ -3001,14 +3011,19 @@ void host_answer(const Pending& p) {
                          bonfire, static_cast<uint32_t>(bonfire_map));
             }
         } else if (spirit) {
-            // Nowhere of the game's to stand them: no bonfire (a character that never rested), or a 2.8.0 joiner,
-            // who would stand on our spot. They ask again (kBusy), then go on to another world.
+            // Nowhere of the game's to stand them: no bonfire (a character that never rested), our last bonfire in
+            // another map, or a 2.8.0 joiner, who would stand on our spot. They ask again (kBusy), then go on to
+            // another world.
             w.status = kBusy;
             busy = std::string("no invasion point near us for ") +
                    (p.protector ? "a blade of the Darkmoon" : "an invader") +
-                   (bonfire_map == -1 ? ", and no bonfire"
-                                      : ", and their Prepare to Co-op (2.8.0 or older) cannot be stood at our bonfire, "
-                                        "where we have not rested");
+                   (bonfire_map == -1     ? ", and no bonfire"
+                    : bonfire_map != our_map ? ", and our last bonfire is in another map"
+                                             : ", and their Prepare to Co-op (2.8.0 or older) cannot be stood at our "
+                                               "bonfire, where we have not rested");
+        } else if (bonfire_map != -1 && !walk_out) {
+            LOG_INFO("[coop] Our last bonfire %d is in the Undead Asylum, which a guest cannot walk out of: the guest "
+                     "arrives on us, in map %08X", bonfire, static_cast<uint32_t>(map));
         }
         w.map = map;
         w.pos[0] = pos.x;
@@ -7567,8 +7582,8 @@ constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
 constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
 constexpr uintptr_t kBonfirePush = 0x7A4C30, kResonancePush = 0x7B1540;
 constexpr uintptr_t kBonfireDb = 0xB68, kResonanceDb = 0xB88;
-const uint8_t kRelayQueueCode[15] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
-                                     0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF};
+static const uint8_t kRelayQueueCode[15] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+                                            0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF};
 constexpr uint8_t kRelayEvent = 0, kRelayBonfire = 1, kRelayResonance = 2, kRelayVagrant = 3;
 constexpr uint8_t kPtdeKindEvent = 0, kPtdeKindVagrant = 2;  // FrpgNetDbPacket +4 on PTDE
 constexpr uint8_t kExtraRaw = 0x80;  // NetExtraMsg.kind: Remastered's relay bytes, not PTDE's layout

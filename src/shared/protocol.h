@@ -643,8 +643,13 @@ constexpr const char* kLobbyKeyCrossProtocol = "ptdesc_xproto";
 constexpr const char* kLobbyKeyXplay = "ptdesc_xplay";
 // D31: the Steam ids (decimal, comma-separated) of the games a host's game chose to link with for the online extras
 // (NetExtra, D4), "0" when it chose none; absent when the build takes no links. A game accepts a link's P2P session
-// from the games it chose and from those whose lobby names it here.
+// from the games it chose and from those whose lobby names it here. 2.9.0: a game alone in its own world with the
+// world closed publishes its links in an extras-only lobby, which says kLobbyKeyExtras "1".
 constexpr const char* kLobbyKeyLinks = "ptdesc_links";
+// 2.9.0: "1" on an extras-only lobby. It carries kLobbyKeyLinks, kLobbyKeyEdition, kLobbyKeyCrossProtocol,
+// "ptdesc_proto" and "ptdesc_mod", never "ptdesc" nor "ptdesc_key": the link searches and the usage census find it,
+// no search for a world to join or invade does.
+constexpr const char* kLobbyKeyExtras = "ptdesc_extras";
 
 // Message types, after kLizardsBack (62). D49: cross assumed 63 for GameFrame.
 constexpr uint8_t kGameFrame = 63;  // GameFrameMsg: one frame of the game's own session, on our channel (D1)

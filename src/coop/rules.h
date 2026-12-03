@@ -97,6 +97,9 @@ void gauge_boss_chrs(std::vector<uint32_t>* out);
 uint32_t chr_of_handle(uint32_t handle);
 // RemoteControl `chrstate ENTITY` (tests): the character's state in the log (HP, the disabled bit, flags, AI, mover).
 void log_chr_state(int entity);
+// RemoteControl `hitlog on|off` (tests): each of our player's hits on an enemy in the log, with the gate of the game's
+// hit (EnemyIns vt+0x22C) that stopped it or that it was applied. Off, the game's pointer is back. Returns the reply.
+const char* hit_log(bool on);
 // The character of an enemy's net handle (chr+0x78: block << 11 | place, the same in every game), 0 if none here.
 uint32_t chr_by_net_handle(uint32_t handle);
 // A guest: the host's last report of this character's HP (the game's HP sync, 0xE40FE0), -1 none.

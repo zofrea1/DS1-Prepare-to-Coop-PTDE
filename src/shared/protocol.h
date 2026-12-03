@@ -535,7 +535,9 @@ struct HelloMore {
     uint8_t protector;    // 2.8.0: the joiner comes as a blade of the Darkmoon, to a world under invasion (no password)
     uint8_t forest;       // 2.8.0: the invader is a Forest Hunter summoned by the covenant (0 from older games)
     uint8_t arrival;      // after 2.8.0: 1, the joiner can be stood at the host's bonfire (WelcomeMore2.arrival); a
-                          // 2.8.0 joiner (0) stands on the welcome's point, so that point must be in the welcome's map
+                          // 2.8.0 joiner (0) stands on the welcome's point, so that point must be in the welcome's map.
+                          // A 2.9.0 PTDE host also reads 0 as a game without cross-play (g_pre_cross, kEditionMix),
+                          // so every later hello, whatever the joiner's role, must keep setting it to 1.
 };
 // 1.6.0, group invasions.
 // The group messages' fixed room (their layout: older games read the fields after it at the same place).

@@ -75,8 +75,8 @@ constexpr uintptr_t kChrNetHandle = 0xDC;  // PTDE 0x78
 constexpr uintptr_t kChrEntityId = 0x2B0;  // PTDE 0x208
 constexpr uintptr_t kChrNoNetSync = 0x59C; // PTDE 0x428
 constexpr uintptr_t kChrHp = 0x3E8;        // PTDE 0x2D4
-constexpr uintptr_t kChrManipulator = 0x70;  // PTDE 0x2C (likely, as rules_part2.cpp: the log only)
-constexpr uintptr_t kChrNetAi = 0x578;       // PTDE 0x414 (likely, as rules_part2.cpp: the log only)
+constexpr uintptr_t kChrManipulator = 0x70;  // PTDE 0x2C (likely, as rules.cpp: the log only)
+constexpr uintptr_t kChrNetAi = 0x578;       // PTDE 0x414 (likely, as rules.cpp: the log only)
 constexpr int kTeamEnemy = 6;
 constexpr uintptr_t kEnemyVtable = 0x1322E68;  // PTDE 0x0118979C EnemyIns
 constexpr int kMaxShown = 192;
@@ -138,7 +138,7 @@ bool meets(const uint32_t* a, uintptr_t b) {
 
 // The enemy was handed to our game (0xE3E250: the handle chr+0x78 -> block (bits 11..15), index (0..10); the entry
 // >= 0 is ours).
-// Remastered (0x371860 -> 0x3517D0 -> 0x350AD0, rules_part2.cpp): the handle chr+0xDC; the table WorldChrMan+0x528,
+// Remastered (0x371860 -> 0x3517D0 -> 0x350AD0, rules.cpp): the handle chr+0xDC; the table WorldChrMan+0x528,
 // its page count at +8 and pages at +0x10 (8 bytes each); a page's count at +0x10, its entries (shorts) at [+0x18].
 bool handed_here(uintptr_t wcm, uintptr_t chr) {
     uint32_t handle = 0, blocks = 0, n = 0;

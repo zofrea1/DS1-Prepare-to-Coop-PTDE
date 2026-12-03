@@ -478,7 +478,7 @@ bool install() {
     // call 0x3F8600 ; mov rdx,rax ; test rax,rax: the pickup's body finds the item first (PTDE sub esp,6Ch ; push ebx
     // ; mov ebx,[esp+74h], its entry)
     static const uint8_t kPickupBodyCode[11] = {0xE8, 0xB7, 0xD4, 0xFF, 0xFF, 0x48, 0x8B, 0xD0, 0x48, 0x85, 0xC0};
-    // 0x3FDB30 is detoured by rules_part2.cpp (per-player treasure, hk_item_remove) before we get here: its own bytes
+    // 0x3FDB30 is detoured by rules.cpp (per-player treasure, hk_item_remove) before we get here: its own bytes
     // or that jump (SafetyHook's jmp rel32, or its 14-byte jmp [rip]). Until this was seen (PTDE) the check refused, and
     // no drop was ever shared (2026-11-01 test).
     uint8_t first = 0;

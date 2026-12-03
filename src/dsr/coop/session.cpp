@@ -1299,6 +1299,12 @@ constexpr uintptr_t kGdmNextChrType = 0x9C;   // PTDE GameDataMan +0x60
 // The join step a guest's game holds in the host's world (game.h kSessJoinStep: Remastered numbers from 3 on one
 // higher than PTDE, whose 4 this is).
 constexpr int kJoinInWorld = 5;
+// The join step at which the game has asked for its reload into the host's world (PTDE 3; set by 0x50E970, called at
+// 0x49016F and 0x490196; PTDE 0xD6D0CE). The game's own leave then waits for that reload: 0x50C1D0 (PTDE 0xD2B060)
+// only marks the session's end (SessMan+0x338, PTDE +0x1C7) at this step, MoveMapStep (0x24E600; PTDE 0xEFC470) still
+// loads the host's world, its end makes the step 5 (0x24F4BA -> 0x50E9B0; PTDE 0xEFCC43), and the session's update
+// (0x50BD05; PTDE 0xD2EF63) then ends the session.
+constexpr int kJoinReload = 4;
 
 // ---------------------------------------------------------------- the game's frames (D1, Remastered)
 // Every frame of the game's own session (Remastered's DLNR: SteamSessionLight) goes through our channel as a
@@ -2466,6 +2472,9 @@ void finish(const std::wstring& why) {
     g_world_sent.clear();
     rules::set_host_world(false, false, 0);
     g_guest_bonfire = -1;
+    // A join's stand at the host's bonfire armed for a load that never came (a join left before its load): the next
+    // load at home took it for the join's (xplay15b: "Joined: this load (map 00000000, our own world) is not ...").
+    rules::arm_join_bonfire(-1);
     g_cut_map = -1;
     g_cut_own_map = -1;
     g_cut_follow_map = -1;
@@ -4751,13 +4760,20 @@ void guest_go_home(const std::wstring& why, const char* reason) {
     if (!why.empty()) say(why);
     auto& st = rules::state();
     st.leaving = true;
+    // Left once the game has asked for its reload into the host's world (kJoinReload): that reload is the game's to
+    // finish. The game's own leave below only marks the session's end until the reload is done; setting the step to 0
+    // here cut the reload off, and the game went to the title with its improper-quit notice (xplay15b, 2026-12-03: a
+    // Remastered guest whose PTDE host closed its game as the reload began). Home then goes from the host's world, as
+    // for a guest who is there.
+    const bool reload_ahead = game::join_step() == kJoinReload;
     if (game::session_state() != 0) game::leave_session();
-    game::set_join_step(0);
+    if (!reload_ahead) game::set_join_step(0);
     if (g_lobby) steam::leave_lobby(g_lobby);
     g_lobby = 0;
-    if (game::loading() || !game::own_world()) {
-        // Still in the host's world (or in a load, which may be the game's own way out): the warp home is made
-        // once a character is in a map that is not ours (see GoingHome), never on top of a load.
+    if (reload_ahead || game::loading() || !game::own_world()) {
+        // Still in the host's world (or in a load, which may be the game's own way out, or with the game's reload
+        // into it still to come): the warp home is made once a character is in a map that is not ours (see
+        // GoingHome), never on top of a load.
         g_home_warp_sent = false;
         set_step(Step::GoingHome);
         if (game::in_game() && !game::loading() && !game::own_world()) warp_home();
@@ -4771,6 +4787,7 @@ void guest_go_home(const std::wstring& why, const char* reason) {
 // of time left the host's bonfire as our own last one.
 void undo_join_setup() {
     game::set_join_step(0);
+    rules::arm_join_bonfire(-1);
     reset_rules();
 }
 
@@ -4786,9 +4803,10 @@ bool retry_join() {
     g_join_retried = true;
     LOG_INFO("[coop] The join fell through before the load (session state 0, join step %d): asking %s again",
              game::join_step(), steam::persona(g_host).c_str());
-    // As before the join: guest_on_welcome set the rules that make us a guest or an invader (our own last bonfire it
-    // leaves alone).
+    // As before the join: guest_on_welcome set the rules that make us a guest or an invader and armed the join's stand
+    // at the host's bonfire (our own last bonfire it leaves alone).
     game::set_join_step(0);
+    rules::arm_join_bonfire(-1);
     reset_rules();
     g_hello_tries = 0;
     g_last_busy = false;
@@ -5185,7 +5203,8 @@ void guest_tick() {
                 break;
             }
             if (!g_home_warp_sent && game::in_game() && !game::loading() && !game::own_world()) warp_home();
-            if (game::in_game() && game::own_world() && !game::loading()) {
+            // At home with the game's reload into the host's world still to come (guest_go_home): that comes first.
+            if (game::in_game() && game::own_world() && !game::loading() && game::join_step() != kJoinReload) {
                 if (home_stand_pending()) break;
                 if (rules::state().own_chr_type >= 0 && game::chr_type() != rules::state().own_chr_type) {
                     LOG_INFO("[coop] Home as chr type %d (was %d before joining)", game::chr_type(),
@@ -5203,6 +5222,11 @@ void guest_tick() {
                 }
                 finish(L"");
             } else if (in_step > 120.0) {
+                if (game::own_world() && game::join_step() == kJoinReload) {
+                    // The reload never came: the step back to 0, as before the join, so the game's leave can end.
+                    LOG_INFO("[coop] The game's reload into the host's world never came: our join step is set back");
+                    game::set_join_step(0);
+                }
                 finish(L"");
             }
             break;

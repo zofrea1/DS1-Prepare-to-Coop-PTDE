@@ -146,6 +146,9 @@ std::string game_tag();
 void tick();
 // Test (stress "notice"): shows a line in the message box as the co-op's own notices are shown, on the next tick.
 void test_say(const std::string& utf8);
+// Test (stress "infohold MS"): as a guest, a fellow guest's Info is dropped until MS ms after the host says it arrived
+// (the host's word first, xplay21b); 0 ends it.
+void test_info_hold(int ms);
 
 // Requests (items, hotkeys). Each does nothing (and says why in the log) when it does not apply.
 void host();         // Blessed Eye Orb

@@ -5090,6 +5090,61 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
     return line;
 }
 
+// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
+// host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
+// games whose Steam connection was still being made). The line waits for that Info, at most kTagWaitS, then shows
+// with the tag known by then.
+struct UntaggedArrival {
+    uint64_t who;
+    const wchar_t* line;
+    std::wstring name;
+    double until;
+};
+std::vector<UntaggedArrival> g_untagged_arrivals;
+constexpr double kTagWaitS = 2.0;
+
+void say_arrival(uint64_t who, const wchar_t* line, const std::wstring& name) {
+    const PeerInfo* p = find_peer(who);
+    if (g_role == Role::Guest && edition_tag(who).empty() && (!p || p->pos_at == 0)) {
+        g_untagged_arrivals.push_back({who, line, name, now() + kTagWaitS});
+        return;
+    }
+    say(fmt(line, name + edition_tag(who)));
+}
+
+// Every frame: the waiting lines whose player's game came, or whose wait is over (dropped once we left the session).
+void untagged_arrivals_tick() {
+    if (g_role == Role::None) g_untagged_arrivals.clear();
+    for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
+        const std::wstring tag = edition_tag(it->who);
+        if (tag.empty() && now() < it->until) {
+            ++it;
+            continue;
+        }
+        say(fmt(it->line, it->name + tag));
+        it = g_untagged_arrivals.erase(it);
+    }
+}
+
+// Test (stress "infohold MS"): as a guest, a fellow guest's Info is dropped until MS ms after the host says it arrived,
+// so the host's word comes first, as in xplay21b. Set it before the other player joins (a player who was there
+// before us never arrives: its Info stays held); 0, the default, holds nothing.
+std::atomic<int> g_test_info_hold_ms{0};
+std::map<uint64_t, double> g_test_arrived;  // game thread: when the host said each player arrived, while a hold is set
+
+bool test_info_held(uint64_t from) {
+    const int ms = g_test_info_hold_ms.load();
+    if (ms <= 0 || g_role != Role::Guest || from == g_host) return false;
+    const auto it = g_test_arrived.find(from);
+    const bool held = it == g_test_arrived.end() || now() < it->second + ms / 1000.0;
+    static std::set<uint64_t> told;
+    if (held && told.insert(from).second) {
+        LOG_INFO("[coop] Test (infohold %d): %s's Info is held back until %d ms after the host says it arrived", ms,
+                 steam::persona(from).c_str(), ms);
+    }
+    return held;
+}
+
 void guest_arrived() {
     set_step(Step::InWorld);
     // Our respawn in the host's world: the host's bonfire (or our own rest there), in the game's last bonfire from here
@@ -7510,7 +7565,9 @@ std::vector<CrossOut> g_cross_out;     // frames the game sent off the game thre
 DWORD g_game_thread = 0;
 std::set<uint64_t> g_cross_peers;      // the Remastered players crossplay was told of (peer_game), game thread
 std::set<uint64_t> g_cross_joined;     // guest: other guests whose game joined (its frames came, or it arrived)
-std::set<uint64_t> g_cross_arrived;    // guest of a Remastered host: the PTDE players it told us arrived
+std::set<uint64_t> g_cross_arrived;    // guest of a Remastered host: the players it told us arrived
+// Both hold a player whatever its edition when it came; who is used is decided by remastered_peer when they are read,
+// so the player's newest word (Info, frames) routes it.
 
 bool remastered_peer(uint64_t id) {
     const auto it = g_peer_game.find(id);
@@ -8349,7 +8406,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         case kInfo: {
             Info m;
-            if (!as(&m)) return;
+            if (!as(&m) || test_info_held(from)) return;
             PeerInfo* p = peer(from);
             m.name[sizeof(m.name) - 1] = 0;
             m.char_name[16] = 0;
@@ -8480,10 +8537,15 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             if (m.who == steam::self()) return;
             unmark_lost(m.who);
-            if (g_role == Role::Guest && remastered_peer(m.who)) {
+            if (g_role == Role::Guest) {
+                // Its game joined ours, whatever edition it runs: cross_play_peers takes it if it runs Remastered,
+                // sync_ptde_fellows (a Remastered host's world) if PTDE, each by the player's newest word when it
+                // runs. The host's word can beat the player's own first Info (xplay21b: a Remastered fellow, its
+                // game not yet known here, was filed as PTDE once and never made a member when its Info came; its
+                // game waited for ours and left the session 13 s later).
                 g_cross_joined.insert(m.who);
-            } else if (g_role == Role::Guest && remastered_peer(g_host)) {
-                g_cross_arrived.insert(m.who);  // a PTDE player in a Remastered host's world (sync_ptde_fellows)
+                if (remastered_peer(g_host)) g_cross_arrived.insert(m.who);
+                if (g_test_info_hold_ms.load() > 0) g_test_arrived[m.who] = now();
             }
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the
@@ -8498,7 +8560,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 const wchar_t* line = m.invader ? (vengeance ? kMsgVengeance : forest ? kMsgForestInvaded : kMsgInvaded)
                                       : blade   ? (g_invade ? kMsgBladeHunts : kMsgBladeCame)
                                                 : kMsgJoined;
-                say(fmt(line, event_name(m) + edition_tag(m.who)));  // "Zofrea2 [Remastered] has joined!"
+                say_arrival(m.who, line, event_name(m));  // "Zofrea2 [Remastered] has joined!" (say_arrival)
             }
             break;
         }
@@ -10442,6 +10504,8 @@ std::mutex g_test_say_lock;
 std::vector<std::wstring> g_test_say;
 }  // namespace
 
+void test_info_hold(int ms) { g_test_info_hold_ms = ms > 0 ? ms : 0; }
+
 void test_say(const std::string& utf8) {
     std::lock_guard<std::mutex> lock(g_test_say_lock);
     g_test_say.push_back(text::widen(utf8));
@@ -10568,6 +10632,7 @@ void tick() {
     set_callbacks();
     steam::poll(on_message);
     pump_cross_play();
+    untagged_arrivals_tick();
     pump_extras();
     if (g_separation) {
         const int what = g_separation;

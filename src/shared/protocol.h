@@ -137,7 +137,19 @@ enum MsgType : uint8_t {
 // kBossFight (1.1.0): a co-op guest waits for the host's or a guest's boss fight to end (1.0.0 takes it as a refusal);
 // from 1.3.0 an invader of 1.3.0 or later gets it too (older invaders get kRefused). kCooldown (1.3.0, invaders of
 // 1.3.0 or later): the world was invaded lately (InvasionCooldown), WelcomeMore says for how long still.
-enum WelcomeStatus : uint32_t { kOk = 0, kFull = 1, kBusy = 2, kRefused = 3, kVersion = 4, kBossFight = 5, kCooldown = 6 };
+// kEditionMix (2.9.0, to a Remastered joiner only): a PTDE game of 2.8.0 or older is in the world, and it cannot play
+// beside the other edition (host_answer). An older PTDE joiner is never sent it: a co-op guest of 2.8.0 or older gets
+// kVersion when a Remastered player is in the world, an invader or a blade kRefused.
+enum WelcomeStatus : uint32_t {
+    kOk = 0,
+    kFull = 1,
+    kBusy = 2,
+    kRefused = 3,
+    kVersion = 4,
+    kBossFight = 5,
+    kCooldown = 6,
+    kEditionMix = 7,
+};
 // The first version whose invaders know kBossFight and kCooldown.
 constexpr const char* kRefusalsVersion = "1.3.0";
 // From 1.4.0 a co-op guest holds back its own flags until its copy of our world is ours (copy_hold_tick).

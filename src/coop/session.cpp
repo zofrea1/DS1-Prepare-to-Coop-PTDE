@@ -209,6 +209,9 @@ constexpr const wchar_t* kMsgJoinTimeout = L"Failed to find session";
 constexpr const wchar_t* kMsgBreakInTimeout = L"Failed to find session to invade";
 constexpr const wchar_t* kMsgConnectTimeout = L"Failed to connect";
 constexpr const wchar_t* kMsgNoOne = L"No sessions found";
+// 2.9.0: kEditionMix, from a host whose world holds a PTDE game of 2.8.0 or older.
+constexpr const wchar_t* kMsgEditionMix =
+    L"A player in that world needs Prepare to Co-op 2.9.0 to play with your edition";
 constexpr const wchar_t* kMsgBossFight = L"That world is in a boss fight. Try again when it is over";
 constexpr const wchar_t* kMsgCooldown = L"That world was invaded recently. Invaders can enter again in {}";
 constexpr const wchar_t* kMsgWorldFull = L"That world is full";
@@ -384,6 +387,9 @@ std::vector<uint64_t> g_admitted;
 // Cross-play (protocol 10, crossplay.cpp): each player's game as they said it (a joiner's Hello, the host's Welcome, a
 // player's Info or its game's own frames); absent is PTDE, as every older game is. Game thread.
 std::map<uint64_t, uint8_t> g_peer_game;
+// Host: the PTDE players whose hello came from a game without cross-play, 2.8.0 or older (its HelloMore.arrival is
+// 0: every later hello sets it). Such a game and a Remastered one are never let into our world together (host_answer).
+std::set<uint64_t> g_pre_cross;
 // Host: each co-op guest's own NPC phantoms (their kNpcSummons), until they leave.
 std::map<uint64_t, std::vector<summons::Phantom>> g_guest_npcs;
 // Host: InvasionCooldown. The invaders that arrived in our world (kArrived) until they leave it; the end of an
@@ -2828,6 +2834,9 @@ void knell_spied(uint64_t by) {
     say(kMsgKnellSpied);
 }
 
+bool remastered_peer(uint64_t id);  // below (cross-play)
+const PeerInfo* find_peer(uint64_t id);  // below
+
 void host_answer(const Pending& p) {
     Welcome w{};
     fill_header(&w, kWelcome);
@@ -2865,6 +2874,58 @@ void host_answer(const Pending& p) {
         LOG_INFO("[coop] A blade of the Darkmoon knocked: %s (%d invader(s) here, %d blade(s), DarkmoonProtectors %d)",
                  w.status == kOk ? "let in" : "turned away", invaders_here(0), protectors_here(p.from),
                  g_cfg.darkmoon_protectors);
+    }
+    // Both editions in one world need every game in it to have cross-play (2.9.0). A PTDE game of 2.8.0 or older
+    // (g_pre_cross) neither makes a Remastered player a member of its game's session nor reads kGameFrame, so the two
+    // would share the world without seeing each other. Nothing of the Remastered game's reaches the older game: its
+    // frames come only as kGameFrame, which an older game ignores, and the Remastered game sends nothing on Steam's
+    // game channel and drops what comes on it (dsr steam.cpp). The two are kept apart, whichever comes second.
+    std::string mix;
+    if (w.status == kOk) {
+        const bool joiner_remastered = remastered_peer(p.from);
+        const bool joiner_old = !joiner_remastered && g_pre_cross.count(p.from) > 0;
+        for (uint64_t id : g_admitted) {
+            if (id == p.from || !(joiner_old ? remastered_peer(id) : joiner_remastered && g_pre_cross.count(id))) {
+                continue;
+            }
+            const PeerInfo* q = find_peer(id);
+            const PeerInfo* j = find_peer(p.from);
+            auto version_of = [](const PeerInfo* x) {
+                return x && !x->mod.empty() ? x->mod : std::string("older than 2.9.0");
+            };
+            std::wstring line;
+            std::wstring middle;
+            if (joiner_old) {
+                // An older PTDE joiner: a co-op guest is told its own "Can't join: the host has Prepare to Co-op
+                // 2.9.0 ... Please update" (kVersion, our lobby's version); an invader or a blade tries another world.
+                w.status = p.invade || p.protector ? kRefused : kVersion;
+                mix = "Prepare to Co-op " + version_of(j) + " while " + steam::persona(id) + " plays Remastered";
+                // An invader stays an evil spirit (as show_hello_mismatch).
+                const std::wstring joiner = j && !j->char_name.empty() ? j->char_name : L"They";
+                const std::wstring theirs = j && !j->mod.empty() ? L"Prepare to Co-op " + text::widen(j->mod)
+                                                                 : std::wstring(L"an older Prepare to Co-op");
+                line = p.invade ? L"An evil spirit with " + theirs + L" can't invade"
+                                : L"A player with " + theirs + L" can't join";
+                middle = p.invade ? std::wstring(L"Invaders need Prepare to Co-op 2.9.0 while a Remastered player "
+                                                 L"is here")
+                                  : fit_or(joiner + L" needs Prepare to Co-op 2.9.0 while a Remastered player is here",
+                                           L"They need Prepare to Co-op 2.9.0 while a Remastered player is here");
+            } else {
+                // A Remastered joiner: kEditionMix, and its game says why.
+                w.status = kEditionMix;
+                mix = "Remastered, while " + steam::persona(id) + " has Prepare to Co-op " + version_of(q);
+                const std::wstring there = q && !q->char_name.empty() ? q->char_name : L"A player here";
+                line = p.invade ? L"An evil spirit from Remastered can't invade" : L"A Remastered player can't join";
+                middle = fit_or(there + L" needs Prepare to Co-op 2.9.0 to play with Remastered players",
+                                L"A player here needs Prepare to Co-op 2.9.0 to play with Remastered players");
+            }
+            auto told = g_version_notice.find(p.from);
+            if (told == g_version_notice.end() || now() - told->second >= 60.0) {
+                g_version_notice[p.from] = now();
+                flash(line, middle);
+            }
+            break;
+        }
     }
     // InvasionCooldown: no invader for a while after an invasion of our world ended. Checked before a boss fight: the
     // wait is the least the invader has to wait in any case.
@@ -3034,9 +3095,11 @@ void host_answer(const Pending& p) {
             }
             break;
         case kBusy: std::snprintf(why, sizeof(why), "busy (%s)", busy.c_str()); break;
-        case kRefused: std::snprintf(why, sizeof(why), "refused"); break;
+        case kRefused: std::snprintf(why, sizeof(why), "refused%s%s", mix.empty() ? "" : ": ", mix.c_str()); break;
         case kBossFight: std::snprintf(why, sizeof(why), "a boss fight"); break;
         case kCooldown: std::snprintf(why, sizeof(why), "invasion cooldown, %u s left", wait); break;
+        case kVersion: std::snprintf(why, sizeof(why), "another version: %s", mix.c_str()); break;
+        case kEditionMix: std::snprintf(why, sizeof(why), "both editions with an older game: %s", mix.c_str()); break;
         default: break;
     }
     LOG_INFO("[coop] Answered %s (%s, character '%s'): status %u, %s", steam::persona(p.from).c_str(),
@@ -4376,6 +4439,15 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         LOG_INFO("[coop] The host refused us (status %u: another Prepare to Co-op version)", w.status);
         const PeerVersion host = g_mismatch.active ? g_mismatch.host : lobby_version(g_lobby);
         end_mismatch(host);
+        return;
+    }
+    if (w.status == kEditionMix) {
+        // 2.9.0: a PTDE game of 2.8.0 or older is in that world, and it cannot play beside the other edition.
+        LOG_INFO("[coop] The host refused us: a player in its world has a Prepare to Co-op older than 2.9.0, which "
+                 "cannot play beside the other edition");
+        note_refusal(w.status, 0);
+        if (try_next_world("a player there cannot play beside the other edition")) return;
+        finish_search(kMsgEditionMix);
         return;
     }
     if (w.status != kOk) {
@@ -7589,6 +7661,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->protector = pending.protector;
             p->forest = pending.forest;
             p->max_players = pending.max_players;
+            if (cross || pending.arrival) {
+                g_pre_cross.erase(from);
+            } else {
+                g_pre_cross.insert(from);
+            }
             g_pending.push_back(pending);
             break;
         }

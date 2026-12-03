@@ -787,6 +787,12 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "chrstate %d: in the log", entity);
         return true;
     }
+    if (std::strcmp(cmd, "hitlog") == 0) {
+        // hitlog on|off: each of our player's hits on an enemy in the log, with the game's gate that stopped it.
+        const bool on = !std::strstr(line, " off");
+        std::snprintf(reply, size, "hitlog %s", rules::hit_log(on));
+        return true;
+    }
     if (std::strcmp(cmd, "knellprice") == 0) {
         // knellprice SIGN BLADE: the Death Knell's price now, as if we had gone to a summon sign (SIGN 1) or to a
         // co-operator (0), as a blade of the Darkmoon (BLADE 1) or not; no stagger (2.8.0 tests).

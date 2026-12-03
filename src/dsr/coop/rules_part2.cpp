@@ -3486,6 +3486,142 @@ void log_chr_state(int entity) {
              ai & 1, mover(chr), net, anim_probe(chr).c_str(), anim_layer(chr, 0), anim_layer(chr, 1), hx(ctrl));
 }
 
+// ---------------------------------------------------------------- our hits on enemies (RemoteControl `hitlog`)
+// As on PTDE (0xE805C0, EnemyIns vt+0x22C): the hit handler (vt+0x460, 0x327C10; PTDE vt+0x228) passes every hit to
+// vt+0x468 (0x3283D0, its entry an Arxan stub; traced with arxtrace.py), which applies it to this game's copy
+// (0x328950, PTDE 0xE7FC80) unless one of its gates stops it, in PTDE's order: bit 15 of the action controller's
+// word ([[chr+0x68]+0x48]+0xA4; PTDE [[+0x28]+0x2C]+0x84) sends the hit to the throw node's counter (0x323070, PTDE
+// 0xE80360); bit 14 lets only a hit of kind 2 (hit+0xB5, PTDE +0xB1) land; and while the throw node (chr+0x448, PTDE
+// +0x330) is in state 1, 3 or 5 (+0x20, PTDE +0x10) with its area on (+0x50, PTDE +0x40), the character must stand
+// within 5 cm of the node's anchor (+0x30, PTDE +0x20; 0x3AC7A0, PTDE 0xE06D40). Remastered also notes the last
+// player who hit the character (+0x320) after the hit. `hitlog on` swaps the slot for a wrapper that logs each of our
+// player's hits on an enemy (the same line as PTDE's); `hitlog off` puts the game's pointer back.
+namespace {
+constexpr uintptr_t kHitApplySlot = 0x1322E68 + 0x468;  // EnemyIns vt+0x468; PTDE 0x0118979C + 0x22C
+constexpr uintptr_t kHitApply = 0x3283D0;               // (chr, attacker, hit, flag byte); PTDE 0x00E805C0
+constexpr uintptr_t kHitAreaTest = 0x3AC7A0;            // (throw node) -> 1 inside its area; PTDE 0x00E06D40
+constexpr int kHitLogLines = 400;
+constexpr double kHitLater = 0.5;
+
+volatile LONG g_hit_log = 0;
+bool g_hit_swapped = false;
+volatile LONG g_hit_lines = 0;
+
+struct HitLater {
+    uintptr_t chr = 0;
+    uint32_t entity = 0;
+    int after = 0;
+    double at = 0;
+};
+std::vector<HitLater> g_hit_later;  // main thread only
+
+bool hit_area_test(uintptr_t node) {
+    __try {
+        return reinterpret_cast<bool (*)(uintptr_t)>(va(kHitAreaTest))(node);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+using HitApplyFn = void (*)(uintptr_t chr, uintptr_t attacker, uintptr_t hit, uintptr_t flag);
+
+void hk_hit_apply(uintptr_t chr, uintptr_t attacker, uintptr_t hit, uintptr_t flag) {
+    const auto apply = reinterpret_cast<HitApplyFn>(va(kHitApply));
+    if (!g_hit_log || !attacker || attacker != game::player() || g_hit_lines >= kHitLogLines) {
+        apply(chr, attacker, hit, flag);
+        return;
+    }
+    uintptr_t ctrl = 0, action = 0, node = 0;
+    uint32_t bits = 0, before = 0, entity = 0;
+    uint8_t kind = 0, state = 0, area = 0;
+    const bool have_bits = read_ptr(chr + kChrCtrl, &ctrl) && ctrl && read_ptr(ctrl + 0x48, &action) && action &&
+                           read32(action + 0xA4, &bits);
+    read8(hit + 0xB5, &kind);
+    read32(chr + kChrHp, &before);
+    read32(chr + kChrEntity, &entity);
+    float from_anchor = -1.0f;
+    if (read_ptr(chr + 0x448, &node) && node) {
+        read8(node + 0x20, &state);
+        read8(node + 0x50, &area);
+        float f[3] = {};
+        game::Vec3 at{};
+        if (read(node + 0x30, f, sizeof(f)) && game::chr_position(chr, &at)) {
+            const float dx = at.x - f[0], dy = at.y - f[1], dz = at.z - f[2];
+            from_anchor = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+    }
+    const char* gate = "applied";
+    if (!have_bits) {
+        gate = "? (no action controller)";
+    } else if ((bits >> 15) & 1) {
+        gate = static_cast<uint8_t>(flag) ? "action bit 15 with the flag: nothing" :
+                                            "action bit 15: to the throw node's counter, not the health";
+    } else if ((bits >> 14) & 1) {
+        gate = kind == 2 ? "applied (action bit 14, a kind 2 hit)" : "STOPPED by action bit 14 (only kind 2 lands)";
+    } else if (node && (state == 1 || state == 3 || state == 5)) {
+        gate = hit_area_test(node) ? "applied (inside the throw node's area)" : "STOPPED by the throw node's area test";
+    }
+    apply(chr, attacker, hit, flag);
+    uint32_t after = 0;
+    read32(chr + kChrHp, &after);
+    InterlockedIncrement(&g_hit_lines);
+    LOG_INFO("[coop] hitlog: our hit on %llX (entity %d, moved by %s): %s; HP %d -> %d; action word %08X (bit 14 %u, "
+             "bit 15 %u), hit kind %u, flag %u; throw node %llX state %u, area %u, %.2f m from its anchor",
+             hx(chr), static_cast<int>(entity), mover(chr), gate, static_cast<int>(before), static_cast<int>(after),
+             bits, (bits >> 14) & 1, (bits >> 15) & 1, kind, static_cast<uint8_t>(flag), hx(node), state, area,
+             from_anchor);
+    if (GetCurrentThreadId() == g_main_thread && g_hit_later.size() < 64) {
+        g_hit_later.push_back({chr, entity, static_cast<int>(after), seconds() + kHitLater});
+    }
+}
+
+// The health of the enemies we hit, 0.5 s later: a number that went back up was set again after the hit.
+void hit_log_tick() {
+    if (g_hit_later.empty()) return;
+    if (game::loading() || !g_hit_log) {
+        g_hit_later.clear();
+        return;
+    }
+    const double t = seconds();
+    for (auto it = g_hit_later.begin(); it != g_hit_later.end();) {
+        if (t < it->at) {
+            ++it;
+            continue;
+        }
+        uint32_t hp = 0, entity = 0;
+        if (read32(it->chr + kChrEntity, &entity) && entity == it->entity && read32(it->chr + kChrHp, &hp)) {
+            LOG_INFO("[coop] hitlog: %llX (entity %d) %.1f s later: HP %d (%d after the hit; the host's report %d)",
+                     hx(it->chr), static_cast<int>(entity), kHitLater, static_cast<int>(hp), it->after,
+                     host_reported_hp(it->chr));
+        }
+        it = g_hit_later.erase(it);
+    }
+}
+}  // namespace
+
+const char* hit_log(bool on) {
+    if (on) {
+        if (!g_hit_swapped) {
+            if (!swap_pointer(kHitApplySlot, kHitApply, reinterpret_cast<void*>(&hk_hit_apply))) {
+                LOG_ERROR("[coop] hitlog: EnemyIns vt+0x468 does not hold %llX; not on", hx(va(kHitApply)));
+                return "not on: the slot does not hold the game's function";
+            }
+            g_hit_swapped = true;
+        }
+        InterlockedExchange(&g_hit_lines, 0);
+        InterlockedExchange(&g_hit_log, 1);
+        LOG_INFO("[coop] hitlog on: each of our player's hits on an enemy is logged (at most %d lines)", kHitLogLines);
+        return "on";
+    }
+    InterlockedExchange(&g_hit_log, 0);
+    if (g_hit_swapped && swap_pointer_abs(va(kHitApplySlot), reinterpret_cast<uintptr_t>(&hk_hit_apply),
+                                          reinterpret_cast<void*>(va(kHitApply)))) {
+        g_hit_swapped = false;
+    }
+    LOG_INFO("[coop] hitlog off%s", g_hit_swapped ? " (the slot could not be put back; the wrapper only passes on)" : "");
+    return g_hit_swapped ? "off (the slot could not be put back)" : "off";
+}
+
 namespace {
 
 void boss_handover_tick() {
@@ -4813,6 +4949,7 @@ void tick() {
     anim_timeline_tick();
     party_team_tick();
     anim_watch_tick();
+    hit_log_tick();
     lead_tick();
     invader_walls_tick();
     if (!seamless_rules()) return;

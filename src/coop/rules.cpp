@@ -574,6 +574,9 @@ constexpr int kPlaceOnPoint = 2;
 // 0xEFAAA3 the sign's), MenuMan+0x1009 is set as both do, and the placement's end (0xEFACD0) takes it from there.
 constexpr int kPlaceAtPosition = 3;
 constexpr uint32_t kPlaceEnd = 0x00EFACD0;
+// The join's own load (arm_join_bonfire): the game's bonfire placement, with MenuMan+0x1009 set as the join point's
+// branch (0xEFA94C) sets it.
+constexpr int kPlaceJoinOnBonfire = 4;
 void* g_place_end = reinterpret_cast<void*>(kPlaceEnd);
 int g_place_kind = kPlaceAsGame;
 bool g_knell_armed = false;
@@ -783,6 +786,36 @@ int place_at_destination(uint32_t step) {
     return kPlaceAsGame;
 }
 
+// The join's own load. The game stands a summoned player on the join point (0xEFA944: someone else's world copies
+// GameMan+0xAB0 and checks nothing); in vanilla that point is the summon sign, where that player stood when they put
+// it down. Ours came from the host's welcome: where the host last rested, or, when the host had not rested at its last
+// bonfire since its game started, the host's own spot, wherever that was. A guest put on a host standing by Firelink
+// Shrine's lever stood inside the lever (2026-12-02 20:54, "floor none" from the start). A co-op guest is now stood
+// where the game stands a player at the host's last bonfire, by the game's own bonfire placement (0xEFAA0C: the
+// bonfire's spawn point, 0xDE2150, else the map's default point), as Crystal Eye Orb's text says.
+int g_join_bonfire = -1;  // armed for the join's load (-1 none)
+int place_join_at_bonfire(uint32_t step) {
+    if (g_join_bonfire < 0) return kPlaceAsGame;
+    const int bonfire = g_join_bonfire;
+    g_join_bonfire = -1;
+    const uint32_t gm = game::game_man();
+    uint32_t map = 0;
+    uint8_t own = 1;
+    if (!gm || !read8(gm + game::kGmOwnWorld, &own) || own != 0 || !read32(step + kStepWarpMap, &map) ||
+        static_cast<uint32_t>(game::bonfire_map(bonfire)) != (map & 0xFFFF0000u)) {
+        LOG_INFO("[coop] Joined: this load (map %08X, %s world) is not the join into bonfire %d's map; placed as it "
+                 "would be", map, own ? "our own" : "another's", bonfire);
+        return kPlaceAsGame;
+    }
+    *ptr<int>(gm + game::kGmLastBonfire) = bonfire;
+    *ptr<int>(gm + 0xB08) = -1;
+    *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
+    *ptr<uint8_t>(gm + 0xB00) = 0;
+    LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "
+             "welcome's point", bonfire, map);
+    return kPlaceJoinOnBonfire;
+}
+
 volatile LONG g_placements = 0;  // loads that reached their placement step (placements())
 
 int __stdcall place_choice(uint32_t step) {
@@ -800,6 +833,7 @@ int __stdcall place_choice(uint32_t step) {
         LOG_INFO("[coop] %s: this load (map %08X%s) is not the one armed (%08X); placed as it would be", g_knell_what,
                  read ? map : 0, g_place_bonfire ? ", a respawn" : "", static_cast<uint32_t>(g_knell_map));
     }
+    if (const int join = place_join_at_bonfire(step)) return join;
     if (place_at_bonfire()) return kPlaceOnBonfire;
     if (g_place_warp) return place_at_destination(step);
     return kPlaceAsGame;
@@ -851,8 +885,16 @@ __declspec(naked) void hk_place_choice() {
         je on_point
         cmp dword ptr [g_place_kind], 3  // kPlaceAtPosition
         je at_position
+        cmp dword ptr [g_place_kind], 4  // kPlaceJoinOnBonfire
+        je join_on_bonfire
         jmp g_place_orig
     on_bonfire:
+        jmp g_bonfire_place
+    join_on_bonfire:
+        // eax is not read by the bonfire placement before it loads it (0xEFAA18)
+        mov eax, 0x013786D0
+        mov eax, [eax]
+        mov byte ptr [eax + 0x1009], 1
         jmp g_bonfire_place
     on_point:
         jmp g_point_place
@@ -9079,5 +9121,7 @@ void place_next_load_home(int map, float x, float y, float z, float angle) {
     g_knell_what = "The way home";
     g_invader_knell_load = false;  // the way out of the invasion, not a load that stays in it
 }
+
+void arm_join_bonfire(int bonfire) { g_join_bonfire = bonfire; }
 
 }  // namespace coop::rules

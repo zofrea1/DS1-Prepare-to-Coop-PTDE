@@ -52,6 +52,7 @@ extern std::map<uintptr_t, int> g_boss_of_chr;  // PTDE 674
 extern bool g_reset_reload;                // PTDE 675
 extern bool g_trip_reload;                 // PTDE 676
 extern volatile LONG g_placements;         // PTDE 786
+extern int g_join_bonfire;                 // PTDE g_join_bonfire
 void arm_knell_place(int map, float x, float y, float z, float angle);  // PTDE 872
 void set_chr_type(uintptr_t pgd, int chr_type);                       // PTDE 916
 uint8_t look_of(uintptr_t chr);                                       // PTDE 962

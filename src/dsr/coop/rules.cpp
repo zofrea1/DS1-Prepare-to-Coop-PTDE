@@ -664,6 +664,9 @@ constexpr int kPlaceOnPoint = 2;
 constexpr int kPlaceAtPosition = 3;
 constexpr uintptr_t kPlaceEnd = 0x2516EB;        // PTDE 0x00EFACD0
 constexpr uintptr_t kSetMenuPlaced = 0x71D280;   // PTDE: mov byte ptr [[0x13786D0]+0x1009],1 (cl = 1)
+// The join's own load (arm_join_bonfire): the game's bonfire placement, with MenuMan+0x1105 set as the join point's
+// branch sets it.
+constexpr int kPlaceJoinOnBonfire = 4;
 bool g_knell_armed = false;
 int g_knell_map = -1;
 alignas(16) float g_knell_place[8] = {};
@@ -877,8 +880,38 @@ int place_at_destination(uintptr_t step) {
 }  // namespace
 
 volatile LONG g_placements = 0;  // loads that reached their placement step (placements())
+int g_join_bonfire = -1;  // armed for the join's load (-1 none; place_join_at_bonfire)
 
 namespace {
+// The join's own load (PTDE rules.cpp). The game stands a summoned player on the join point (the own-world call at
+// 0x25152E: someone else's world copies GameMan+0xAE0 and checks nothing; PTDE 0xEFA944, +0xAB0); in vanilla that
+// point is the summon sign, where that player stood when they put it down. Ours came from the host's welcome: where
+// the host last rested, or, when the host had not rested at its last bonfire since its game started, the host's own
+// spot, wherever that was. A PTDE guest put on a host standing by Firelink Shrine's lever stood inside the lever
+// (2026-12-02 20:54). A co-op guest is now stood where the game stands a player at the host's last bonfire, by the
+// game's own bonfire placement (0x25155F, PTDE 0xEFAA0C: the bonfire's spawn point, else the map's default point).
+int place_join_at_bonfire(uintptr_t step) {
+    if (g_join_bonfire < 0) return kPlaceAsGame;
+    const int bonfire = g_join_bonfire;
+    g_join_bonfire = -1;
+    const uintptr_t gm = game::game_man();
+    uint32_t map = 0;
+    uint8_t own = 1;
+    if (!gm || !read(gm + game::kGmOwnWorld, &own, 1) || own != 0 || !read32(step + kStepWarpMap, &map) ||
+        static_cast<uint32_t>(game::bonfire_map(bonfire)) != (map & 0xFFFF0000u)) {
+        LOG_INFO("[coop] Joined: this load (map %08X, %s world) is not the join into bonfire %d's map; placed as it "
+                 "would be", map, own ? "our own" : "another's", bonfire);
+        return kPlaceAsGame;
+    }
+    *ptr<int>(gm + game::kGmLastBonfire) = bonfire;
+    *ptr<int>(gm + kGmBonfirePoint) = -1;
+    *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
+    *ptr<uint8_t>(gm + kGmSignWarp) = 0;
+    LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "
+             "welcome's point", bonfire, map);
+    return kPlaceJoinOnBonfire;
+}
+
 int place_choice(uintptr_t step) {
     InterlockedIncrement(&g_placements);
     if (g_knell_armed) {
@@ -894,6 +927,7 @@ int place_choice(uintptr_t step) {
         LOG_INFO("[coop] %s: this load (map %08X%s) is not the one armed (%08X); placed as it would be", g_knell_what,
                  read ? map : 0, g_place_bonfire ? ", a respawn" : "", static_cast<uint32_t>(g_knell_map));
     }
+    if (const int join = place_join_at_bonfire(step)) return join;
     if (place_at_bonfire()) return kPlaceOnBonfire;
     if (g_place_warp) return place_at_destination(step);
     return kPlaceAsGame;
@@ -925,6 +959,10 @@ void hk_place_choice(Regs& r) {
             break;
         case kPlaceOnPoint:
             jump_rva(r, kPlacePoint);
+            break;
+        case kPlaceJoinOnBonfire:
+            game_fn<void (*)(uint8_t)>(kSetMenuPlaced)(1);  // as the join point's branch does
+            jump_rva(r, kPlaceBonfire);
             break;
         case kPlaceAtPosition:
             std::memcpy(reinterpret_cast<void*>(r.rbp - 0x30), &g_knell_place[0], 16);

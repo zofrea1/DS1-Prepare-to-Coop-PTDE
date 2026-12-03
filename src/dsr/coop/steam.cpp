@@ -525,7 +525,46 @@ void hk_set_member_data(void* self, uint64_t lobby, const char* key, const char*
     if (!synthetic(lobby)) g_set_member_data_orig(self, lobby, key, value);
 }
 
+// Lobby searches, one at a time (PTDE steam.cpp). Steam keeps one lobby search at a time: a RequestLobbyList made while
+// another is out cancels the one out, and the cancelled one is never answered (PTDE: our tagged search never ended,
+// 2026-11-26; a join's search and its second ask cancelled by the game's own searches after a load, "Failed to find
+// session", 2026-12-02 20:21:52). Our searches (a join's, a group's, a covenant's, the Eye of Death's) go one at a
+// time, each only while no search of the game's is out; one that a search of the game's cancels goes again after it.
+// Remastered's game makes no lobby searches of its own (none of the 11 call results it registers is a lobby list; its
+// matchmaking is FromSoftware's server), so here the rule keeps ours from cancelling each other; a search of the
+// game's, if one came, would be waited for kGameSearchWait (PTDE also sees its answer, 0x7223C0).
+struct LobbySearch {
+    std::vector<std::pair<std::string, std::string>> equal, not_equal;
+    int max_results = 0;
+    std::vector<std::function<void(std::vector<uint64_t>)>> done;  // every caller that asked for this search
+    uint32_t send = 0;  // our send whose answer is awaited (0: not out)
+    ULONGLONG sent_at = 0;
+};
+std::deque<LobbySearch> g_searches;  // ours: the first is out or goes next
+uint32_t g_search_sends = 0;
+bool g_game_search_out = false;  // a search of the game's, sent and not yet answered
+ULONGLONG g_game_search_at = 0;  // when it was sent
+int g_searches_cancelled = 0;
+int g_searches_lost = 0;
+constexpr ULONGLONG kGameSearchSettle = 100;   // ms after the game's answer (PTDE)
+constexpr ULONGLONG kGameSearchWait = 2000;    // a search of the game's still out after this is waited for no longer
+constexpr ULONGLONG kSearchAskedAgain = 2000;  // ours out this long when its caller asks again: sent again
+constexpr ULONGLONG kSearchLost = 6000;        // ours out this long: left unanswered (as a lost one was), the next goes
+
+// The game's RequestLobbyList: ours, if out, is cancelled by it.
+void note_game_search() {
+    g_game_search_out = true;
+    g_game_search_at = GetTickCount64();
+    if (g_searches.empty() || !g_searches.front().send) return;
+    g_searches.front().send = 0;
+    if (++g_searches_cancelled <= 20) {
+        LOG_INFO("[coop] Lobby search: the game's own search cancelled ours (Steam keeps one at a time); ours goes "
+                 "again after it");
+    }
+}
+
 SteamAPICall_t hk_request_lobby_list(void* self) {
+    if (!g_bypass) note_game_search();
     steamguard_before_lobby_request(self);  // the distance filter the game set (SteamPauseGuard keeps it until now)
     const SearchShape shape = g_shape;
     g_shape = SearchShape{};
@@ -671,6 +710,70 @@ struct Bypass {
     ~Bypass() { g_bypass = false; }
 };
 
+void pump_searches();
+void send_search(LobbySearch& s) {
+    SteamAPICall_t call = k_uAPICallInvalid;
+    const uint32_t send = ++g_search_sends;
+    s.send = send;
+    s.sent_at = GetTickCount64();
+    {
+        Bypass bypass;
+        // Remastered (D3): only worlds that speak cross-play's protocol (every Remastered host, and a PTDE host that
+        // takes players of the other game, ptdesc_xproto); PTDE-only lobbies share app 480 and are left out.
+        g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyCrossProtocol,
+                                              std::to_string(protocol::kProtocolCrossPlay).c_str(),
+                                              k_ELobbyComparisonEqual);
+        if (!g_cross_play) {  // CrossPlay off (D72): PTDE hosts' lobbies are left out too
+            g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
+                                                  k_ELobbyComparisonEqual);
+        }
+        for (const auto& kv : s.equal) {
+            g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
+        }
+        for (const auto& kv : s.not_equal) {
+            g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonNotEqual);
+        }
+        g_mm->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
+        g_mm->AddRequestLobbyListResultCountFilter(s.max_results);
+        call = g_mm->RequestLobbyList();
+    }
+    // `s` may be gone from here: a call Steam did not take is answered at once.
+    await<LobbyMatchList_t>(call, [send](const LobbyMatchList_t* r, bool) {
+        if (g_searches.empty() || g_searches.front().send != send) return;  // cancelled, or left as lost
+        std::vector<uint64_t> out;
+        if (r) {
+            for (uint32_t i = 0; i < r->m_nLobbiesMatching; ++i) {
+                out.push_back(g_mm->GetLobbyByIndex(static_cast<int>(i)).ConvertToUint64());
+            }
+        }
+        auto done = std::move(g_searches.front().done);
+        g_searches.pop_front();
+        for (auto& fn : done) fn(out);
+        pump_searches();
+    });
+}
+
+// Every frame, and as searches are asked for and answered: the next of ours goes when none is out and the game has
+// no search out.
+void pump_searches() {
+    while (!g_searches.empty() && g_mm) {
+        const ULONGLONG t = GetTickCount64();
+        LobbySearch& s = g_searches.front();
+        if (s.send) {
+            if (t - s.sent_at < kSearchLost) return;
+            if (++g_searches_lost <= 20) {
+                LOG_INFO("[coop] Lobby search: no answer from Steam in %.0f s; left unanswered, the next goes",
+                         static_cast<double>(t - s.sent_at) / 1000.0);
+            }
+            g_searches.pop_front();
+            continue;
+        }
+        if (t - g_game_search_at < (g_game_search_out ? kGameSearchWait : kGameSearchSettle)) return;
+        send_search(s);
+        return;
+    }
+}
+
 // (PTDE hk_restart: Remastered does not import SteamAPI_RestartAppIfNecessary.)
 
 void hk_run_callbacks() {
@@ -679,6 +782,7 @@ void hk_run_callbacks() {
         Timed timed("the game's SteamAPI_RunCallbacks");
         g_api.run_callbacks();
     }
+    pump_searches();
     if (!g_ready) ready();  // the foundation's stub did this here too: the first frame after SteamAPI_Init
     if (g_in_tick) return;
     g_in_tick = true;
@@ -1017,33 +1121,23 @@ void find_lobbies(const std::vector<std::pair<std::string, std::string>>& equal,
 void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>& equal,
                          const std::vector<std::pair<std::string, std::string>>& not_equal, int max_results,
                          std::function<void(std::vector<uint64_t>)> done) {
-    Bypass bypass;
     if (!g_mm) return done({});
-    // Remastered (D3): only worlds that speak cross-play's protocol (every Remastered host, and a PTDE host that takes
-    // players of the other game, ptdesc_xproto); PTDE-only lobbies share app 480 and are left out.
-    g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyCrossProtocol,
-                                          std::to_string(protocol::kProtocolCrossPlay).c_str(), k_ELobbyComparisonEqual);
-    if (!g_cross_play) {  // CrossPlay off (D72): PTDE hosts' lobbies are left out too
-        g_mm->AddRequestLobbyListStringFilter(protocol::kLobbyKeyEdition, protocol::kEditionRemastered,
-                                              k_ELobbyComparisonEqual);
+    for (LobbySearch& s : g_searches) {
+        if (s.equal != equal || s.not_equal != not_equal || s.max_results != max_results) continue;
+        // The same search asked for again (a join's second ask): one answer for both; if it has been out this long
+        // without one, it is sent again.
+        s.done.push_back(std::move(done));
+        if (s.send && GetTickCount64() - s.sent_at >= kSearchAskedAgain) s.send = 0;
+        pump_searches();
+        return;
     }
-    for (const auto& kv : equal) {
-        g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
-    }
-    for (const auto& kv : not_equal) {
-        g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonNotEqual);
-    }
-    g_mm->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
-    g_mm->AddRequestLobbyListResultCountFilter(max_results);
-    await<LobbyMatchList_t>(g_mm->RequestLobbyList(), [done](const LobbyMatchList_t* r, bool) {
-        std::vector<uint64_t> out;
-        if (r) {
-            for (uint32_t i = 0; i < r->m_nLobbiesMatching; ++i) {
-                out.push_back(g_mm->GetLobbyByIndex(static_cast<int>(i)).ConvertToUint64());
-            }
-        }
-        done(out);
-    });
+    LobbySearch s;
+    s.equal = equal;
+    s.not_equal = not_equal;
+    s.max_results = max_results;
+    s.done.push_back(std::move(done));
+    g_searches.push_back(std::move(s));
+    pump_searches();
 }
 
 void join_lobby(uint64_t lobby, LobbyResult done) {

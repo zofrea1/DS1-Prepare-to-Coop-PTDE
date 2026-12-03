@@ -621,6 +621,30 @@ bool queued(uintptr_t table, uint32_t handle) {
     return false;
 }
 
+bool entity_active(uintptr_t chr);  // below
+
+// D81's diagnostics (xplay16: copies in the arriving game that had no states and that no resend reached). A character
+// as "handle entity HP map-entity distance", appended to `out` while it has room.
+constexpr uintptr_t kChrEntityId = 0x2B0;  // PTDE 0x208
+constexpr uintptr_t kChrHp = 0x3E8;        // PTDE 0x2D4
+void describe_chr(char* out, size_t cap, uint32_t handle, uintptr_t chr) {
+    const size_t used = std::strlen(out);
+    if (used + 64 >= cap) return;
+    game::Vec3 at{}, me{};
+    const bool placed = game::chr_position(chr, &at) && game::position(&me, nullptr);
+    const float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
+    std::snprintf(out + used, cap - used, "%s%04X e%d hp%d %s %.0fm", used ? ", " : "", handle,
+                  *ptr<int32_t>(chr + kChrEntityId), *ptr<int32_t>(chr + kChrHp),
+                  entity_active(chr) ? "active" : "inactive", placed ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f);
+}
+// An arrival walk's characters left out, by why: moved by another game (or by none), ours with no record, ours whose
+// record is not its states now (the game keeps it until they change), already on the list for the next packet.
+struct WalkSkips {
+    int other, zero, stale, queued;
+    char zero_list[512], stale_list[512], other_list[1024];
+};
+WalkSkips g_skips;
+
 // One frame of the walk, through the pages before `end`: true when it is through (or cannot go on).
 bool resend_walk(uintptr_t wcm, uintptr_t table, uint32_t end) {
     int marked = 0;
@@ -641,12 +665,37 @@ bool resend_walk(uintptr_t wcm, uintptr_t table, uint32_t end) {
                 const uintptr_t chr = *ptr<uintptr_t>(chr_entries + g_resend_index * 0x38);
                 if (!chr) continue;
                 const uintptr_t moving = *ptr<uintptr_t>(chr + kChrMoving);
-                if (!moving || moving != *ptr<uintptr_t>(chr + kChrOwnAi)) continue;
-                const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
-                if (!rec[0] && !rec[1]) continue;
-                if (rec[0] != game::anim_state(chr, 1) || rec[1] != game::anim_state(chr, 0)) continue;
                 const uint32_t handle = g_resend_page << 11 | g_resend_index;
-                if (queued(table, handle)) continue;
+                if (!moving || moving != *ptr<uintptr_t>(chr + kChrOwnAi)) {
+                    if (g_block_walk) {
+                        ++g_skips.other;
+                        const size_t used = std::strlen(g_skips.other_list);
+                        if (used + 8 < sizeof(g_skips.other_list)) {
+                            std::snprintf(g_skips.other_list + used, sizeof(g_skips.other_list) - used, "%s%04X",
+                                          used ? " " : "", handle);
+                        }
+                    }
+                    continue;
+                }
+                const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
+                if (!rec[0] && !rec[1]) {
+                    if (g_block_walk) {
+                        ++g_skips.zero;
+                        describe_chr(g_skips.zero_list, sizeof(g_skips.zero_list), handle, chr);
+                    }
+                    continue;
+                }
+                if (rec[0] != game::anim_state(chr, 1) || rec[1] != game::anim_state(chr, 0)) {
+                    if (g_block_walk) {
+                        ++g_skips.stale;
+                        describe_chr(g_skips.stale_list, sizeof(g_skips.stale_list), handle, chr);
+                    }
+                    continue;
+                }
+                if (queued(table, handle)) {
+                    if (g_block_walk) ++g_skips.queued;
+                    continue;
+                }
                 if (mark_state(wcm, handle)) {
                     ++marked;
                     ++g_resent;
@@ -680,11 +729,23 @@ void resend_tick() {
         g_resend_page = g_blocks[0].block;
         g_resend_index = 0;
         g_resent = 0;
+        std::memset(&g_skips, 0, sizeof(g_skips));
     }
     if (!resend_walk(wcm, table, g_blocks[0].block + 1)) return;
     if (g_resent && ++lines <= 200) {  // none: we move no enemy there that has a record
         LOG_INFO("[coop] Enemy states sent again: %d enemies we move in map index %u (%s arrived)", g_resent,
                  g_blocks[0].block, g_blocks[0].who);
+    }
+    static int skip_lines = 0;
+    if (++skip_lines <= 50) {
+        LOG_INFO("[coop] Map index %u at %s's arrival, left out: %d moved by another game; %d of ours with no record "
+                 "[%s]; %d of ours whose record is not their states now [%s]; %d already queued",
+                 g_blocks[0].block, g_blocks[0].who, g_skips.other, g_skips.zero, g_skips.zero_list, g_skips.stale,
+                 g_skips.stale_list, g_skips.queued);
+        if (g_skips.other) {
+            LOG_INFO("[coop] Map index %u at %s's arrival, moved by another game here: %s", g_blocks[0].block,
+                     g_blocks[0].who, g_skips.other_list);
+        }
     }
     g_block_walk = false;
     --g_block_count;
@@ -744,8 +805,9 @@ int floor_block(uintptr_t chr) {
 }
 
 // The copies another game moves in map index `block`, and how many of them have no record yet; false: no page.
-bool count_unsent(uintptr_t table, uint32_t block, int* moved, int* none) {
+bool count_unsent(uintptr_t table, uint32_t block, int* moved, int* none, char* list = nullptr, size_t cap = 0) {
     *moved = *none = 0;
+    if (list) *list = 0;
     if (block >= *ptr<uint32_t>(table + 8)) return false;
     const uintptr_t page = *ptr<uintptr_t>(table + 0x10 + block * 8);
     if (!page) return false;
@@ -762,7 +824,10 @@ bool count_unsent(uintptr_t table, uint32_t block, int* moved, int* none) {
         if (!net || *ptr<uintptr_t>(chr + kChrMoving) != net) continue;
         ++*moved;
         const uint32_t* rec = ptr<uint32_t>(records + idx * 8);
-        if (!rec[0] && !rec[1]) ++*none;
+        if (!rec[0] && !rec[1]) {
+            ++*none;
+            if (list) describe_chr(list, cap, block << 11 | idx, chr);
+        }
     }
     return true;
 }
@@ -774,14 +839,15 @@ void watch_arrival(uintptr_t table, double c) {
     if (mine >= 0 && mine != g_my_block) {
         g_my_block = mine;
         int moved = 0, none = 0;
-        const bool made = count_unsent(table, static_cast<uint32_t>(mine), &moved, &none);
+        char list[1024];
+        const bool made = count_unsent(table, static_cast<uint32_t>(mine), &moved, &none, list, sizeof(list));
         if (++lines <= 200) {
             if (!made) {
                 LOG_INFO("[coop] We entered map index %d: no enemy copies made here for it yet", mine);
             } else {
                 LOG_INFO("[coop] We entered map index %d: its enemy copies here were made %.1f s ago; %d of the %d "
-                         "another game moves have no states yet",
-                         mine, c - g_page_made[mine], none, moved);
+                         "another game moves have no states yet%s%s",
+                         mine, c - g_page_made[mine], none, moved, none ? ": " : "", list);
             }
         }
         g_watch_block = none > 0 ? mine : -1;
@@ -800,8 +866,11 @@ void watch_arrival(uintptr_t table, double c) {
         if (g_watch_first) {
             std::snprintf(first, sizeof(first), "the first came %.2f s after", g_watch_first - g_watch_at);
         }
-        LOG_INFO("[coop] Map index %d: of the %d copies with no states at our entry, %d have none %.1f s after (%s)",
-                 g_watch_block, g_watch_none, none, c - g_watch_at, first);
+        char list[1024];
+        count_unsent(table, static_cast<uint32_t>(g_watch_block), &moved, &none, list, sizeof(list));
+        LOG_INFO("[coop] Map index %d: of the %d copies with no states at our entry, %d have none %.1f s after "
+                 "(%s)%s%s",
+                 g_watch_block, g_watch_none, none, c - g_watch_at, first, none ? ": " : "", list);
     }
     g_watch_block = -1;
 }

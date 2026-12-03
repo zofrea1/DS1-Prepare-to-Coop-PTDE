@@ -1134,6 +1134,38 @@ void test_ghosts() {
     check(bn == p.size() && std::memcmp(back, p.data(), bn) == 0, "ghost's replay round trip through Remastered's");
 }
 
+// A curse statue: PTDE's 0x30-byte node packet, carried as it is.
+void test_statues() {
+    const uint64_t me = 0x0110000135EBA8D0ull;
+    uint8_t s[pullitems::kStatueSize] = {};
+    pullitems::put_author(s, me);
+    const uint64_t id = 0xABCDEF01ull;
+    const uint32_t map = 0x0D010000;
+    const float place[4] = {-120.5f, -15.25f, 88.0f, -2.5f};
+    std::memcpy(s + pullitems::kIdAt, &id, 8);
+    std::memcpy(s + pullitems::kMapAt, &map, 4);
+    std::memcpy(s + pullitems::kPosAt, place, 16);
+    check(pullitems::statue_ok(s, sizeof(s), me), "statue made");
+    check(pullitems::kAngleAt == 0x28 && pullitems::kStatueSize == 0x30, "statue's facing at +0x28, 0x30 bytes");
+    check(!pullitems::statue_ok(s, sizeof(s), me + 1), "statue of another author refused");
+    check(!pullitems::statue_ok(s, sizeof(s) - 1, me), "statue cut short refused");
+    uint8_t longer[pullitems::kStatueSize + 4] = {};
+    std::memcpy(longer, s, sizeof(s));
+    check(!pullitems::statue_ok(longer, sizeof(longer), me), "statue of the wrong size refused");
+    uint8_t bad[pullitems::kStatueSize];
+    std::memcpy(bad, s, sizeof(s));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(bad + pullitems::kAngleAt, &nan, 4);
+    check(!pullitems::statue_ok(bad, sizeof(bad), me), "statue of no facing refused");
+    std::memcpy(bad, s, sizeof(s));
+    const uint32_t none = 0xFFFFFFFF;
+    std::memcpy(bad + pullitems::kMapAt, &none, 4);
+    check(!pullitems::statue_ok(bad, sizeof(bad), me), "statue of no map refused");
+    std::memcpy(bad, s, sizeof(s));
+    std::memset(bad + pullitems::kIdAt, 0, 8);
+    check(!pullitems::statue_ok(bad, sizeof(bad), me), "statue of no id refused");
+}
+
 }  // namespace
 
 int main() {
@@ -1156,6 +1188,7 @@ int main() {
     test_ptc_entities_bullets_floors();
     test_stains();
     test_ghosts();
+    test_statues();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

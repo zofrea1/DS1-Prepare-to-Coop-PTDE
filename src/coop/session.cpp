@@ -7644,6 +7644,9 @@ void sync_ptde_fellows() {
 //  * Our game's newest wandering ghost (pulldb::own_ghost) goes as our bloodstain does; a Remastered game's, checked
 //    whole (pullitems::ghost_ok), goes into the ghost database as a linked game's kind-1 node packet
 //    (pulldb::add_ghost) and is passed on.
+//  * Our game's curse statues (pulldb::own_statues) go as our messages do; a Remastered game's, checked
+//    (pullitems::statue_ok), goes into the statue database as a linked game's kind-0 node packet (pulldb::add_statue),
+//    is passed on, and is handed over again every 20 s (pulldb::statues_again), as a linked PTDE game sends its list.
 constexpr uint32_t kTriggerSend = 0x00FA0D50;  // eax = id
 constexpr uint32_t kEventAdd = 0x00FA0E60;     // stdcall(db, id)
 constexpr uint32_t kNetManVar = 0x0137E204;
@@ -8044,6 +8047,35 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
                            body, m.size);
             }
         }
+    } else if (m.db == kDbSpiritualStatue && m.kind == pullitems::kStatueKind) {
+        static int lines = 0;
+        if (!pullitems::statue_ok(body, m.size, m.origin)) {  // malformed, or not its origin's own: dropped
+            if (++lines <= 40) {
+                LOG_INFO("[net] A malformed curse statue from a Remastered game (%s, author %016llx, %u bytes) was "
+                         "dropped", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                         static_cast<unsigned>(m.size));
+            }
+            return;
+        }
+        const bool ok = pulldb::add_statue(body);
+        netlog::extra_arrived("SpiritualStatue");
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[net] A curse statue from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
+                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
+                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+        }
+        if (m.hops > 0) {
+            AcquireSRWLockShared(&g_link_lock);
+            const std::set<uint64_t> targets = g_extra_targets;
+            ReleaseSRWLockShared(&g_link_lock);
+            for (uint64_t to : targets) {
+                if (to == from || to == m.origin) continue;
+                send_extra(to, kDbSpiritualStatue, m.kind, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1),
+                           body, m.size);
+            }
+        }
     } else if (m.db == kDbBloodStain && m.kind == pullitems::kStainKind) {
         static int lines = 0;
         // A malformed bloodstain (its replay too, which PTDE's reader trusts), or one not its origin's own, is dropped.
@@ -8185,6 +8217,40 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
     }
 }
 
+// Our curse statues, once a second, as our messages: each to every Remastered target it has not gone to yet. The
+// Remastered games' statues are handed to our game again every 20 s.
+std::map<uint64_t, OwnItem> g_own_statues;  // game thread: by the statue's id
+
+void carry_statues(const std::set<uint64_t>& targets) {
+    static double last = 0, again = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    if (now() - again >= 20.0) {
+        again = now();
+        pulldb::statues_again();
+    }
+    if (targets.empty()) return;  // PTDE players only: the node network carries them
+    const uint64_t me = steam::self();
+    for (const std::vector<uint8_t>& s : pulldb::own_statues()) {
+        uint64_t id = 0;
+        std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
+        OwnItem& own = g_own_statues[id];
+        if (!own.seq) own.seq = ++g_extra_seq;
+        size_t n = 0;
+        for (uint64_t to : targets) {
+            if (!own.sent.insert(to).second) continue;
+            send_extra(to, kDbSpiritualStatue, pullitems::kStatueKind, me, kGamePtde, own.seq, 2, s.data(), s.size());
+            ++n;
+        }
+        if (n) {
+            uint32_t map = 0;
+            std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[net] Our curse statue in m%02u_%02u went to %u Remastered game(s) too", map >> 24,
+                     (map >> 16) & 0xFF, static_cast<unsigned>(n));
+        }
+    }
+}
+
 // Game thread, every frame: the targets, the links, our game's items out.
 void pump_extras() {
     static bool installed = false;
@@ -8217,6 +8283,7 @@ void pump_extras() {
     carry_messages(targets);
     carry_stains(targets);
     carry_ghosts(targets);
+    carry_statues(targets);
     std::vector<int32_t> events;
     std::vector<std::vector<uint8_t>> vagrants_out;
     AcquireSRWLockExclusive(&g_extra_lock);

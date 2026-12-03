@@ -7973,6 +7973,8 @@ void log_session_keys() {
 //  * wandering ghosts: our newest (the game adds one every 25 s, pulldb::own_ghost) goes as a bloodstain does; a
 //    linked game's, checked whole (pullitems::ghost_ok), goes into the game's list at once (pulldb::ghost_received:
 //    a ghost lasts 40 s) and is passed on.
+//  * curse statues: ours (pulldb::own_statues) go as our messages do; a linked game's, checked (pullitems::statue_ok),
+//    is kept for the game's list rounds (pulldb::statue_received) and passed on.
 constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
 constexpr uintptr_t kNetMgrVar = 0x1C8B038;   // its +0x58 is the relay queue
 constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;   // the network databases' owner
@@ -8490,6 +8492,38 @@ void carry_stains() {
     }
 }
 
+// Our curse statues, once a second, as our messages: each to every linked game it has not gone to yet.
+std::map<uint64_t, OwnItem> g_own_statues;  // game thread: by the statue's id
+
+void carry_statues() {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    const uint64_t me = steam::self();
+    for (const std::vector<uint8_t>& s : pulldb::own_statues()) {
+        uint64_t id = 0;
+        std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
+        OwnItem& own = g_own_statues[id];
+        if (!own.seq) {
+            own.seq = ++g_extra_seq;
+            netlog::extra(true, kDbSpiritualStatue, pullitems::kStatueKind, s.data(), s.size(), 0);
+        }
+        size_t n = 0;
+        for (uint64_t to : linked_nodes()) {
+            if (!own.sent.insert(to).second) continue;
+            send_extra(to, kDbSpiritualStatue, pullitems::kStatueKind, me, kGameRemastered, own.seq, 2, s.data(),
+                       s.size());
+            ++n;
+        }
+        if (n) {
+            uint32_t map = 0;
+            std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[coop] Online extras: our curse statue in m%02u_%02u went to %zu linked game(s)", map >> 24,
+                     (map >> 16) & 0xFF, n);
+        }
+    }
+}
+
 // Our newest wandering ghost, once a second, as our bloodstain: to every linked game it has not gone to yet. The next
 // one (25 s on) replaces it.
 OwnItem g_own_ghost;
@@ -8566,6 +8600,16 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         return;
     }
+    if (m.db == kDbSpiritualStatue &&
+        (m.kind != pullitems::kStatueKind || !pullitems::statue_ok(body, m.size, m.origin))) {
+        static int lines = 0;
+        if (++lines <= 20) {
+            LOG_INFO("[coop] Online extras: a malformed curse statue from %s (author %016llx, %u bytes) was dropped",
+                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     static_cast<unsigned>(m.size));
+        }
+        return;
+    }
     if (m.db == kDbBloodStain && (m.kind != pullitems::kStainKind || !pullitems::stain_ok(body, m.size, m.origin))) {
         static int lines = 0;
         if (++lines <= 20) {
@@ -8588,6 +8632,19 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
                         static_cast<uint8_t>(m.hops - 1), from);
+        }
+    } else if (m.db == kDbSpiritualStatue) {
+        pulldb::statue_received(body);
+        static int lines = 0;
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[coop] Online extras: a curse statue from %s (%016llx, %s) for m%02u_%02u is kept for our game's "
+                     "next list", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF);
+        }
+        if (m.hops > 0) {
+            spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
         }
     } else if (m.db == kDbWanderingGhost) {
         const bool in = pulldb::ghost_received(body, m.size);
@@ -8795,6 +8852,7 @@ void pump_game_frames() {
     carry_messages();
     carry_stains();
     carry_ghosts();
+    carry_statues();
     pulldb::tick();
     log_session_keys();
 }

@@ -36,6 +36,15 @@
 //    Played (the update: 0xBE05E0 picks an untaken one), it is inflated into 0x400 bytes (0xBDFC30, as the stain's
 //    inflate) and read by 0xDB59C0 as a bloodstain's replay is, so a Remastered game's is checked whole first
 //    (add_ghost).
+// FrpgNetSpiritualStatueDb ([0x137E204] + 0xB4C, ctor 0xBD7E10; Remastered +0xB70):
+//  * Our own: a death by the curse (0xD78B10: the death's curse byte set, so no bloodstain, 0xE50A20, but the curse
+//    count) has 0xBD7350 -> 0xBD72D0 make a record (0xBD71F0, 0x3C bytes: the node packet's 0x30, pullitems.h, author
+//    FrpgNetManImp +0xA00; +0x30 a type, +0x34 its item) and keep it in the own list (+0x3C, node +8 the record); its
+//    item (0xBD7040) is marked own (+0x39) and never runs out.
+//  * A linked game's: slot 1 (0xBD7020) takes kind 0 and hands the data to 0xBD6FD0: the item (0xBD4B30, 0x40 bytes,
+//    +0x34 its 300 s), its add (0xBD6910: the place range, the facing within 2 pi, the same author and id merged
+//    away). The update (0xBD6A90) drops a linked game's statue when its seconds are spent, keeps at most +0x2C (0x40),
+//    and sends its list (but a game's own statues to that game) to the linked games (0xBD6090).
 #include "pulldb.h"
 
 #include "hook.h"
@@ -75,6 +84,10 @@ constexpr uint32_t kGhostReceive = 0x00BE1080;    // slot 1: kind 1 -> 0xBE0FF0 
 constexpr uint32_t kGhostItemHead = 0x04, kGhostItemRaw = 0x2C, kGhostItemSize = 0x30, kGhostItemData = 0x34,
                    kGhostItemSeconds = 0x38, kGhostItemPlays = 0x3C, kGhostItemTaken = 0x3E;
 uint32_t g_ghost_inflate = 0x00BDFC30;  // eax = the item, push the 0x400-byte buffer; ret 4 (0xBE05E0's call)
+constexpr uint32_t kStatueDbOffset = 0xB4C;       // FrpgNetSpiritualStatueDb (0xBD7350 reads it); Remastered 0xB70
+constexpr uint32_t kStatueOwnHead = 0x3C;         // the own records' list: its head node (node +8 the record)
+constexpr uint32_t kStatueReceive = 0x00BD7020;   // slot 1: kind 0 -> 0xBD6FD0
+constexpr size_t kStatuesKept = 0x40;             // the database's +0x2C: the most it keeps
 constexpr uint32_t kPacketVtable = 0x011D6FE0;    // FrpgNetDbPacket
 
 struct Packet {
@@ -95,6 +108,11 @@ uint32_t message_db() {
 uint32_t stain_db() {
     uint32_t nm = 0, db = 0;
     return read32(kNetManVar, &nm) && nm && read32(nm + kStainDbOffset, &db) ? db : 0;
+}
+
+uint32_t statue_db() {
+    uint32_t nm = 0, db = 0;
+    return read32(kNetManVar, &nm) && nm && read32(nm + kStatueDbOffset, &db) ? db : 0;
 }
 
 uint32_t ghost_db() {
@@ -156,6 +174,20 @@ bool receive(uint32_t slot1, uint32_t db, Packet* p) {
         return false;
     }
     return true;
+}
+
+// The Remastered games' statues, newest last (game thread).
+std::vector<std::vector<uint8_t>> g_statues;
+
+bool put_statue(uint32_t db, const uint8_t* data) {
+    uint8_t buf[pullitems::kStatueSize];
+    std::memcpy(buf, data, sizeof(buf));
+    Packet p{};
+    p.vtable = kPacketVtable;
+    p.kind = pullitems::kStatueKind;
+    p.data = reinterpret_cast<uint32_t>(buf);
+    p.size = sizeof(buf);
+    return receive(kStatueReceive, db, &p);
 }
 
 }  // namespace
@@ -287,6 +319,48 @@ bool add_ghost(const uint8_t* data, size_t size) {
     p.data = reinterpret_cast<uint32_t>(buf.data());
     p.size = static_cast<uint32_t>(buf.size());
     return receive(kGhostReceive, db, &p);
+}
+
+std::vector<std::vector<uint8_t>> own_statues() {
+    std::vector<std::vector<uint8_t>> out;
+    const uint32_t db = statue_db();
+    const uint64_t me = steam::self();
+    uint32_t head = 0, node = 0;
+    if (!db || !me || !read32(db + kStatueOwnHead, &head) || !head || !read32(head, &node)) return out;
+    for (int i = 0; node && node != head && i < 64; ++i) {
+        uint32_t rec = 0;
+        std::vector<uint8_t> s(pullitems::kStatueSize);
+        // A save from the Games for Windows LIVE years keeps records a gamertag wrote: not a Steam id, not sent.
+        if (read32(node + 8, &rec) && rec && read_bytes(rec, s.data(), s.size()) &&
+            pullitems::statue_ok(s.data(), s.size(), me)) {
+            out.push_back(std::move(s));
+        }
+        if (!read32(node, &node)) break;
+    }
+    return out;
+}
+
+bool add_statue(const uint8_t* data) {
+    const uint32_t db = statue_db();
+    if (!db) return false;
+    std::vector<uint8_t> s(data, data + pullitems::kStatueSize);
+    for (auto it = g_statues.begin(); it != g_statues.end(); ++it) {
+        if (std::memcmp(it->data(), data, pullitems::kMapAt) == 0) {  // the same author and id
+            g_statues.erase(it);
+            break;
+        }
+    }
+    g_statues.push_back(s);
+    if (g_statues.size() > kStatuesKept) g_statues.erase(g_statues.begin());
+    return put_statue(db, data);
+}
+
+int statues_again() {
+    const uint32_t db = statue_db();
+    if (!db) return 0;
+    int n = 0;
+    for (const auto& s : g_statues) n += put_statue(db, s.data()) ? 1 : 0;
+    return n;
 }
 
 bool add_stain(const uint8_t* data, size_t size) {

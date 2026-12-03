@@ -8044,11 +8044,37 @@ bool game_frame_peer(uint64_t from, uint8_t* game) {
     return ok;
 }
 
+// Protocol 10: the game of a fellow guest, from its InfoMore6 (on_message).
+void note_fellow_game(uint64_t from, uint8_t game) {
+    const auto known = g_peer_game.find(from);
+    if (known != g_peer_game.end() && known->second == game) return;
+    g_peer_game[from] = game;
+    crossplay::peer_game(from, game);
+    if (game != kGameRemastered) {
+        LOG_INFO("[coop] %s plays Dark Souls: Prepare to Die Edition", steam::persona(from).c_str());
+    }
+}
+
 void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     if (size < sizeof(Header)) return;
     Header h;
     std::memcpy(&h, data, sizeof(h));
     if (h.magic != kMagic) return;
+    auto as = [&](auto* out) {
+        if (size < sizeof(*out)) return false;
+        std::memcpy(out, data, sizeof(*out));
+        return true;
+    };
+    // A game linked with ours only for the online extras (D31) is heard only for them.
+    if (h.type != kNetExtra && is_link(from) && !in_route(from) && !lobby_member(from)) return;
+    // Protocol 10: a fellow guest's game comes in its Info (InfoMore6; the host's comes with Welcome, a joiner's with
+    // Hello), taken here so that this very Info is read in our numbering below. Its first Info is the first message a
+    // new guest sends to everyone (every second from its join on, its load too), so nothing of its that names enemies
+    // or floors comes before it.
+    if (h.type == kInfo && g_role == Role::Guest && from != g_host) {
+        InfoMore6 more6{};
+        if (as(&more6)) note_fellow_game(from, more6.game);
+    }
     // A PTDE player's enemies and floors in our game's numbering (send_msg), before anything reads or passes it on.
     std::vector<uint8_t> ours;
     if (crossplay::Translator::ptc_remaps(h.type) && crossplay::is_ptde_peer(from)) {
@@ -8057,13 +8083,6 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         data = ours.data();
         size = static_cast<uint32_t>(ours.size());
     }
-    auto as = [&](auto* out) {
-        if (size < sizeof(*out)) return false;
-        std::memcpy(out, data, sizeof(*out));
-        return true;
-    };
-    // A game linked with ours only for the online extras (D31) is heard only for them.
-    if (h.type != kNetExtra && is_link(from) && !in_route(from) && !lobby_member(from)) return;
     // A kPong only shows the host's game is running, not that it still has us in its session.
     if (g_role == Role::Guest && from == g_host && h.type != kPong) g_host_heard = now();
     // A player we dropped for silence is still playing in our world as far as they know (a machine woken from
@@ -8390,17 +8409,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
-            // Protocol 10: the sender's game, for a fellow guest (the host's comes with Welcome, a joiner's with Hello).
-            if (as(&more6) && g_role == Role::Guest && from != g_host) {
-                const auto known = g_peer_game.find(from);
-                if (known == g_peer_game.end() || known->second != more6.game) {
-                    g_peer_game[from] = more6.game;
-                    crossplay::peer_game(from, more6.game);
-                    if (more6.game != kGameRemastered) {
-                        LOG_INFO("[coop] %s plays Dark Souls: Prepare to Die Edition", steam::persona(from).c_str());
-                    }
-                }
-            }
+            // (A fellow guest's game, more6.game, was taken at the top: note_fellow_game.)
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;

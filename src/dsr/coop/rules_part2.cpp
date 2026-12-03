@@ -1397,6 +1397,18 @@ bool map_in_use(int map) {
     return block >= 0 && block_state(wr, block) == static_cast<int>(kBlockInUse);
 }
 
+uint32_t block_map_id(int index) {
+    const uintptr_t wr = world_res();
+    uint32_t n = 0, id = 0;
+    uintptr_t infos = 0;
+    if (index < 0 || !wr || !read32(wr + kWrBlockCount, &n) || n > 64 || static_cast<uint32_t>(index) >= n ||
+        !read_ptr(wr + kWrBlockInfos, &infos) || !infos ||
+        !read32(infos + static_cast<uintptr_t>(index) * kBlockInfoSize + kBlockInfoMap, &id)) {
+        return 0;
+    }
+    return id;
+}
+
 bool view_only_floor(uintptr_t chr) {
     uintptr_t hit = 0;
     return read_ptr(chr + kChrFloor, &hit) && view_only_hit(hit);

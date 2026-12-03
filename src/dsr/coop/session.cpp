@@ -1244,9 +1244,23 @@ void fill_header(T* m, MsgType t) {
     m->h.type = t;
 }
 
+// PTC's own messages to a player: one who runs PTDE gets those that name enemies or floors in its game's numbering
+// (the places differ in a few maps; crossplay::ptc_message, crossplay-design.md section 8), as on_message takes such a
+// player's messages into ours. A player of our own game gets every message as it is.
+bool send_msg(uint64_t to, const void* data, uint32_t size, bool reliable) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    if (size >= sizeof(Header) && crossplay::Translator::ptc_remaps(bytes[offsetof(Header, type)]) &&
+        crossplay::is_ptde_peer(to)) {
+        std::vector<uint8_t> theirs(bytes, bytes + size);
+        if (!crossplay::ptc_message(to, true, &theirs)) return true;  // nothing of it is in that game
+        return steam::send(to, theirs.data(), static_cast<uint32_t>(theirs.size()), reliable);
+    }
+    return steam::send(to, data, size, reliable);
+}
+
 template <typename T>
 bool send_to(uint64_t to, T& msg, bool reliable = true) {
-    return steam::send(to, &msg, sizeof(msg), reliable);
+    return send_msg(to, &msg, sizeof(msg), reliable);
 }
 
 // Remastered's character (ChrIns / PlayerIns) and PlayerGameData fields this file reads (PTDE's in the comments).
@@ -1303,7 +1317,7 @@ void broadcast_raw(const void* data, uint32_t size, bool reliable = true, uint64
     if (!g_lobby) return;
     const uint64_t me = steam::self();
     for (uint64_t m : steam::lobby_members(g_lobby)) {
-        if (m != me && m != except && !is_lost(m)) steam::send(m, data, size, reliable);
+        if (m != me && m != except && !is_lost(m)) send_msg(m, data, size, reliable);
     }
 }
 
@@ -1321,7 +1335,7 @@ void broadcast_coop(T& msg, uint64_t except = 0) {
     if (!g_lobby) return;
     const uint64_t me = steam::self();
     for (uint64_t m : steam::lobby_members(g_lobby)) {
-        if (m != me && m != except && !is_lost(m) && !peer_is_invader(m)) steam::send(m, &msg, sizeof(msg), true);
+        if (m != me && m != except && !is_lost(m) && !peer_is_invader(m)) send_msg(m, &msg, sizeof(msg), true);
     }
 }
 
@@ -2144,11 +2158,11 @@ void share_dead_lists() {
             }
         }
         if (p.dead_list_sent != hash &&
-            steam::send(p.id, msg.data(), static_cast<uint32_t>(msg.size()), true)) {
+            send_msg(p.id, msg.data(), static_cast<uint32_t>(msg.size()), true)) {
             p.dead_list_sent = hash;
         }
         if (!hurt_msg.empty() && p.hurt_list_sent != hurt_hash &&
-            steam::send(p.id, hurt_msg.data(), static_cast<uint32_t>(hurt_msg.size()), true)) {
+            send_msg(p.id, hurt_msg.data(), static_cast<uint32_t>(hurt_msg.size()), true)) {
             p.hurt_list_sent = hurt_hash;
         }
     }
@@ -2212,7 +2226,7 @@ void publish_npc_list(bool at_once) {
     g_npc_sent = now_bytes;
     g_npc_sent_at = now();
     for (uint64_t id : g_admitted) {
-        if (!is_lost(id)) steam::send(id, &m, sizeof(m), true);
+        if (!is_lost(id)) send_msg(id, &m, sizeof(m), true);
     }
 }
 
@@ -5853,16 +5867,16 @@ void send_to_invaders(T& msg, uint64_t except = 0) {
     if (!g_lobby) return;
     const uint64_t me = steam::self();
     for (uint64_t m : steam::lobby_members(g_lobby)) {
-        if (m != me && m != except && !is_lost(m) && peer_is_invader(m)) steam::send(m, &msg, sizeof(msg), true);
+        if (m != me && m != except && !is_lost(m) && peer_is_invader(m)) send_msg(m, &msg, sizeof(msg), true);
     }
 }
 
 // ---------------------------------------------------------------- enemy scaling by vicinity (1.5.0)
 // With the host's VicinityScaling each enemy is scaled for the co-op players whose games run it (world.cpp, the
 // scaling by vicinity). Every game must give an enemy the same max HP, so each co-op player's game tells every other
-// game, the invaders' too, which enemies it runs (kNear: their net handles, the same in every game), and each game
-// counts the same lists. Sent straight to everyone, as kInfo is. A list not heard again for kNearLapse (a player who
-// left or lost the link) counts for nothing; a load sends an empty one.
+// game, the invaders' too, which enemies it runs (kNear: their net handles, in a PTDE player's numbering for one;
+// send_msg), and each game counts the same lists. Sent straight to everyone, as kInfo is. A list not heard again for
+// kNearLapse (a player who left or lost the link) counts for nothing; a load sends an empty one.
 constexpr double kNearResend = 2.0;  // our list again this often, changed or not
 constexpr double kNearGap = 0.5;     // a changed list goes no sooner than this after the last one
 constexpr double kNearLapse = 6.0;
@@ -8035,6 +8049,14 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
     Header h;
     std::memcpy(&h, data, sizeof(h));
     if (h.magic != kMagic) return;
+    // A PTDE player's enemies and floors in our game's numbering (send_msg), before anything reads or passes it on.
+    std::vector<uint8_t> ours;
+    if (crossplay::Translator::ptc_remaps(h.type) && crossplay::is_ptde_peer(from)) {
+        ours.assign(data, data + size);
+        if (!crossplay::ptc_message(from, false, &ours)) return;
+        data = ours.data();
+        size = static_cast<uint32_t>(ours.size());
+    }
     auto as = [&](auto* out) {
         if (size < sizeof(*out)) return false;
         std::memcpy(out, data, sizeof(*out));

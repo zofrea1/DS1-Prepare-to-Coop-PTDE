@@ -35,6 +35,8 @@ struct World {
     // Map id (area << 24 | block << 16) of world block `block` (the world's block list: net handles carry it,
     // (handle >> 11) & 0x1F), or 0 when unknown or not a map block. Null: unknown for every block.
     std::function<uint32_t(int block)> map_of_block;
+    // True while map `map` is loaded in our game (its block in use). Null: every map of the world counts as loaded.
+    std::function<bool(uint32_t map)> map_loaded;
 };
 
 // What the Remastered build keeps per PTDE peer.
@@ -97,6 +99,15 @@ public:
     };
     static Sp35From sp35_source(uint32_t id);
 
+    // PTC's own messages that name enemies by their place in their block or floors by their place among its
+    // collisions (crossplay-design.md section 8): kNear, kHurtList, kDeadList, kEventLead, kNpcPhantoms, kNpcSummons,
+    // kBulletAim, and the floor of kInfo (InfoMore5) and kSign (SignFloorMsg). ptc_remaps: the message type is one.
+    // ptc_message: `msg` (the whole message, protocol.h Header first) rewritten in place for the other game; a list
+    // leaves out the enemies that game lacks (counted in `left_out`), a floor it lacks becomes none. Drop: the
+    // message's one enemy is one the other game lacks, or the message does not read.
+    static bool ptc_remaps(uint8_t type);
+    Verdict ptc_message(std::vector<uint8_t>& msg, bool to_dsr, const char** why, int* left_out = nullptr) const;
+
     // Floor item entries seen (type 42 subtypes 3/4) by handle: the PTDE layout's 0x90 bytes and Remastered's 12 more.
     struct Entry {
         uint8_t ptde[0x90];
@@ -152,9 +163,13 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
 void peer_gait(uint64_t peer, int gait);
 void peer_pgd(uint64_t peer, uint8_t b111, uint8_t b112);
 void peer_number(uint64_t peer, int number);
-// The world's block -> map lookup for net handles (whoever ports WorldRes on Remastered). Until set, enemy place
-// remaps are off and the types whose handle layout is not decoded pass only where no remapped map can be loaded.
+// The world's block -> map lookup for net handles. The runtime starts with our game's (WorldRes's block list and
+// block states, rules.h block_map_id / map_in_use); set_world replaces it.
 void set_world(World world);
+// session.cpp: PTC's own message to (`to_ptde`) or from the player `peer` (Translator::ptc_message), only when that
+// player runs PTDE: rewritten in place for the receiving game. False: nothing of it is for that game (not sent, or
+// not taken). Players of our own game get and give every message as it is.
+bool ptc_message(uint64_t peer, bool to_ptde, std::vector<uint8_t>* msg);
 // Per frame on the game thread: drop counts to the log once a minute.
 void tick();
 bool is_ptde_peer(uint64_t peer);

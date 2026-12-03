@@ -461,7 +461,8 @@ struct AnimDoneMsg {
 };
 struct EventLeadMsg {
     Header h;
-    uint32_t handle;  // the character's net handle (chr+0x78), the same in every game
+    uint32_t handle;  // the character's net handle (chr+0x78); a Remastered game renumbers its place for a PTDE
+                      // player where the games' places differ (crossplay::ptc_message)
     int32_t entity;   // its entity id if the sender knows it, else -1 (log)
     int32_t anim;
     uint8_t start;    // 1 the move began, 0 it is over

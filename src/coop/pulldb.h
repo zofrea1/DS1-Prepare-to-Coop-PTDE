@@ -6,7 +6,8 @@
 // messages to the games it is linked with as node packets, as in 2.8.0; Remastered games are not on its node network,
 // and their own game asked FromSoftware's server for these items (src/dsr/coop/pulldb.h). So Prepare to Co-op hands
 // our own items to the Remastered games we are linked with (session.cpp's carrier, NetExtra) and gives theirs to our
-// game as a linked game's node packet. Between PTDE games nothing changes. Messages and bloodstains for now.
+// game as a linked game's node packet. Between PTDE games nothing changes. Messages, bloodstains and wandering ghosts
+// for now.
 
 #include <cstddef>
 #include <cstdint>
@@ -31,5 +32,15 @@ std::vector<uint8_t> own_stain();
 // node packet a linked game sends. Its replay is checked whole again first (pullitems::stain_replay), as PTDE's
 // reader trusts a replay's frame count. False if it is not one, or the call failed.
 bool add_stain(const uint8_t* data, size_t size);
+
+// Game thread: our own newest wandering ghost (the ghost database's items marked taken whose author is our Steam id),
+// in its node packet's layout with its replay inflated and stored; empty if there is none. The game's inflate runs
+// once for each of our ghosts.
+std::vector<uint8_t> own_ghost();
+
+// Game thread: a Remastered game's wandering ghost (pullitems::ghost_ok passed, `size` bytes) into our game, as the
+// kind-1 node packet a linked game sends. Its replay is checked whole again first. False if it is not one, or the
+// call failed (the game may still turn it down: out of the place range, or more seconds than its 40).
+bool add_ghost(const uint8_t* data, size_t size);
 
 }  // namespace coop::pulldb

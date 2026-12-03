@@ -7725,6 +7725,9 @@ void sync_ptde_fellows() {
 //  * Our game's bloodstain (pulldb::own_stain: the last one, its replay inflated once and stored) goes as our messages
 //    do; a Remastered game's, checked whole (pullitems::stain_ok), goes into the bloodstain database as a linked
 //    game's kind-0 node packet (pulldb::add_stain) and is passed on. Between PTDE games the node network carries them.
+//  * Our game's newest wandering ghost (pulldb::own_ghost) goes as our bloodstain does; a Remastered game's, checked
+//    whole (pullitems::ghost_ok), goes into the ghost database as a linked game's kind-1 node packet
+//    (pulldb::add_ghost) and is passed on.
 constexpr uint32_t kTriggerSend = 0x00FA0D50;  // eax = id
 constexpr uint32_t kEventAdd = 0x00FA0E60;     // stdcall(db, id)
 constexpr uint32_t kNetManVar = 0x0137E204;
@@ -8095,6 +8098,36 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
                            pullitems::kMessageSize);
             }
         }
+    } else if (m.db == kDbWanderingGhost && m.kind == pullitems::kGhostKind) {
+        static int lines = 0;
+        // A malformed ghost (its replay too, which PTDE's player trusts), or one not its origin's own, is dropped.
+        if (!pullitems::ghost_ok(body, m.size, m.origin)) {
+            if (++lines <= 40) {
+                LOG_INFO("[net] A malformed wandering ghost from a Remastered game (%s, author %016llx, %u bytes) was "
+                         "dropped", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
+                         static_cast<unsigned>(m.size));
+            }
+            return;
+        }
+        const bool ok = pulldb::add_ghost(body, m.size);
+        netlog::extra_arrived("WanderingGhost");
+        if (++lines <= 40) {
+            uint32_t map = 0;
+            std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
+            LOG_INFO("[net] A wandering ghost from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
+                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
+                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+        }
+        if (m.hops > 0) {
+            AcquireSRWLockShared(&g_link_lock);
+            const std::set<uint64_t> targets = g_extra_targets;
+            ReleaseSRWLockShared(&g_link_lock);
+            for (uint64_t to : targets) {
+                if (to == from || to == m.origin) continue;
+                send_extra(to, kDbWanderingGhost, m.kind, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1),
+                           body, m.size);
+            }
+        }
     } else if (m.db == kDbBloodStain && m.kind == pullitems::kStainKind) {
         static int lines = 0;
         // A malformed bloodstain (its replay too, which PTDE's reader trusts), or one not its origin's own, is dropped.
@@ -8201,6 +8234,41 @@ void carry_stains(const std::set<uint64_t>& targets) {
     }
 }
 
+// Our newest wandering ghost, once a second, as our bloodstain: to every Remastered target it has not gone to yet.
+OwnItem g_own_ghost;
+uint64_t g_own_ghost_id = 0;
+
+void carry_ghosts(const std::set<uint64_t>& targets) {
+    static double last = 0;
+    if (now() - last < 1.0) return;
+    last = now();
+    if (targets.empty()) return;  // PTDE players only: the node network carries it
+    const std::vector<uint8_t> g = pulldb::own_ghost();
+    if (g.empty()) return;
+    uint64_t id = 0;
+    std::memcpy(&id, g.data() + pullitems::kIdAt, sizeof(id));
+    if (id != g_own_ghost_id) {
+        g_own_ghost_id = id;
+        g_own_ghost = OwnItem{};
+        g_own_ghost.seq = ++g_extra_seq;
+    }
+    const uint64_t me = steam::self();
+    size_t n = 0;
+    for (uint64_t to : targets) {
+        if (!g_own_ghost.sent.insert(to).second) continue;
+        send_extra(to, kDbWanderingGhost, pullitems::kGhostKind, me, kGamePtde, g_own_ghost.seq, 2, g.data(),
+                   g.size());
+        ++n;
+    }
+    static int lines = 0;
+    if (n && ++lines <= 20) {
+        uint32_t map = 0;
+        std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
+        LOG_INFO("[net] Our wandering ghost in m%02u_%02u went to %u Remastered game(s) too (%u bytes with its "
+                 "replay)", map >> 24, (map >> 16) & 0xFF, static_cast<unsigned>(n), static_cast<unsigned>(g.size()));
+    }
+}
+
 // Game thread, every frame: the targets, the links, our game's items out.
 void pump_extras() {
     static bool installed = false;
@@ -8232,6 +8300,7 @@ void pump_extras() {
     ReleaseSRWLockExclusive(&g_link_lock);
     carry_messages(targets);
     carry_stains(targets);
+    carry_ghosts(targets);
     std::vector<int32_t> events;
     std::vector<std::vector<uint8_t>> vagrants_out;
     AcquireSRWLockExclusive(&g_extra_lock);

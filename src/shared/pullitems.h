@@ -258,4 +258,30 @@ inline size_t make_stain(const uint8_t* head, const uint8_t* replay, size_t raw,
     return kStainHead + packed;
 }
 
+// A wandering ghost (FrpgNetWanderingGhostDbItem): a player's replay of their last seconds, which each game records
+// (Remastered every 25 s, its database's +0x50) and the others' games play near the place where it was recorded, in the
+// same map. It is carried as PTDE's kind-1 node packet (0xBE0FF0 -> 0xBDFDD0), a bloodstain's layout but for the
+// facing: +0x00 author, +0x10 id, +0x18 map, +0x1C place, +0x28 u8 the seconds it lasts (PTDE item +0x38, Remastered
+// +0x40, both floats; each game takes at most its database's own, 40), +0x29 u8 how often it may be played (PTDE item
+// +0x3C, Remastered +0x44; a game's own is 8; PTDE adds them up when the same ghost comes again), +0x2C the replay's
+// size, +0x30 its compressed size, +0x34 the replay (as a bloodstain's, stain_replay and make_stain).
+constexpr uint8_t kGhostKind = 1;  // FrpgNetDbPacket +4 on PTDE (slot 1 0xBE1080 takes kind 1 only)
+constexpr size_t kGhostTimeAt = 0x28, kGhostCountAt = 0x29;
+
+// A wandering ghost from a linked game: well formed (a place, some seconds to last and plays, its replay as
+// stain_replay reads it), and its author is `origin`.
+inline bool ghost_ok(const uint8_t* g, size_t size, uint64_t origin) {
+    if (!g || size <= kStainHead || size > kStainHead + kStainDataMax || !origin) return false;
+    if (author_id(g + kAuthorAt) != origin) return false;
+    uint64_t id = 0;
+    uint32_t map = 0;
+    std::memcpy(&id, g + kIdAt, sizeof(id));
+    std::memcpy(&map, g + kMapAt, sizeof(map));
+    const uint8_t facing[4] = {};
+    if (!id || !map_ok(map) || !place_ok(g + kPosAt, facing)) return false;
+    if (!g[kGhostTimeAt] || !g[kGhostCountAt]) return false;
+    uint8_t replay[kReplayMax];
+    return stain_replay(g, size, replay) != 0;
+}
+
 }  // namespace pullitems

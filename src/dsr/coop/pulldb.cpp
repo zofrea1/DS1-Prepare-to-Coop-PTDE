@@ -49,6 +49,22 @@
 //    asks the server for it (GetDeadingGhost, 0x7A25D0, detoured to build none).
 // Ours go out with the replay inflated by the game (0x7A1A00) and turned into PTDE's form; the linked games' come in
 // as records at the list interval, with the game's counts, their replay in Remastered's form (pullitems.h).
+// FrpgNetWanderingGhostDb (FrpgNetManImp + 0xB50, ctor 0x7915C0; PTDE [0x137E204] + 0xB3C):
+//  * Our own: every +0x50 s (25) the ghost manager's update (0x420060) has the replay recorder's last seconds made into
+//    a replay (as a bloodstain's: 0x367D80, the look 0x761F70, the name) and hands it (0x791E40) to 0x792190, which
+//    makes the item (0x793760: author FrpgNetManImp +0xA08, all zero offline; id 0x77E7C0; the map and place we are at;
+//    +0x40 the seconds it lasts, the database's +0x38, 40; +0x44 its plays, +0x3C, 8), compresses the replay (0x7939E0,
+//    deflate), marks it taken (+0x54) and adds it (0x791BE0), then has its upload built (the call of 0x794070 at
+//    0x7922C6: GhostBroker's RequestCreateGhostData). That call goes to a builder of no job.
+//  * Others': while connected (0x7F7A30) the update (0x791840 -> 0x792910) asks for a list (RequestGetGhostDataList)
+//    and each entry of the reply (0x792FD0; none while the database's +0x49 is set) whose header passes 0x792B20 (an
+//    author, an id, a map, a finite place and seconds) becomes an item from its 0x40-byte header and compressed
+//    replay (0x793820) added by 0x791BE0 (refused outside the place range or beyond the database's seconds; the same
+//    author and id merged). Every 6 to 18 s (+0x78, +0x7C) the ghost manager plays (0x791D40 -> 0x791F00) an untaken
+//    one near us in our map, the one with the fewest seconds left (inflated by 0x793B30, then taken), with no
+//    connection test. The update drops an item once its seconds or plays are spent.
+// Ours go out with the replay inflated by the game and turned into PTDE's form; the linked games' go into the list
+// as they come (a ghost lasts 40 s), their replay in Remastered's form.
 #include "pulldb.h"
 
 #include "game.h"
@@ -61,6 +77,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -137,6 +154,7 @@ constexpr uintptr_t kParamListBest = 0xB8, kParamListMore = 0xBC, kParamAreaCap 
 constexpr uintptr_t kParamListTotal = 0x50;                                               // int: 40
 
 constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
+bool g_ghosts_off = false;            // the ghost upload's call did not match this build: no ghosts carried
 
 constexpr uintptr_t kStainDbAt = 0xB60;  // FrpgNetBloodStainDb (PTDE +0xB44)
 constexpr uintptr_t kStainItemsHead = 0x28, kStainItemsCap = 0x38, kStainOwnHead = 0x48, kStainListEvery = 0xBC;
@@ -170,6 +188,28 @@ constexpr uintptr_t kStainFromRecord = 0x7A1610;  // (item, record, 0, 0)
 constexpr uintptr_t kStainAdd = 0x79ECD0;         // (db, item) -> the item if it went in (else freed)
 constexpr uintptr_t kGameAlloc = 0xCC3E10;        // (size, alignment, heap), as at 0x79F2DD
 constexpr uintptr_t kGameHeapVar = 0x1B68F70;
+
+constexpr uintptr_t kGhostDbAt = 0xB50;  // FrpgNetWanderingGhostDb (PTDE +0xB3C)
+constexpr uintptr_t kGhostItemsHead = 0x28;
+constexpr uintptr_t kGhostListOff = 0x49;  // while set, the list reply (0x792FD0) adds nothing
+// An item (FrpgNetWanderingGhostDbItem, 0x60 bytes): +0x08 author (16), +0x18 id, +0x20 map, +0x24 place, +0x30 the
+// replay's size, +0x34 its compressed size, +0x38 the compressed replay, +0x40 the seconds left (float), +0x44 the
+// plays left, +0x54 taken (ours, or played). A list entry's header (0x793820): +0x00 author, +0x10 id, +0x18 map,
+// +0x1C place, +0x28 seconds (float), +0x2C plays, +0x30 and +0x34 two words (0 here), +0x38 the replay's size, +0x3C
+// its compressed size.
+constexpr uintptr_t kGhostAuthor = 0x08, kGhostId = 0x18, kGhostMap = 0x20, kGhostPlace = 0x24, kGhostRaw = 0x30,
+                    kGhostSeconds = 0x40, kGhostPlays = 0x44, kGhostTaken = 0x54;
+constexpr size_t kGhostItemSize = 0x60, kGhostHeaderSize = 0x40;
+constexpr size_t kGhostHeaderSecondsAt = 0x28, kGhostHeaderPlaysAt = 0x2C, kGhostHeaderRawAt = 0x38,
+                 kGhostHeaderSizeAt = 0x3C;
+constexpr uintptr_t kGhostHeaderCheck = 0x792B20;  // (db, header) -> an author, an id, a map, a finite place
+constexpr uintptr_t kGhostFromHeader = 0x793820;  // (item, header, compressed replay)
+constexpr uintptr_t kGhostAdd = 0x791BE0;         // (db, item) -> the item, the one it merged into, or 0 (freed)
+constexpr uintptr_t kGhostInflate = 0x793B30;     // (item, out, room)
+// Our ghost's upload: call 0x794070 (rcx = the item, rdx = the job's holder), whose first bytes jump into Arxan's.
+constexpr uintptr_t kGhostUploadCall = 0x7922C6;
+constexpr uintptr_t kGhostUpload = 0x794070;
+static const uint8_t kGhostUploadCallCode[5] = {0xE8, 0xA5, 0x1D, 0x00, 0x00};
 
 // The soapstone's write, traced in the log (xplay21f: a message written did not register after d6b6be8). The menu's
 // condition (0x4C8770) takes the write request (MenuMan +0x2D4 == 1; cleared once taken) unless [0x1C74E08] +0xB3C is
@@ -313,6 +353,40 @@ bool add_stain_record(uintptr_t db, const uint8_t* record) {
 int32_t param_int(uintptr_t row, uintptr_t at, int32_t fallback) {
     int32_t v = 0;
     return row && read(row + at, &v) && v > 0 && v <= 1000 ? v : fallback;
+}
+
+uintptr_t ghost_db() {
+    uintptr_t dbs = 0, db = 0;
+    return read_ptr(va(kNetDbsVar), &dbs) && dbs && read_ptr(dbs + kGhostDbAt, &db) ? db : 0;
+}
+
+bool inflate_ghost(uintptr_t item, uint8_t* out) {
+    __try {
+        reinterpret_cast<void (*)(uintptr_t, uint8_t*, uint32_t)>(va(kGhostInflate))(
+            item, out, static_cast<uint32_t>(pullitems::kReplayMax));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// A ghost into the game's items as a list reply's entry goes (0x792FD0): its header checked, the item made on the
+// game's heap (0x60 bytes, 8, as there) from the header and the compressed replay, then added (which frees it when the
+// game turns it down). The add's answer: the item, the one it merged into, or 0.
+uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* data) {
+    __try {
+        if (!reinterpret_cast<bool (*)(uintptr_t, const uint8_t*)>(va(kGhostHeaderCheck))(db, header)) return 0;
+        uintptr_t heap = 0;
+        if (!read_ptr(va(kGameHeapVar), &heap) || !heap) return 0;
+        const uintptr_t item =
+            reinterpret_cast<uintptr_t (*)(size_t, size_t, uintptr_t)>(va(kGameAlloc))(kGhostItemSize, 8, heap);
+        if (!item) return 0;
+        reinterpret_cast<uintptr_t (*)(uintptr_t, const uint8_t*, const uint8_t*)>(va(kGhostFromHeader))(item, header,
+                                                                                                          data);
+        return reinterpret_cast<uintptr_t (*)(uintptr_t, uintptr_t)>(va(kGhostAdd))(db, item);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 // One list round for the bloodstains, as deliver() for the messages: for each map with stains kept, the map we are in
@@ -594,6 +668,14 @@ bool install() {
         LOG_INFO("[coop] Online extras: bloodstains are made and touched here too; ours go to the Prepare to Co-op "
                  "games we are linked with, and theirs come into our game's list at its own interval and counts");
     }
+    if (!redirect_call(kGhostUploadCall, kGhostUpload, reinterpret_cast<void*>(&hk_register))) {
+        LOG_ERROR("[coop] Online extras: the game's wandering ghost upload (0x%llX) does not match this build (%s); "
+                  "wandering ghosts are not carried", static_cast<unsigned long long>(kGhostUploadCall), last_error());
+        g_ghosts_off = true;
+    } else {
+        LOG_INFO("[coop] Online extras: wandering ghosts too; ours go to the Prepare to Co-op games we are linked "
+                 "with, and theirs come into our game's list as they arrive");
+    }
     if (ok) {
         LOG_INFO("[coop] Online extras: messages are written here too; ours go to the Prepare to Co-op games we are "
                  "linked with, and theirs come into our game's list at its own interval and counts");
@@ -610,7 +692,11 @@ bool install() {
     watch(kStainRegister, "the bloodstain register request's detour", kStainRegisterCode, sizeof(kStainRegisterCode));
     watch(kStainReplayRequest, "the bloodstain replay request's detour", kStainReplayRequestCode,
           sizeof(kStainReplayRequestCode));
-    return ok && stains;
+    if (!g_ghosts_off) {
+        watch(kGhostUploadCall, "the wandering ghost upload's call", kGhostUploadCallCode,
+              sizeof(kGhostUploadCallCode));
+    }
+    return ok && stains && !g_ghosts_off;
 }
 
 std::vector<std::vector<uint8_t>> own_messages() {
@@ -747,6 +833,86 @@ void stain_received(const uint8_t* data, size_t size) {
         }
         g_stains.erase(oldest);
     }
+}
+
+std::vector<uint8_t> own_ghost() {
+    static uintptr_t last_item = 0;
+    static uint64_t last_id = 0;
+    static std::vector<uint8_t> last;
+    const uintptr_t db = ghost_db();
+    const uint64_t me = steam::self();
+    if (!db || !me || g_ghosts_off) return {};
+    uint8_t mine[16], zero[16] = {};
+    pullitems::put_author(mine, me);
+    uintptr_t item = 0;
+    uint64_t id = 0;
+    each_value(db + kGhostItemsHead, [&](uintptr_t it) {  // ours are added last: the last of them is the newest
+        uint8_t taken = 0, author[16];
+        uint64_t i = 0;
+        if (!read8(it + kGhostTaken, &taken) || !taken || !read(it + kGhostAuthor, author, sizeof(author)) ||
+            (std::memcmp(author, zero, 16) != 0 && std::memcmp(author, mine, 16) != 0) || !read(it + kGhostId, &i)) {
+            return;
+        }
+        item = it;
+        id = i;
+    });
+    if (!item) return {};
+    if (item == last_item && id == last_id) return last;  // inflated once
+    last_item = item;
+    last_id = id;
+    last.clear();
+    uint32_t map = 0, raw = 0, plays = 0;
+    float seconds = 0;
+    uint8_t place[12];
+    uint8_t replay[pullitems::kReplayMax] = {};
+    if (!read(item + kGhostMap, &map) || !read(item + kGhostPlace, place, sizeof(place)) ||
+        !read(item + kGhostRaw, &raw) || !read(item + kGhostSeconds, &seconds) || !read(item + kGhostPlays, &plays) ||
+        raw > sizeof(replay) || !inflate_ghost(item, replay)) {
+        return last;
+    }
+    const uint32_t frames = pullitems::replay_frames(false, replay, raw);
+    if (!frames) {
+        LOG_INFO("[coop] Online extras: our wandering ghost's replay (%u bytes) is not one we can carry; not sent",
+                 raw);
+        return last;
+    }
+    uint8_t ptde[pullitems::kReplayMax];
+    const size_t n = pullitems::replay_to_ptde(replay, frames, ptde);
+    uint8_t first[pullitems::kStainRawAt] = {};
+    pullitems::put_author(first + pullitems::kAuthorAt, me);
+    std::memcpy(first + pullitems::kIdAt, &id, sizeof(id));
+    std::memcpy(first + pullitems::kMapAt, &map, sizeof(map));
+    std::memcpy(first + pullitems::kPosAt, place, sizeof(place));
+    const float s = std::isfinite(seconds) ? (std::min)((std::max)(seconds, 1.0f), 255.0f) : 1.0f;
+    first[pullitems::kGhostTimeAt] = static_cast<uint8_t>(s);
+    first[pullitems::kGhostCountAt] = static_cast<uint8_t>((std::min)((std::max)(plays, 1u), 255u));
+    std::vector<uint8_t> out(pullitems::kStainHead + n + 11);
+    out.resize(pullitems::make_stain(first, ptde, n, out.data()));
+    if (pullitems::ghost_ok(out.data(), out.size(), me)) last = std::move(out);
+    return last;
+}
+
+bool ghost_received(const uint8_t* data, size_t size) {
+    const uintptr_t db = ghost_db();
+    uint8_t list_off = 0;
+    if (!db || g_ghosts_off || (read8(db + kGhostListOff, &list_off) && list_off)) return false;
+    uint8_t ptde[pullitems::kReplayMax];
+    const uint32_t frames = pullitems::stain_replay(data, size, ptde);
+    if (!frames) return false;
+    uint8_t dsr[pullitems::kReplayMax];
+    const size_t n = pullitems::replay_to_dsr(ptde, frames, dsr);
+    uint8_t header[kGhostHeaderSize] = {};
+    std::memcpy(header, data, pullitems::kGhostTimeAt);  // author, id, map, place
+    const float seconds = data[pullitems::kGhostTimeAt];  // the add turns down more than the database's (40)
+    const uint32_t plays = data[pullitems::kGhostCountAt];
+    std::vector<uint8_t> packed(n + 11);
+    const uint32_t raw = static_cast<uint32_t>(n);
+    const uint32_t size_packed = static_cast<uint32_t>(pullitems::zlib_store(dsr, n, packed.data()));
+    std::memcpy(header + kGhostHeaderSecondsAt, &seconds, sizeof(seconds));
+    std::memcpy(header + kGhostHeaderPlaysAt, &plays, sizeof(plays));
+    std::memcpy(header + kGhostHeaderRawAt, &raw, sizeof(raw));
+    std::memcpy(header + kGhostHeaderSizeAt, &size_packed, sizeof(size_packed));
+    return add_ghost_item(db, header, packed.data()) != 0;
 }
 
 void tick() {

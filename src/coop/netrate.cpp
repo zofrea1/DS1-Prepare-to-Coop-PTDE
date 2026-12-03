@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace coop::netrate {
@@ -692,17 +693,40 @@ void set_receiving(bool on) {
 // this: a host's death ended the session. So when another player's character is made here again (session.cpp: they
 // are back in the world after their load), the records of the enemies we move are marked once more. Only a record that
 // holds the states the enemy is in now is marked (any other one its next update marks itself), at most kResendBatch a
-// frame: a packet carries 64 records at most (the receiver, 0xE555E0, takes 0x300 bytes).
+// frame: a packet carries 64 records at most (the receiver, 0xE555E0, takes 0x300 bytes). A record already on the list
+// for the next packet (table +0x5E8, nodes {next, prev, handle}; the sender 0xE56AB0 empties it) is not marked again:
+// 0xE562D0 would put it on twice (its flag bit 3 stays set after a send, so the list is what tells). Nor one of zeros.
+//
+// D81: also when another player arrives in a map index where we move enemies (session.cpp: their character's floor
+// here turns to that block), the records of the enemies we move in it are marked once (resend_block_states). Players
+// of PTC split up far more than the game's own co-op did, and one walking into an area another player woke found its
+// copies in their starting animations until each enemy next changed (a copy made by their block load has no record
+// from before: the receiver drops those for a map index it has no page for). Table pages are by map index (the
+// block's set is made at 0xE3EE99 with it: page b holds the characters of WorldChrMan set block b, and a floor's block
+// is HitIns+0xF), and net handles keep it across the games (the translator remaps the index within the page only).
+// A whole walk (above) covers every map index: arrivals wait behind it or are dropped while it is due.
 constexpr uint32_t kMarkState = 0x00E562D0;  // edx = the table, stdcall(net handle): flags |= 8, onto the list +0x5E8
 constexpr uint32_t kPageChrs = 4;            // {count, entries of 0x20: +0 the character}
 constexpr uint32_t kPageCount = 8;
 constexpr uint32_t kPageRecords = 0x14;      // 8 bytes each: layer 1's state, layer 0's
+constexpr uint32_t kMarkList = 0x5E8;        // the table's list for the next packet: nodes {next, prev, handle}
+constexpr uint32_t kMarkNodeHandle = 8;
 constexpr uint32_t kChrOwnAi = 0x410;        // the character's own AI (ComManipulator); +0x2C the one moving it
 constexpr int kResendBatch = 32;
+constexpr uint32_t kMaxBlocks = 0x20;        // map indices (net handles carry 5 bits)
 bool g_resend = false;
 uint32_t g_resend_table = 0;  // the table the walk began in (a load makes another)
 uint32_t g_resend_page = 0, g_resend_index = 0;
 int g_resent = 0;
+// Arrivals (resend_block_states), walked one map index at a time after any whole walk; [0] is walked first.
+struct BlockResend {
+    uint32_t block;
+    char who[96];
+};
+constexpr int kBlockQueue = 16;
+BlockResend g_blocks[kBlockQueue];
+int g_block_count = 0;
+bool g_block_walk = false;  // g_blocks[0] is being walked
 
 bool mark_state(uint32_t table, uint32_t handle) {
     __try {
@@ -718,12 +742,24 @@ bool mark_state(uint32_t table, uint32_t handle) {
     return true;
 }
 
-// One frame of the walk: true when it is through (or cannot go on).
-bool resend_walk(uint32_t table) {
+// Whether a record is on the list for the next packet already.
+bool queued(uint32_t table, uint32_t handle) {
+    const uint32_t head = *ptr<uint32_t>(table + kMarkList);
+    if (!head) return false;
+    int steps = 0;
+    for (uint32_t n = *ptr<uint32_t>(head); n && n != head && steps < 1024; n = *ptr<uint32_t>(n), ++steps) {
+        if (*ptr<uint32_t>(n + kMarkNodeHandle) == handle) return true;
+    }
+    return false;
+}
+
+// One frame of the walk, through the pages before `end`: true when it is through (or cannot go on).
+bool resend_walk(uint32_t table, uint32_t end) {
     int marked = 0;
     __try {
         const uint32_t pages = *ptr<uint32_t>(table + 4);
-        for (; g_resend_page < pages && g_resend_page < 0x20; ++g_resend_page, g_resend_index = 0) {
+        for (; g_resend_page < pages && g_resend_page < end && g_resend_page < kMaxBlocks;
+             ++g_resend_page, g_resend_index = 0) {
             const uint32_t page = *ptr<uint32_t>(table + 8 + g_resend_page * 4);
             if (!page) continue;
             const uint32_t n = *ptr<uint32_t>(page + kPageCount), chrs = *ptr<uint32_t>(page + kPageChrs);
@@ -738,8 +774,11 @@ bool resend_walk(uint32_t table) {
                 const uint32_t moving = *ptr<uint32_t>(chr + 0x2C);
                 if (!moving || moving != *ptr<uint32_t>(chr + kChrOwnAi)) continue;
                 const uint32_t* rec = ptr<uint32_t>(records + g_resend_index * 8);
+                if (!rec[0] && !rec[1]) continue;
                 if (rec[0] != game::anim_state(chr, 1) || rec[1] != game::anim_state(chr, 0)) continue;
-                if (mark_state(table, g_resend_page << 11 | g_resend_index)) {
+                const uint32_t handle = g_resend_page << 11 | g_resend_index;
+                if (queued(table, handle)) continue;
+                if (mark_state(table, handle)) {
                     ++marked;
                     ++g_resent;
                 }
@@ -751,18 +790,36 @@ bool resend_walk(uint32_t table) {
 }
 
 void resend_tick() {
-    if (!g_resend) return;
+    if (!g_resend && !g_block_count) return;
     uint32_t wcm = 0, table = 0;
     if (game::loading() || !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + kChrTable, &table) ||
         table != g_resend_table) {
-        g_resend = false;
-        LOG_INFO("[coop] Enemy states sent again: stopped by a load after %d", g_resent);
+        if (g_resend || g_block_walk) LOG_INFO("[coop] Enemy states sent again: stopped by a load after %d", g_resent);
+        g_resend = g_block_walk = false;
+        g_block_count = 0;
         return;
     }
-    if (!resend_walk(table)) return;
-    g_resend = false;
     static int lines = 0;
-    if (++lines <= 100) LOG_INFO("[coop] Enemy states sent again: %d enemies we move", g_resent);
+    if (g_resend) {
+        if (!resend_walk(table, kMaxBlocks)) return;
+        g_resend = false;
+        if (++lines <= 100) LOG_INFO("[coop] Enemy states sent again: %d enemies we move", g_resent);
+        return;
+    }
+    if (!g_block_walk) {
+        g_block_walk = true;
+        g_resend_page = g_blocks[0].block;
+        g_resend_index = 0;
+        g_resent = 0;
+    }
+    if (!resend_walk(table, g_blocks[0].block + 1)) return;
+    if (g_resent && ++lines <= 200) {  // none: we move no enemy there that has a record
+        LOG_INFO("[coop] Enemy states sent again: %d enemies we move in map index %u (%s arrived)", g_resent,
+                 g_blocks[0].block, g_blocks[0].who);
+    }
+    g_block_walk = false;
+    --g_block_count;
+    std::memmove(&g_blocks[0], &g_blocks[1], g_block_count * sizeof(BlockResend));
 }
 
 // ---------------------------------------------------------------- enemy copies woken here
@@ -801,6 +858,89 @@ int g_rearm_count = 0;
 uint8_t g_copy_seen[0x10000];  // by handle: bit 0 seen, bit 1 its map entity active
 uint32_t g_rearm_table = 0;
 
+// D81's timing, measured in the arriving game: when each map index's page (its copies) was made here, and at our
+// player's arrival in a map index (our floor's block) how many of the copies another game moves have no record yet,
+// then how soon they get one. A resend that came before the page was made would be dropped (0xE555E0 skips a handle
+// whose page is missing), and those copies would wait for the enemies' next change.
+constexpr uint32_t kChrFloor = 0x29C;  // HitIns
+constexpr uint32_t kHitBlock = 0xF;    // its map index
+constexpr double kWatchFor = 10.0;
+uint32_t g_page_ptr[kMaxBlocks];
+double g_page_made[kMaxBlocks];
+int g_my_block = -1;
+int g_watch_block = -1;  // an arrival watched until its copies with no record have one
+double g_watch_at = 0, g_watch_first = 0;
+int g_watch_none = 0;
+
+int floor_block(uint32_t chr) {
+    const uint32_t hit = *ptr<uint32_t>(chr + kChrFloor);
+    if (!hit) return -1;
+    const uint8_t b = *ptr<uint8_t>(hit + kHitBlock);
+    return b < kMaxBlocks ? b : -1;
+}
+
+// The copies another game moves in map index `block`, and how many of them have no record yet; false: no page.
+bool count_unsent(uint32_t table, uint32_t block, int* moved, int* none) {
+    *moved = *none = 0;
+    if (block >= *ptr<uint32_t>(table + 4)) return false;
+    const uint32_t page = *ptr<uint32_t>(table + 8 + block * 4);
+    if (!page) return false;
+    const uint32_t n = *ptr<uint32_t>(page + kPageCount), chrs = *ptr<uint32_t>(page + kPageChrs),
+                   records = *ptr<uint32_t>(page + kPageRecords);
+    if (!chrs || !records || n > 0x800) return true;
+    const uint32_t chr_count = *ptr<uint32_t>(chrs), entries = *ptr<uint32_t>(chrs + 4);
+    if (!entries) return true;
+    for (uint32_t idx = 0; idx < n && idx < chr_count; ++idx) {
+        const uint32_t chr = *ptr<uint32_t>(entries + idx * 0x20);
+        if (!chr) continue;
+        const uint32_t net = *ptr<uint32_t>(chr + kChrNetAi);
+        if (!net || *ptr<uint32_t>(chr + 0x2C) != net) continue;
+        ++*moved;
+        const uint32_t* rec = ptr<uint32_t>(records + idx * 8);
+        if (!rec[0] && !rec[1]) ++*none;
+    }
+    return true;
+}
+
+void watch_arrival(uint32_t table, double c) {
+    static int lines = 0;
+    const uint32_t me = game::player();
+    const int mine = me ? floor_block(me) : -1;
+    if (mine >= 0 && mine != g_my_block) {
+        g_my_block = mine;
+        int moved = 0, none = 0;
+        const bool made = count_unsent(table, static_cast<uint32_t>(mine), &moved, &none);
+        if (++lines <= 200) {
+            if (!made) {
+                LOG_INFO("[coop] We entered map index %d: no enemy copies made here for it yet", mine);
+            } else {
+                LOG_INFO("[coop] We entered map index %d: its enemy copies here were made %.1f s ago; %d of the %d "
+                         "another game moves have no states yet",
+                         mine, c - g_page_made[mine], none, moved);
+            }
+        }
+        g_watch_block = none > 0 ? mine : -1;
+        g_watch_at = c;
+        g_watch_first = 0;
+        g_watch_none = none;
+        return;
+    }
+    if (g_watch_block < 0) return;
+    int moved = 0, none = 0;
+    count_unsent(table, static_cast<uint32_t>(g_watch_block), &moved, &none);
+    if (none < g_watch_none && !g_watch_first) g_watch_first = c;
+    if (none && c - g_watch_at < kWatchFor) return;
+    if (++lines <= 200) {
+        char first[48] = "none came";
+        if (g_watch_first) {
+            std::snprintf(first, sizeof(first), "the first came %.2f s after", g_watch_first - g_watch_at);
+        }
+        LOG_INFO("[coop] Map index %d: of the %d copies with no states at our entry, %d have none %.1f s after (%s)",
+                 g_watch_block, g_watch_none, none, c - g_watch_at, first);
+    }
+    g_watch_block = -1;
+}
+
 // The record of a handle, and its flag byte; false if the page does not hold it.
 bool record_of(uint32_t table, uint32_t handle, uint32_t** rec, uint8_t** flags, uint32_t* chr) {
     const uint32_t pi = handle >> 11, idx = handle & 0x7FF;
@@ -832,6 +972,8 @@ void rearm_tick() {
         g_rearm_table = table;
         std::memset(g_copy_seen, 0, sizeof(g_copy_seen));
         g_rearm_count = 0;
+        std::memset(g_page_ptr, 0, sizeof(g_page_ptr));
+        g_my_block = g_watch_block = -1;
     }
     if (!table) return;
     const double c = clock_now();
@@ -868,8 +1010,17 @@ void rearm_tick() {
         }
         // Copies the network moves whose map entities the game has just set going.
         const uint32_t pages = *ptr<uint32_t>(table + 4);
-        for (uint32_t pi = 0; pi < pages && pi < 0x20; ++pi) {
+        for (uint32_t pi = 0; pi < pages && pi < kMaxBlocks; ++pi) {
             const uint32_t page = *ptr<uint32_t>(table + 8 + pi * 4);
+            if (page != g_page_ptr[pi]) {
+                g_page_ptr[pi] = page;
+                g_page_made[pi] = c;
+                static int made_lines = 0;
+                if (page && ++made_lines <= 200) {
+                    LOG_INFO("[coop] Enemy copies made here for map index %u (%u characters)", pi,
+                             *ptr<uint32_t>(page + kPageCount));
+                }
+            }
             if (!page) continue;
             const uint32_t n = *ptr<uint32_t>(page + kPageCount), chrs = *ptr<uint32_t>(page + kPageChrs);
             if (!chrs || n > 0x800) continue;
@@ -893,6 +1044,7 @@ void rearm_tick() {
                 seen = static_cast<uint8_t>(1 | (active ? 2 : 0));
             }
         }
+        watch_arrival(table, c);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -908,6 +1060,34 @@ void resend_enemy_states() {
     g_resend_table = table;
     g_resend_page = g_resend_index = 0;
     g_resent = 0;
+    g_block_count = 0;  // the whole walk covers every map index
+    g_block_walk = false;
+}
+
+void resend_block_states(int block, const char* who) {
+    uint32_t wcm = 0, table = 0;
+    if (block < 0 || block >= static_cast<int>(kMaxBlocks) || g_resend || game::loading() ||
+        !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + kChrTable, &table) || !table) {
+        return;
+    }
+    if (table != g_resend_table) {
+        g_block_count = 0;
+        g_block_walk = false;
+        g_resend_table = table;
+    }
+    for (int i = 0; i < g_block_count; ++i) {
+        BlockResend& b = g_blocks[i];
+        if (b.block != static_cast<uint32_t>(block)) continue;
+        // Another player into the same map index before its walk ended: the records it has not reached go to both,
+        // and those it marked went out to every game already.
+        const size_t len = std::strlen(b.who);
+        if (len + 3 < sizeof(b.who)) std::snprintf(b.who + len, sizeof(b.who) - len, ", %s", who ? who : "?");
+        return;
+    }
+    if (g_block_count >= kBlockQueue) return;
+    BlockResend& b = g_blocks[g_block_count++];
+    b.block = static_cast<uint32_t>(block);
+    std::snprintf(b.who, sizeof(b.who), "%s", who ? who : "?");
 }
 
 bool install() {

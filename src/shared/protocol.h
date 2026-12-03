@@ -140,6 +140,10 @@ enum MsgType : uint8_t {
 // kEditionMix (2.9.0, to a Remastered joiner only): a PTDE game of 2.8.0 or older is in the world, and it cannot play
 // beside the other edition (host_answer). An older PTDE joiner is never sent it: a co-op guest of 2.8.0 or older gets
 // kVersion when a Remastered player is in the world, an invader or a blade kRefused.
+// kCrossPlayOff (2.9.0): CrossPlay (D72) keeps the two editions apart in that world. Either the joiner turned it off
+// (HelloMore2.cross_off) and a player of the other edition is in the world, or the joiner is of the other edition
+// and a player in the world turned it off. Every joiner it can reach knows cross-play, so is 2.9.0 or later; its own
+// CrossPlay setting tells it which of the two it was.
 enum WelcomeStatus : uint32_t {
     kOk = 0,
     kFull = 1,
@@ -149,6 +153,7 @@ enum WelcomeStatus : uint32_t {
     kBossFight = 5,
     kCooldown = 6,
     kEditionMix = 7,
+    kCrossPlayOff = 8,
 };
 // The first version whose invaders know kBossFight and kCooldown.
 constexpr const char* kRefusalsVersion = "1.3.0";
@@ -696,12 +701,15 @@ enum NetDb : uint8_t {
     kDbColiseumEntrant = 12,
 };
 
-// Hello from protocol 10, behind HelloMore (an older host copies the part it knows).
+// Hello from protocol 10, behind HelloMore (an older host copies the part it knows). After 2.8.0 a PTDE joiner whose
+// CrossPlay is off sends it to a PTDE host too, for `cross_off` (game kGamePtde, xplay 0); with CrossPlay on it sends
+// that host HelloMore, as 2.8.0 did. A 2.8.0 host reads the HelloMore part.
 struct HelloMore2 {
     HelloMore more;
-    uint8_t game;    // the joiner's Game
-    uint8_t spare;
-    uint16_t xplay;  // D48: the Remastered build's translation tables' version (a PTDE build echoes its peer's)
+    uint8_t game;       // the joiner's Game
+    uint8_t cross_off;  // 2.9.0: 1, the joiner's CrossPlay (D72) is off: it never shares a world with a player of the
+                        // other edition, fellow guests included (host_answer, kCrossPlayOff)
+    uint16_t xplay;     // D48: the Remastered build's translation tables' version (a PTDE build echoes its peer's)
 };
 // Welcome from protocol 10, behind WelcomeMore (D3). After 2.8.0 a PTDE host sends it to PTDE joiners too, for
 // `arrival` (a 2.8.0 joiner reads the WelcomeMore part).

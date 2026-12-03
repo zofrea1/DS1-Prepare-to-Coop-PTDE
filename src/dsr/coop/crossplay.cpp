@@ -1449,6 +1449,9 @@ void tick() {
     for (const DropCount& c : drops) total += c.count;
     if (total == g_reported_total) return;
     g_reported_total = total;
+    // The counts are the game's whole run, not the last minute: a line repeats while another count grows (xplay15 read
+    // a repeat as new drops).
+    LOG_INFO("[coop] Cross-play drops since the game started (listed once a minute while they grow):");
     for (const DropCount& c : drops) {
         LOG_INFO("[coop] Cross-play drops %s %s %u: %llu (%s)", c.to_ptde ? "to PTDE" : "from PTDE",
                  (c.type & kPtcDropType) ? "PTC message" : "type", c.type & ~kPtcDropType,

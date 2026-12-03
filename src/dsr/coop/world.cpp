@@ -1437,7 +1437,7 @@ struct LowHp {
 };
 std::map<uintptr_t, LowHp> g_low_hp;
 int g_low_hp_lines = 0;
-std::set<uintptr_t> g_seen_up;  // enemies seen with more than 1 HP since the last load
+std::set<uintptr_t> g_seen_up;  // enemies seen alive (above 0 HP) since the last load
 
 // An enemy that keeps changing hands between games: its AI starts over in each, so it turns, stops and walks off again.
 // For the 2026-11-01 report of a hollow that moved oddly near the Undead Burg's bonfire while two players stood there
@@ -1551,10 +1551,13 @@ void watch_hands(uintptr_t chr) {
 
 bool group_active(uintptr_t chr);
 
-// `was_up`: we saw it with more than 1 HP at the last look. One already dead when we first saw it (the dead of a load,
+// `was_up`: we saw it alive (above 0 HP) at the last look. One already dead when we first saw it (the dead of a load,
 // inactive here: rate -1) is not watched: in the 2026-11-01 test such enemies used up each game's 20 lines.
+// Watched from 0 HP, where the game's death is: a living enemy can stand at 1 HP and fight on (the scaling keeps a
+// living enemy's share at 1 at least: xplay13 on 2026-12-02, a guest's hit took one from 136 to 2, the scaling made it
+// 1/256, and both games logged that it "still attacks" at 1 HP, as the watch did from 1 HP then).
 void watch_low_hp(uintptr_t chr, int h, int m, bool was_up) {
-    if (h > 1 || m <= 0) {
+    if (h > 0 || m <= 0) {
         g_low_hp.erase(chr);
         return;
     }
@@ -1866,7 +1869,7 @@ void enemy_hp_tick() {
         const int h = hp(chr), m = max_hp(chr);
         auto it = g_enemy_hp.find(chr);
         const bool was_up = g_seen_up.count(chr) > 0;
-        if (h > 1 && g_seen_up.size() < 4096) g_seen_up.insert(chr);
+        if (h > 0 && g_seen_up.size() < 4096) g_seen_up.insert(chr);
         watch_low_hp(chr, h, m, was_up);
         zombie_check(chr, h, m, was_up);
         watch_hands(chr);

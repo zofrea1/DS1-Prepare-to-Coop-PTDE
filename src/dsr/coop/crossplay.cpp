@@ -7,7 +7,11 @@
 // tests/dsr/crossplay_test.exe (the Translator only, no game memory).
 #include "crossplay.h"
 
+#include "../../shared/protocol.h"
+#include "aimsync.h"
+
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -174,7 +178,7 @@ bool Translator::enemy_remap_active() const {
     if (!world_.map_of_block) return false;  // unknown world: remaps off (crossplay.h set_world)
     for (int b = 0; b < 32; ++b) {
         const uint32_t map = world_.map_of_block(b);
-        if (map && find_remap(map, 0)) return true;
+        if (map && find_remap(map, 0) && (!world_.map_loaded || world_.map_loaded(map))) return true;
     }
     return false;
 }
@@ -235,13 +239,66 @@ Verdict Translator::handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required
     return Verdict::Ok;
 }
 
-// Type 15: [u32 n1][" JBO" block][u32 n2]["CHR " block]; a block = u64 magic, entries {u32 map, u32 bytes (12 +
-// bits), u32 count, bits}, ending {-1, 0, 0}. Writers PTDE 0xE90990/0xE92080 and 0xE3E540/0xE42080 (verified).
+namespace {
+
+// A set list as type 15's blocks and PTC's kDeadList hold one (" JBO" objects, "CHR " characters): from `o` to `end`
+// of `d`, entries {u32 map, u32 bytes (12 + bits), u32 count, a bit per part}, ending {-1, 0, 0}. Each set's bits go
+// to the other game's places of `kind` (a part that game lacks loses its bit); a map without remaps is copied as it
+// is. Appended to `out`. 0: done; 1: an entry does not read; 2: the list does not end at `end`.
+int convert_sets(const std::vector<uint8_t>& d, size_t o, size_t end, int kind, bool to_dsr,
+                 std::vector<uint8_t>& out) {
+    while (o + 12 <= end) {
+        const uint32_t map = rd32(d, o), bytes = rd32(d, o + 4), count = rd32(d, o + 8);
+        if (map == 0xFFFFFFFFu) {
+            out.insert(out.end(), d.begin() + o, d.begin() + o + 12);
+            return o + 12 == end ? 0 : 2;
+        }
+        if (bytes < 12 || o + bytes > end || bytes - 12 < (count + 7) / 8) return 1;
+        const MsbRemap* r = find_remap(map, kind);
+        if (!r) {
+            out.insert(out.end(), d.begin() + o, d.begin() + o + bytes);
+            o += bytes;
+            continue;
+        }
+        const int n_from = to_dsr ? r->n_ptde : r->n_dsr, n_to = to_dsr ? r->n_dsr : r->n_ptde;
+        uint32_t new_count = 0;
+        if (static_cast<int>(count) >= n_from) {
+            new_count = count + static_cast<uint32_t>(n_to - n_from);
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                const int j = Translator::remap_index(map, kind, static_cast<int>(i), to_dsr);
+                if (j >= 0) new_count = std::max(new_count, static_cast<uint32_t>(j) + 1);
+            }
+        }
+        const uint32_t new_bytes = 12 + (new_count + 7) / 8;
+        const size_t base = out.size();
+        out.resize(base + new_bytes, 0);
+        wr32(out, base, map);
+        wr32(out, base + 4, new_bytes);
+        wr32(out, base + 8, new_count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!((d[o + 12 + i / 8] >> (i % 8)) & 1)) continue;
+            const int j = Translator::remap_index(map, kind, static_cast<int>(i), to_dsr);
+            if (j < 0 || static_cast<uint32_t>(j) >= new_count) continue;
+            out[base + 12 + j / 8] |= static_cast<uint8_t>(1u << (j % 8));
+        }
+        o += bytes;
+    }
+    return 2;
+}
+
+constexpr uint64_t kObjSetsMagic = 0x100512004F424A20ull;  // " JBO", version 0x10051200
+constexpr uint64_t kChrSetsMagic = 0x1008030043485220ull;  // "CHR ", version 0x10080300
+
+}  // namespace
+
+// Type 15: [u32 n1][" JBO" block][u32 n2]["CHR " block]; a block = u64 magic, then a set list (convert_sets). Writers
+// PTDE 0xE90990/0xE92080 and 0xE3E540/0xE42080 (verified).
 Verdict Translator::type15(Frame& f, bool to_dsr, const char** why) const {
     const std::vector<uint8_t>& d = f.data;
     std::vector<uint8_t> out;
     size_t at = 0;
-    static const uint64_t kMagic[2] = {0x100512004F424A20ull, 0x1008030043485220ull};
+    static const uint64_t kMagic[2] = {kObjSetsMagic, kChrSetsMagic};
     const int kinds[2] = {1, 0};  // objects, then characters
     for (int part = 0; part < 2; ++part) {
         if (at + 4 > d.size()) return drop(why, "type 15 too short");
@@ -252,48 +309,8 @@ Verdict Translator::type15(Frame& f, bool to_dsr, const char** why) const {
         std::memcpy(&magic, d.data() + begin, 8);
         if (magic != kMagic[part]) return drop(why, "type 15 magic");
         std::vector<uint8_t> block(d.begin() + begin, d.begin() + begin + 8);
-        size_t o = begin + 8;
-        bool ended = false;
-        while (o + 12 <= end) {
-            const uint32_t map = rd32(d, o), bytes = rd32(d, o + 4), count = rd32(d, o + 8);
-            if (map == 0xFFFFFFFFu) {
-                block.insert(block.end(), d.begin() + o, d.begin() + o + 12);
-                o += 12;
-                ended = true;
-                break;
-            }
-            if (bytes < 12 || o + bytes > end || bytes - 12 < (count + 7) / 8) return drop(why, "type 15 entry");
-            const MsbRemap* r = find_remap(map, kinds[part]);
-            if (!r) {
-                block.insert(block.end(), d.begin() + o, d.begin() + o + bytes);
-                o += bytes;
-                continue;
-            }
-            const int n_from = to_dsr ? r->n_ptde : r->n_dsr, n_to = to_dsr ? r->n_dsr : r->n_ptde;
-            uint32_t new_count = 0;
-            if (static_cast<int>(count) >= n_from) {
-                new_count = count + static_cast<uint32_t>(n_to - n_from);
-            } else {
-                for (uint32_t i = 0; i < count; ++i) {
-                    const int j = remap_index(map, kinds[part], static_cast<int>(i), to_dsr);
-                    if (j >= 0) new_count = std::max(new_count, static_cast<uint32_t>(j) + 1);
-                }
-            }
-            const uint32_t new_bytes = 12 + (new_count + 7) / 8;
-            const size_t base = block.size();
-            block.resize(base + new_bytes, 0);
-            wr32(block, base, map);
-            wr32(block, base + 4, new_bytes);
-            wr32(block, base + 8, new_count);
-            for (uint32_t i = 0; i < count; ++i) {
-                if (!((d[o + 12 + i / 8] >> (i % 8)) & 1)) continue;
-                const int j = remap_index(map, kinds[part], static_cast<int>(i), to_dsr);
-                if (j < 0 || static_cast<uint32_t>(j) >= new_count) continue;
-                block[base + 12 + j / 8] |= static_cast<uint8_t>(1u << (j % 8));
-            }
-            o += bytes;
-        }
-        if (!ended || o != end) return drop(why, "type 15 list end");
+        const int bad = convert_sets(d, begin + 8, end, kinds[part], to_dsr, block);
+        if (bad) return drop(why, bad == 1 ? "type 15 entry" : "type 15 list end");
         const size_t len_at = out.size();
         out.resize(len_at + 4);
         wr32(out, len_at, static_cast<uint32_t>(block.size()));
@@ -832,6 +849,191 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     return Verdict::Ok;
 }
 
+// ---------------------------------------------------------------- PTC's own messages (section 8)
+// Each game names an enemy by its net handle (block << 11 | place in the block) and a floor by its map and its place
+// among that map's collisions; in the maps of section 6.2 / 6.5 the places differ between the games. PTC's messages
+// that carry them are rewritten here for a PTDE player, on the way out and on the way in (crossplay::ptc_message, from
+// session.cpp's sends and on_message); between players of one game nothing changes. Entity ids, event flags, item and
+// bonfire ids, talk ids and map ids are the same in both games and pass (section 8's table).
+
+namespace {
+
+constexpr size_t kPtcHead = sizeof(protocol::Header);
+// kNear: Header, u16 n, n x u16 net handle (session.cpp send_near).
+constexpr size_t kNearCount = kPtcHead;
+constexpr size_t kNearEntries = kPtcHead + 2;
+// kHurtList: Header, {u32 'HURT', u32 n}, n x {u32 net handle, i32 HP, i32 max HP} (deadlist.cpp build_hurt).
+constexpr uint32_t kHurtMagic = 0x54525548;
+constexpr size_t kHurtCount = kPtcHead + 4;
+constexpr size_t kHurtEntries = kPtcHead + 8;
+constexpr size_t kHurtStride = 12;
+// kDeadList: Header, then the game's "CHR " list (deadlist.cpp build, the same list as type 15's second block).
+// kNpcPhantoms / kNpcSummons: NpcPhantomsMsg, a character handle at +4 of each entry.
+constexpr size_t kNpcCount = offsetof(protocol::NpcPhantomsMsg, count);
+constexpr size_t kNpcEntries = offsetof(protocol::NpcPhantomsMsg, p);
+constexpr size_t kNpcStride = (sizeof(protocol::NpcPhantomsMsg) - kNpcEntries) / protocol::kNpcPhantomsMax;
+constexpr size_t kNpcHandle = 4;
+static_assert(kNpcStride == 20, "NpcPhantomsMsg entry: entity, handle, kind, f1, f2");
+// kEventLead: EventLeadMsg.handle, a net handle.
+constexpr size_t kLeadHandle = offsetof(protocol::EventLeadMsg, handle);
+// kBulletAim: Header, aimsync::Aim (packed): the target's net handle when kind is 1, the caster's when caster is 1.
+constexpr size_t kAimKind = kPtcHead + offsetof(aimsync::Aim, kind);
+constexpr size_t kAimNet = kPtcHead + offsetof(aimsync::Aim, net);
+constexpr size_t kAimCaster = kPtcHead + offsetof(aimsync::Aim, caster);
+constexpr size_t kAimCasterNet = kPtcHead + offsetof(aimsync::Aim, caster_net);
+static_assert(sizeof(aimsync::Aim) == protocol::kAimBytes, "aimsync::Aim is part of the wire format");
+// kInfo (InfoMore5) and kSign (SignFloorMsg, tagged): a floor {i32 map, i32 index}, -1 none.
+constexpr size_t kInfoFloor = offsetof(protocol::InfoMore5, floor_map);
+constexpr size_t kSignFloor = offsetof(protocol::SignFloorMsg, floor_map);
+constexpr size_t kSignTag = offsetof(protocol::SignFloorMsg, tag);
+static_assert(offsetof(protocol::InfoMore5, floor_index) == kInfoFloor + 4, "kInfo floor: map, index");
+static_assert(offsetof(protocol::SignFloorMsg, floor_index) == kSignFloor + 4, "kSign floor: map, index");
+
+// A floor {map, place among the map's collisions} at `at`: the other game's place, or none (-1, -1) when it lacks
+// that collision.
+void floor_remap(std::vector<uint8_t>& m, size_t at, bool to_dsr) {
+    const uint32_t map = rd32(m, at);
+    const int index = static_cast<int>(rd32(m, at + 4));
+    if (map == 0xFFFFFFFFu || index < 0) return;
+    const int j = Translator::remap_index(map, 2, index, to_dsr);
+    if (j == index) return;
+    wr32(m, at, j < 0 ? 0xFFFFFFFFu : map);
+    wr32(m, at + 4, j < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(j));
+}
+
+}  // namespace
+
+bool Translator::ptc_remaps(uint8_t type) {
+    switch (type) {
+    case protocol::kInfo:
+    case protocol::kDeadList:
+    case protocol::kNpcPhantoms:
+    case protocol::kHurtList:
+    case protocol::kEventLead:
+    case protocol::kNpcSummons:
+    case protocol::kSign:
+    case protocol::kNear:
+    case protocol::kBulletAim:
+        return true;
+    default:
+        return false;
+    }
+}
+
+Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char** why, int* left_out) const {
+    if (left_out) *left_out = 0;
+    if (m.size() < kPtcHead) return drop(why, "PTC message too short");
+    // A list of `n` entries from `first`, `stride` bytes each, its net handle (`wide`: u32, else u16) at the start of
+    // each: remapped in place; an entry whose enemy the other game lacks is taken out (the bytes after it move up).
+    auto list = [&](size_t first, uint32_t n, size_t stride, bool wide) -> uint32_t {
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t at = first + static_cast<size_t>(kept) * stride;
+            uint32_t h = wide ? rd32(m, at) : rd16(m, at);
+            if (!remap_net(&h, to_dsr)) {
+                const auto from = m.begin() + static_cast<std::ptrdiff_t>(at);
+                m.erase(from, from + static_cast<std::ptrdiff_t>(stride));
+                if (left_out) ++*left_out;
+                continue;
+            }
+            if (wide) {
+                wr32(m, at, h);
+            } else {
+                wr16(m, at, static_cast<uint16_t>(h));
+            }
+            ++kept;
+        }
+        return kept;
+    };
+    switch (m[offsetof(protocol::Header, type)]) {
+    case protocol::kNear: {
+        if (m.size() < kNearEntries) return drop(why, "kNear too short");
+        const uint32_t n = rd16(m, kNearCount);
+        if (m.size() < kNearEntries + n * 2ull) return drop(why, "kNear shorter than its count");
+        wr16(m, kNearCount, static_cast<uint16_t>(list(kNearEntries, n, 2, false)));
+        break;
+    }
+    case protocol::kHurtList: {
+        if (m.size() < kHurtEntries || rd32(m, kPtcHead) != kHurtMagic) return drop(why, "kHurtList does not read");
+        const uint32_t n = rd32(m, kHurtCount);
+        if (n > 4096 || m.size() < kHurtEntries + n * static_cast<size_t>(kHurtStride)) {
+            return drop(why, "kHurtList shorter than its count");
+        }
+        wr32(m, kHurtCount, list(kHurtEntries, n, kHurtStride, true));
+        break;
+    }
+    case protocol::kEventLead: {
+        if (m.size() < kLeadHandle + 4) return drop(why, "kEventLead too short");
+        uint32_t h = rd32(m, kLeadHandle);
+        if (!remap_net(&h, to_dsr)) return drop(why, "kEventLead: a character the other game lacks");
+        wr32(m, kLeadHandle, h);
+        break;
+    }
+    case protocol::kBulletAim: {
+        // Its copy is of a bullet the other game has only with both characters: as type 16 with its handles.
+        if (m.size() >= kAimNet + 2 && m[kAimKind] == 1) {
+            uint32_t h = rd16(m, kAimNet);
+            if (!remap_net(&h, to_dsr)) return drop(why, "kBulletAim: a target the other game lacks");
+            wr16(m, kAimNet, static_cast<uint16_t>(h));
+        }
+        if (m.size() >= kAimCasterNet + 2 && m[kAimCaster] == 1) {
+            uint32_t h = rd16(m, kAimCasterNet);
+            if (!remap_net(&h, to_dsr)) return drop(why, "kBulletAim: a caster the other game lacks");
+            wr16(m, kAimCasterNet, static_cast<uint16_t>(h));
+        }
+        break;
+    }
+    case protocol::kNpcPhantoms:
+    case protocol::kNpcSummons: {
+        // Fixed size: the kept entries first, then zeros as the sender leaves its unused ones.
+        if (m.size() <= kNpcCount) return drop(why, "NPC phantom list too short");
+        const size_t room = m.size() > kNpcEntries ? (m.size() - kNpcEntries) / kNpcStride : 0;
+        const uint32_t n = std::min<uint32_t>(
+            {m[kNpcCount], static_cast<uint32_t>(protocol::kNpcPhantomsMax), static_cast<uint32_t>(room)});
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t at = kNpcEntries + i * kNpcStride;
+            uint32_t h = rd32(m, at + kNpcHandle);
+            if (!remap_chr(&h, to_dsr)) {
+                if (left_out) ++*left_out;
+                continue;
+            }
+            wr32(m, at + kNpcHandle, h);
+            if (kept != i) std::memcpy(m.data() + kNpcEntries + kept * kNpcStride, m.data() + at, kNpcStride);
+            ++kept;
+        }
+        if (kept != n) {
+            std::fill(m.begin() + static_cast<std::ptrdiff_t>(kNpcEntries + kept * kNpcStride),
+                      m.begin() + static_cast<std::ptrdiff_t>(kNpcEntries + n * kNpcStride), uint8_t{0});
+            m[kNpcCount] = static_cast<uint8_t>(kept);
+        }
+        break;
+    }
+    case protocol::kDeadList: {
+        uint64_t magic = 0;
+        if (m.size() < kPtcHead + 8 + 12) return drop(why, "kDeadList too short");
+        std::memcpy(&magic, m.data() + kPtcHead, 8);
+        if (magic != kChrSetsMagic) return drop(why, "kDeadList not a CHR list");
+        std::vector<uint8_t> out(m.begin(), m.begin() + kPtcHead + 8);
+        const int bad = convert_sets(m, kPtcHead + 8, m.size(), 0, to_dsr, out);
+        if (bad) return drop(why, bad == 1 ? "kDeadList entry" : "kDeadList list end");
+        m.swap(out);
+        break;
+    }
+    case protocol::kInfo:
+        if (m.size() >= kInfoFloor + 8) floor_remap(m, kInfoFloor, to_dsr);
+        break;
+    case protocol::kSign:
+        if (m.size() >= sizeof(protocol::SignFloorMsg) && rd32(m, kSignTag) == protocol::kSignFloorTag) {
+            floor_remap(m, kSignFloor, to_dsr);
+        }
+        break;
+    default:
+        break;
+    }
+    return Verdict::Ok;
+}
+
 // ---------------------------------------------------------------- drop counts
 
 namespace {
@@ -861,10 +1063,10 @@ std::vector<DropCount> drop_counts() {
 
 // ---------------------------------------------------------------- runtime (the dll only)
 #ifndef CROSSPLAY_OFFLINE
-#include "../../shared/protocol.h"
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "rules.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -886,7 +1088,17 @@ struct Pending {
 };
 std::deque<Pending> g_in;
 constexpr size_t kMaxQueued = 4096;
-Translator g_xlate;
+// Our game's world for the place remaps: every block of WorldRes's list by its index, loaded or not (a hurt list
+// that comes during our death names enemies of a block our reload has not brought back yet).
+World game_world() {
+    World w;
+    w.map_of_block = [](int block) { return rules::block_map_id(block); };
+    w.map_loaded = [](uint32_t map) { return rules::map_in_use(static_cast<int>(map)); };
+    return w;
+}
+Translator g_xlate{game_world()};
+// Drop counts of PTC's own messages (ptc_message) are kept apart from the game frames' by this bit on the type.
+constexpr uint32_t kPtcDropType = 0x100;
 ULONGLONG g_last_report = 0;
 uint64_t g_reported_total = 0;
 // The join's own types (5 player number, 14 INFE block, 23 warp target, 51, 68): logged once per peer and direction,
@@ -961,6 +1173,19 @@ void peer_game(uint64_t peer, uint8_t game) {
         if (added) {
             LOG_INFO("[coop] Cross-play: %016llx runs PTDE; its game frames are translated here",
                      static_cast<unsigned long long>(peer));
+            // The blocks whose places are numbered apart, as our world indexes them (net handles carry the index;
+            // section 6.2 takes it to be the same in both games: a runtime check).
+            std::string blocks;
+            for (int b = 0; b < 32; ++b) {
+                const uint32_t map = rules::block_map_id(b);
+                if (!map || (!find_remap(map, 0) && !find_remap(map, 1) && !find_remap(map, 2))) continue;
+                char one[24];
+                std::snprintf(one, sizeof(one), "%s%d = m%02u_%02u", blocks.empty() ? "" : ", ", b, map >> 24,
+                              (map >> 16) & 0xFF);
+                blocks += one;
+            }
+            LOG_INFO("[coop] Cross-play: places renumbered for PTDE in map index %s",
+                     blocks.empty() ? "none (no world read)" : blocks.c_str());
         }
     } else {
         g_peers.erase(peer);
@@ -1014,6 +1239,22 @@ bool is_ptde_peer(uint64_t peer) {
 void set_world(World world) {
     std::lock_guard<std::mutex> lock(g_lock);
     g_xlate.set_world(std::move(world));
+}
+
+bool ptc_message(uint64_t peer, bool to_ptde, std::vector<uint8_t>* msg) {
+    if (!msg || msg->size() < sizeof(protocol::Header)) return true;
+    const uint8_t type = (*msg)[offsetof(protocol::Header, type)];
+    if (!Translator::ptc_remaps(type)) return true;
+    std::lock_guard<std::mutex> lock(g_lock);
+    if (!g_peers.count(peer)) return true;  // a player of our own game
+    const char* why = nullptr;
+    int left_out = 0;
+    if (g_xlate.ptc_message(*msg, !to_ptde, &why, &left_out) == Verdict::Drop) {
+        note_drop(to_ptde, kPtcDropType | type, why);
+        return false;
+    }
+    if (left_out) note_drop(to_ptde, kPtcDropType | type, "lists that left out enemies the other game lacks");
+    return true;
 }
 
 void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8_t flags, const uint8_t* data,
@@ -1127,7 +1368,8 @@ void tick() {
     if (total == g_reported_total) return;
     g_reported_total = total;
     for (const DropCount& c : drops) {
-        LOG_INFO("[coop] Cross-play drops %s type %u: %llu (%s)", c.to_ptde ? "to PTDE" : "from PTDE", c.type,
+        LOG_INFO("[coop] Cross-play drops %s %s %u: %llu (%s)", c.to_ptde ? "to PTDE" : "from PTDE",
+                 (c.type & kPtcDropType) ? "PTC message" : "type", c.type & ~kPtcDropType,
                  static_cast<unsigned long long>(c.count), c.why.c_str());
     }
 }

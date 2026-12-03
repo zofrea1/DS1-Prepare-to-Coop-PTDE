@@ -2,14 +2,22 @@
 // Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
 //
 // Offline test of the cross-play translation (src/dsr/coop/crossplay.cpp built with CROSSPLAY_OFFLINE): every
-// conversion of crossplay-design.md sections 3-4 against hand-made frames, both directions, and the generated tables.
+// conversion of crossplay-design.md sections 3-4 and 8 against hand-made frames, both directions, and the generated
+// tables.
 // Built and run by tests\dsr\build_crossplay_test.bat; exit code 0 when every check passes.
 #include "crossplay.h"
 
+#include "../../src/shared/protocol.h"
+#include "aimsync.h"
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 using namespace coop::crossplay;
+namespace protocol = coop::protocol;
+namespace aimsync = coop::aimsync;
 
 namespace {
 
@@ -541,6 +549,233 @@ void test_handles_19_39_50() {
           "types 39 and 50 in a map without remaps: handles unchanged");
 }
 
+// PTC's own messages (crossplay-design.md section 8): m13_00 enemies both ways (PTDE place 6 = Remastered 7,
+// Remastered 4 none in PTDE), m10_01 floors (PTDE collision 73 = Remastered 74, Remastered 73 none in PTDE), and a map
+// without remaps, where every message stays byte for byte.
+template <typename T>
+std::vector<uint8_t> msg_of(const T& m) {
+    const auto* b = reinterpret_cast<const uint8_t*>(&m);
+    return std::vector<uint8_t>(b, b + sizeof(m));
+}
+template <typename T>
+T msg_as(const std::vector<uint8_t>& v) {
+    T m{};
+    std::memcpy(&m, v.data(), std::min(v.size(), sizeof(m)));
+    return m;
+}
+std::vector<uint8_t> ptc_head(uint8_t type) {
+    const protocol::Header h{protocol::kMagic, type};
+    return msg_of(h);
+}
+void add32(std::vector<uint8_t>& v, uint32_t x) {
+    const auto* b = reinterpret_cast<const uint8_t*>(&x);
+    v.insert(v.end(), b, b + 4);
+}
+void add16(std::vector<uint8_t>& v, uint16_t x) {
+    const auto* b = reinterpret_cast<const uint8_t*>(&x);
+    v.insert(v.end(), b, b + 2);
+}
+uint32_t at32(const std::vector<uint8_t>& v, size_t at) {
+    uint32_t x = 0;
+    std::memcpy(&x, v.data() + at, 4);
+    return x;
+}
+uint16_t at16(const std::vector<uint8_t>& v, size_t at) {
+    uint16_t x = 0;
+    std::memcpy(&x, v.data() + at, 2);
+    return x;
+}
+
+void test_ptc_messages() {
+    Run r;
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }, nullptr});
+    const uint32_t ptde6 = (3u << 11) | 6u, dsr7 = (3u << 11) | 7u, dsr4 = (3u << 11) | 4u, same2 = (3u << 11) | 2u;
+    const uint32_t player = (27u << 11) | 1u;  // a player's block (none in the world): never remapped
+    const size_t head = sizeof(protocol::Header);
+    int left = 0;
+
+    check(Translator::ptc_remaps(protocol::kNear) && Translator::ptc_remaps(protocol::kDeadList) &&
+              !Translator::ptc_remaps(protocol::kFlags) && !Translator::ptc_remaps(protocol::kAnimDone),
+          "PTC types with places: kNear, kDeadList yes; kFlags, kAnimDone (entity ids) no");
+
+    // kNear: u16 n, n x u16 handles.
+    std::vector<uint8_t> near = ptc_head(protocol::kNear);
+    add16(near, 4);
+    for (uint32_t h : {dsr7, dsr4, same2, player}) add16(near, static_cast<uint16_t>(h));
+    std::vector<uint8_t> n1 = near;
+    check(r.t.ptc_message(n1, false, nullptr, &left) == Verdict::Ok && left == 1 && n1.size() == near.size() - 2 &&
+              at16(n1, head) == 3 && at16(n1, head + 2) == static_cast<uint16_t>(ptde6) &&
+              at16(n1, head + 4) == static_cast<uint16_t>(same2) && at16(n1, head + 6) == static_cast<uint16_t>(player),
+          "kNear to PTDE in m13_00: 7 -> 6, Remastered-only 4 left out, the count 3");
+    std::vector<uint8_t> n2 = n1;
+    check(r.t.ptc_message(n2, true, nullptr, &left) == Verdict::Ok && left == 0 && at16(n2, head) == 3 &&
+              at16(n2, head + 2) == static_cast<uint16_t>(dsr7) && at16(n2, head + 4) == static_cast<uint16_t>(same2),
+          "kNear from PTDE in m13_00: 6 -> 7, the rest kept");
+    std::vector<uint8_t> n3 = near;
+    check(plain.t.ptc_message(n3, false, nullptr, &left) == Verdict::Ok && n3 == near &&
+              plain.t.ptc_message(n3, true, nullptr, &left) == Verdict::Ok && n3 == near,
+          "kNear in a map without remaps: byte for byte both ways");
+    std::vector<uint8_t> n4(near.begin(), near.end() - 1);
+    check(r.t.ptc_message(n4, false, nullptr) == Verdict::Drop, "kNear shorter than its count dropped");
+
+    // kHurtList: {'HURT', n}, n x {net handle, HP, max HP}.
+    std::vector<uint8_t> hurt = ptc_head(protocol::kHurtList);
+    add32(hurt, 0x54525548);
+    add32(hurt, 2);
+    for (uint32_t w : {dsr4, 100u, 400u, dsr7, 250u, 900u}) add32(hurt, w);
+    std::vector<uint8_t> h1 = hurt;
+    check(r.t.ptc_message(h1, false, nullptr, &left) == Verdict::Ok && left == 1 && h1.size() == hurt.size() - 12 &&
+              at32(h1, head + 4) == 1 && at32(h1, head + 8) == ptde6 && at32(h1, head + 12) == 250 &&
+              at32(h1, head + 16) == 900,
+          "kHurtList to PTDE in m13_00: the health of Remastered's 7 on PTDE's 6, its 4 left out");
+    std::vector<uint8_t> h2 = h1;
+    check(r.t.ptc_message(h2, true, nullptr) == Verdict::Ok && at32(h2, head + 4) == 1 && at32(h2, head + 8) == dsr7 &&
+              at32(h2, head + 12) == 250,
+          "kHurtList from PTDE in m13_00: PTDE's 6 is Remastered's 7");
+    std::vector<uint8_t> h3 = hurt;
+    check(plain.t.ptc_message(h3, false, nullptr) == Verdict::Ok && h3 == hurt, "kHurtList without remaps: as it was");
+
+    // kEventLead: one character.
+    protocol::EventLeadMsg lead{};
+    lead.h = protocol::Header{protocol::kMagic, protocol::kEventLead};
+    lead.handle = ptde6;
+    lead.entity = 1300100;
+    lead.anim = 7000;
+    std::vector<uint8_t> l1 = msg_of(lead);
+    check(r.t.ptc_message(l1, true, nullptr) == Verdict::Ok && msg_as<protocol::EventLeadMsg>(l1).handle == dsr7 &&
+              msg_as<protocol::EventLeadMsg>(l1).entity == 1300100 && msg_as<protocol::EventLeadMsg>(l1).anim == 7000,
+          "kEventLead from PTDE: 6 -> 7, entity and animation kept");
+    lead.handle = dsr4;
+    std::vector<uint8_t> l2 = msg_of(lead);
+    check(r.t.ptc_message(l2, false, nullptr) == Verdict::Drop,
+          "kEventLead on a Remastered-only enemy dropped to PTDE");
+    lead.handle = dsr7;
+    std::vector<uint8_t> l3 = msg_of(lead), l4 = l3;
+    check(plain.t.ptc_message(l3, false, nullptr) == Verdict::Ok && l3 == l4, "kEventLead without remaps: as it was");
+
+    // kBulletAim: the target's handle (kind 1) and the caster's (caster 1).
+    aimsync::Aim aim{};
+    aim.param = 5000;
+    aim.kind = 1;
+    aim.net = static_cast<uint16_t>(dsr7);
+    aim.caster = 1;
+    aim.caster_net = static_cast<uint16_t>(same2);
+    std::vector<uint8_t> a1 = ptc_head(protocol::kBulletAim);
+    std::vector<uint8_t> ab = msg_of(aim);
+    a1.insert(a1.end(), ab.begin(), ab.end());
+    std::vector<uint8_t> a2 = a1;
+    const bool a2_ok = r.t.ptc_message(a2, false, nullptr) == Verdict::Ok;
+    aimsync::Aim got{};
+    std::memcpy(&got, a2.data() + head, sizeof(got));
+    check(a2_ok && got.net == static_cast<uint16_t>(ptde6) && got.caster_net == static_cast<uint16_t>(same2) &&
+              got.param == 5000,
+          "kBulletAim to PTDE: target 7 -> 6, caster 2 kept");
+    aim.caster_net = static_cast<uint16_t>(dsr4);
+    std::vector<uint8_t> a3 = ptc_head(protocol::kBulletAim);
+    ab = msg_of(aim);
+    a3.insert(a3.end(), ab.begin(), ab.end());
+    check(r.t.ptc_message(a3, false, nullptr) == Verdict::Drop,
+          "kBulletAim from a Remastered-only caster dropped to PTDE");
+    aim.kind = 2;  // a player: `net` is not a handle
+    aim.net = static_cast<uint16_t>(dsr4);
+    aim.caster = 0;
+    std::vector<uint8_t> a4 = ptc_head(protocol::kBulletAim);
+    ab = msg_of(aim);
+    a4.insert(a4.end(), ab.begin(), ab.end());
+    std::vector<uint8_t> a5 = a4;
+    check(r.t.ptc_message(a5, false, nullptr) == Verdict::Ok && a5 == a4, "kBulletAim at a player: no handle to remap");
+
+    // kNpcPhantoms: character handles (0x10000000 | block << 14 | place), the unknown ones left out.
+    protocol::NpcPhantomsMsg np{};
+    np.h = protocol::Header{protocol::kMagic, protocol::kNpcPhantoms};
+    np.count = 2;
+    np.p[0].entity = 1300800;
+    np.p[0].handle = 0x10000000u | (3u << 14) | 4u;
+    np.p[1].entity = 1300801;
+    np.p[1].handle = 0x10000000u | (3u << 14) | 7u;
+    np.p[1].kind = 3;
+    std::vector<uint8_t> p1 = msg_of(np);
+    const bool p1_ok = r.t.ptc_message(p1, false, nullptr, &left) == Verdict::Ok && left == 1;
+    const protocol::NpcPhantomsMsg np1 = msg_as<protocol::NpcPhantomsMsg>(p1);
+    check(p1_ok && p1.size() == sizeof(np) && np1.count == 1 && np1.p[0].entity == 1300801 &&
+              np1.p[0].handle == (0x10000000u | (3u << 14) | 6u) && np1.p[0].kind == 3 && np1.p[1].entity == 0 &&
+              np1.p[1].handle == 0,
+          "kNpcPhantoms to PTDE: place 7 -> 6 moved up, the Remastered-only one left out");
+    std::vector<uint8_t> p2 = msg_of(np), p3 = p2;
+    check(plain.t.ptc_message(p2, false, nullptr) == Verdict::Ok && p2 == p3, "kNpcPhantoms without remaps: as it was");
+
+    // kDeadList: the game's "CHR " list; m13_00's 116 PTDE places are 117 in Remastered.
+    std::vector<uint8_t> dead = ptc_head(protocol::kDeadList);
+    add32(dead, 0x43485220);
+    add32(dead, 0x10080300);
+    add32(dead, 0x0D000000);
+    add32(dead, 12 + 15);
+    add32(dead, 116);
+    std::vector<uint8_t> bits(15, 0);
+    bits[0] = (1 << 3) | (1 << 4);
+    bits[14] = 1 << 3;  // place 115
+    dead.insert(dead.end(), bits.begin(), bits.end());
+    add32(dead, 0x0B000000);  // m11_00: no remaps, copied
+    add32(dead, 12 + 1);
+    add32(dead, 3);
+    dead.push_back(5);
+    add32(dead, 0xFFFFFFFFu);
+    add32(dead, 0);
+    add32(dead, 0);
+    std::vector<uint8_t> d1 = dead;
+    const size_t set = head + 8;
+    auto bit = [&](size_t i) { return (d1[set + 12 + i / 8] >> (i % 8)) & 1; };
+    check(r.t.ptc_message(d1, true, nullptr) == Verdict::Ok && at32(d1, set + 8) == 117 && bit(3) && !bit(4) &&
+              bit(5) && bit(116) && at32(d1, set + 27) == 0x0B000000 && at32(d1, set + 27 + 8) == 3 &&
+              d1[set + 27 + 12] == 5,
+          "kDeadList from PTDE in m13_00: 116 -> 117 places, the dead past 4 one further; m11_00 copied");
+    std::vector<uint8_t> d2 = d1;
+    check(r.t.ptc_message(d2, false, nullptr) == Verdict::Ok && d2 == dead, "kDeadList round trip");
+    std::vector<uint8_t> d3 = dead;
+    d3.pop_back();
+    check(r.t.ptc_message(d3, true, nullptr) == Verdict::Drop, "kDeadList truncated dropped");
+
+    // Floors: kInfo's (InfoMore6) and kSign's (SignFloorMsg), m10_01 collisions.
+    protocol::InfoMore6 info{};
+    info.more5.more4.more3.more2.more.info.h = protocol::Header{protocol::kMagic, protocol::kInfo};
+    info.more5.floor_map = 0x0A010000;
+    info.more5.floor_index = 73;
+    std::vector<uint8_t> i1 = msg_of(info);
+    const bool i1_ok = r.t.ptc_message(i1, true, nullptr) == Verdict::Ok;
+    check(i1_ok && msg_as<protocol::InfoMore6>(i1).more5.floor_index == 74 &&
+              msg_as<protocol::InfoMore6>(i1).more5.floor_map == 0x0A010000,
+          "kInfo floor from PTDE in m10_01: collision 73 -> 74");
+    std::vector<uint8_t> i2 = msg_of(info);
+    const bool i2_ok = r.t.ptc_message(i2, false, nullptr) == Verdict::Ok;
+    check(i2_ok && msg_as<protocol::InfoMore6>(i2).more5.floor_index == -1 &&
+              msg_as<protocol::InfoMore6>(i2).more5.floor_map == -1,
+          "kInfo floor to PTDE on Remastered-only collision 73: none");
+    info.more5.floor_index = 12;
+    std::vector<uint8_t> i3 = msg_of(info), i4 = i3;
+    check(r.t.ptc_message(i3, false, nullptr) == Verdict::Ok && i3 == i4,
+          "kInfo floor before the insertion: as it was");
+    protocol::SignFloorMsg sign{};
+    sign.m.h = protocol::Header{protocol::kMagic, protocol::kSign};
+    sign.floor_map = 0x0A010000;
+    sign.floor_index = 80;
+    sign.tag = protocol::kSignFloorTag;
+    std::vector<uint8_t> s1 = msg_of(sign);
+    check(r.t.ptc_message(s1, false, nullptr) == Verdict::Ok && msg_as<protocol::SignFloorMsg>(s1).floor_index == 79,
+          "kSign floor to PTDE in m10_01: collision 80 -> 79");
+    sign.floor_map = 0x0B000000;
+    std::vector<uint8_t> s2 = msg_of(sign), s3 = s2;
+    check(r.t.ptc_message(s2, false, nullptr) == Verdict::Ok && s2 == s3,
+          "kSign floor in a map without remaps: as it was");
+
+    // Types without places pass untouched.
+    std::vector<uint8_t> other = ptc_head(protocol::kAnimDone);
+    add32(other, 1300100);
+    add32(other, 7000);
+    std::vector<uint8_t> o1 = other;
+    check(r.t.ptc_message(o1, false, nullptr) == Verdict::Ok && o1 == other, "kAnimDone (entity ids) untouched");
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +792,7 @@ int main() {
     test_type18();
     test_misc();
     test_handles_19_39_50();
+    test_ptc_messages();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

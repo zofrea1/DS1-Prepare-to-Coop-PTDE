@@ -100,6 +100,9 @@ struct PeerInfo {
     // dexterity, intelligence, faith, resistance, soul level. attrs_known: an InfoMore7 came.
     int32_t attrs[9] = {};
     bool attrs_known = false;
+    // Their game (protocol.h Game) from their hello (a host's joiner) or their Info (InfoMore6; 2.8.0 and older send
+    // 0, PTDE), for the edition tag of the arrival lines (2.9.0); 0xFF while neither has come.
+    uint8_t game = 0xFF;
 };
 
 void configure(const Config& cfg);

@@ -224,6 +224,10 @@ void knell_watching(uint64_t target);
 // Another player's character here: 1 when that player's game has said they fell (their death message or status),
 // 0 when it says they live, -1 when the character is not matched to a player. `name` gets the player's name.
 int remote_player_down(uintptr_t chr, std::string* name = nullptr);
+// The game's "master of world left" (rules.cpp): whether this player number (PlayerGameData +0x10, the session's slot
+// for that player) is our host's. The host's character here has it, or no matched character has it and it is 1 (a
+// host's is always 1, party.cpp keep_number). True as well when we know no host: the game's own rule then.
+bool host_number(int number);
 // The updates a second our game sends (netrate.h): the host's NetworkTickRate in its session (for a guest or an
 // invader, as the host's state says, once in the host's world; a host of 1.2.0 or older says nothing, which leaves the
 // game's own rate).

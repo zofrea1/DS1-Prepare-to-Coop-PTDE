@@ -321,6 +321,12 @@ bool install_party_reset() {
 // to a summon sign that never existed (no map, no floor), and the save made on the way out put them there
 // again on the next load. In one's own world nobody else is the master, so the return home is not armed
 // there. A co-op guest is taken home by the session code and is not armed either.
+// An invader's game armed it for any player who left: every Prepare to Co-op player has type 0 (guests, blades of the
+// Darkmoon and invaders alike; none comes through a sign), and cross-play carries the type as it is. In xplay21f
+// (2026-12-03) a PTDE invader of a Remastered host's Firelink was sent home by its OnLeave_Limit (WarpNextStageKick)
+// five seconds after the blade tst left; this game does the same. In vanilla only the master's leaving does that, so
+// for an invader it is armed only when the player who left is the host (session::host_number, by the record's player
+// number +0x10, which ebp holds here: 0x485F6B). The host's leaving still takes the invader home the game's way.
 //
 // Remastered tests the type the other way round (test esi,esi ; jne end ; call save): the mid-hook sits on the save
 // call, which only the master reaches, and goes to the function's end when the return home is not armed.
@@ -329,12 +335,14 @@ constexpr uintptr_t kMasterLeftSite = 0x4860A4;  // PTDE 0x00D79481 (test bl,bl 
 constexpr uintptr_t kMasterLeftSave = 0x2CA850;  // PTDE 0x00D6B2A0 save request, the first call of the armed branch
 constexpr uintptr_t kMasterLeftEnd = 0x48610B;   // PTDE 0x00D794E1
 
-bool arm_master_left() {
+bool arm_master_left(int number) {
     const char* why = nullptr;
     if (game::own_world()) {
         why = "this is our own world";
     } else if (g_state.active && g_state.guest && !g_state.invader) {
         why = "the session takes a co-op guest home";
+    } else if (g_state.active && g_state.invader && !session::host_number(number)) {
+        why = "we invade, and the player who left is not the host";
     }
     if (!why) return true;
     static int lines = 0;
@@ -343,7 +351,7 @@ bool arm_master_left() {
 }
 
 void hk_master_left(Regs& r) {
-    if (!arm_master_left()) jump_rva(r, kMasterLeftEnd);
+    if (!arm_master_left(static_cast<int>(static_cast<uint32_t>(r.rbp)))) jump_rva(r, kMasterLeftEnd);
 }
 
 // Flag 4047 ("leaving in progress") makes the whole handler return at once in both games (PTDE 0xD793E7; here

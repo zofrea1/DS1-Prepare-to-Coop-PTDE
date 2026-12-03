@@ -211,9 +211,18 @@ uintptr_t make_phantom(uint32_t handle) {
 // (vt+0x168, +0x118: Remastered only; an EnemyIns has none, its vt+0x168 returns 0, so that step is not one of ours),
 // the team +0xD8 unless 5 from 0x3224F0 (ecx = the type, edx = the sign's kind: its switch is on ecx), then 0x355D90
 // (rcx = the character). Both functions' entries are jumps into Arxan's code: called, never hooked.
+// 0x355D90 (PTDE 0xE4FB50) is a PlayerIns step: unless the character's +0x7D8 (PTDE +0x60C) holds one already, it
+// builds the face holder there from the character's PlayerGameData (vt+0x168, PTDE vt+0xAC). The game takes it only
+// past 0x371990's test vt+0x140 (PTDE vt+0x9C), true for PlayerIns alone (NPC summons are PlayerIns). An EnemyIns has
+// neither: its fields end below +0x5B0 (PTDE +0x438), so the step read what lies past the character, and where that
+// was 0 it built the holder from no PlayerGameData and faulted in the face weights (0x7548F3 reading 0x4E0, PTDE
+// 0xBF5320 reading 0x3A0): that stand-in was refused (2026-12-02 xplay11, `npcs 20` at MaxPlayers 12: 11 of 19 here,
+// 1 of 19 on PTDE; the party itself had room). Had it not faulted, it would have written the holder's pointer past
+// the character. So the step is taken only where the game's own test takes it.
 constexpr uintptr_t kTeamForType = 0x3224F0;     // PTDE 0x00E66AB0
 constexpr uintptr_t kAfterType = 0x355D90;       // PTDE 0x00E4FB50
 constexpr uintptr_t kTypeHandlerSlot = 0x138;    // PTDE 0x98
+constexpr uintptr_t kHumanTestSlot = 0x140;      // PTDE 0x9C: true for PlayerIns, false for EnemyIns
 
 bool force_phantom(uintptr_t chr) {
     __try {
@@ -222,7 +231,9 @@ bool force_phantom(uintptr_t chr) {
         if (*ptr<int32_t>(chr + kChrTeam) != 5) {
             *ptr<int32_t>(chr + kChrTeam) = reinterpret_cast<int32_t (*)(int32_t, int32_t)>(va(kTeamForType))(1, 1);
         }
-        reinterpret_cast<void (*)(uintptr_t)>(va(kAfterType))(chr);
+        if (reinterpret_cast<bool (*)(uintptr_t)>(*ptr<uintptr_t>(*ptr<uintptr_t>(chr) + kHumanTestSlot))(chr)) {
+            reinterpret_cast<void (*)(uintptr_t)>(va(kAfterType))(chr);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -273,13 +284,57 @@ struct Candidate {
     float d2;
 };
 
-// The living, enabled characters of the loaded map blocks that are not phantoms yet, nearest first.
+// The characters that carry a talk script: a bonfire's own character (c1000, no model to see; its script is the
+// bonfire's "Rest" and menu) and the NPCs. Left out of the stand-ins: on 2026-12-02 (xplay11, both games) the Burg
+// bonfire's c1000_0001 (handle 10004008) was the nearest to a player at the bonfire, stood in 2.5 m off as Bar 0, and
+// its bar hung over nothing. The map talk managers as talk.cpp walks them (TalkMan +0x18 groups of 0x30, +0x10 their
+// maps of 0x60, +0x28 entries of 0x48 at +0x20, the talk id at +0x20; PTDE +0x14/0x1C, +8/0x3C, +0x18/0x2C at +0x14,
+// +0x10), each talk id's character handle from the game's own lookup.
+constexpr uintptr_t kTalkManVar = 0x1C7B648;    // PTDE 0x0137D7C8
+constexpr uintptr_t kHandleByTalk = 0x3712E0;   // PTDE 0x00E3D560: (WorldChrMan, talk id) -> handle, < 0 none
+
+int handle_by_talk(uintptr_t wcm, int talk) {
+    __try {
+        return reinterpret_cast<int (*)(uintptr_t, int)>(va(kHandleByTalk))(wcm, talk);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+std::vector<uint32_t> talker_handles(uintptr_t wcm) {
+    std::vector<uint32_t> out;
+    const uintptr_t man = rdp(va(kTalkManVar));
+    const uintptr_t groups = man ? rdp(man + 0x20) : 0;
+    if (!groups) return out;
+    const uint32_t group_n = rd(man + 0x18);
+    for (uint32_t g = 0; g < group_n && g < 64; ++g) {
+        const uintptr_t group = groups + g * 0x30;
+        const uintptr_t maps = rdp(group + 0x18);
+        const uint32_t map_n = maps ? rd(group + 0x10) : 0;
+        for (uint32_t m = 0; m < map_n && m < 64; ++m) {
+            const uintptr_t mgr = maps + m * 0x60;
+            const uintptr_t entries = rdp(mgr + 0x20);
+            const uint32_t entry_n = entries ? rd(mgr + 0x28) : 0;
+            for (uint32_t e = 0; e < entry_n && e < 1024; ++e) {
+                const int talk = static_cast<int>(rd(entries + e * 0x48 + 0x20));
+                if (talk < 0) continue;
+                const int handle = handle_by_talk(wcm, talk);
+                if (handle >= 0) out.push_back(static_cast<uint32_t>(handle));
+            }
+        }
+    }
+    return out;
+}
+
+// The living, enabled characters of the loaded map blocks that are not phantoms yet and carry no talk script,
+// nearest first.
 // Remastered: the sets the handle lookup takes (see kWcmSets); each one's handle read from the character (+8; PTDE
 // made it from the set and the place, 0x10000000 | block << 14 | place).
 std::vector<Candidate> candidates(uintptr_t me, const float* at) {
     std::vector<Candidate> out;
     const uintptr_t wcm = rdp(va(game::kWorldChrManVar));
     if (!wcm) return out;
+    const std::vector<uint32_t> talkers = talker_handles(wcm);
     const uint32_t sets = rd(rdp(wcm + kWcmInfo) + kInfoBlocks) + 2;
     for (uint32_t block = 0; block < sets && block < 64; ++block) {
         const uintptr_t set = rdp(wcm + kWcmSets + block * 8);
@@ -297,6 +352,7 @@ std::vector<Candidate> candidates(uintptr_t me, const float* at) {
             if (hp <= 0 || type == 1 || type == 2 || type == 0xC) continue;
             uint32_t handle = 0;
             if (!read32(chr + kChrHandle, &handle) || handle == 0xFFFFFFFF) continue;
+            if (std::find(talkers.begin(), talkers.end(), handle) != talkers.end()) continue;
             float p[3];
             if (!position(chr, p)) continue;
             const float dx = p[0] - at[0], dy = p[1] - at[1], dz = p[2] - at[2];

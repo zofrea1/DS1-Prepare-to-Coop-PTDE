@@ -397,8 +397,9 @@ std::vector<PeerInfo> g_peers;
 // Host: the players it let in (a Welcome with kOk). Steam passes on packets from anyone in the lobby, so the host
 // takes world changes only from these. Kept apart from g_peers, which also holds players not let in.
 std::vector<uint64_t> g_admitted;
-// Cross-play (protocol 10, crossplay.cpp): each player's game as they said it (a joiner's Hello, the host's Welcome, a
-// player's Info or its game's own frames); absent is PTDE, as every older game is. Game thread.
+// Cross-play (protocol 10, crossplay.cpp): each player's game as they last said it (a joiner's Hello, the host's
+// Welcome, a player's Info or its game's own frames); absent is PTDE, as every older game is. For this session only
+// (finish clears it, a guest forgets a player the host says left). Game thread.
 std::map<uint64_t, uint8_t> g_peer_game;
 // Host: the PTDE players whose hello came from a game without cross-play, 2.8.0 or older (its HelloMore.arrival is
 // 0: every later hello sets it). Such a game and a Remastered one are never let into our world together (host_answer).
@@ -2398,6 +2399,7 @@ void finish(const std::wstring& why) {
     g_test_target.clear();
     g_pending.clear();
     g_peers.clear();
+    g_peer_game.clear();  // each player's game is heard again in the next session (Hello, Welcome, Info, frames)
     g_admitted.clear();
     g_lost.clear();
     g_p2p_failed.clear();
@@ -7364,6 +7366,7 @@ std::set<uint64_t> cross_play_peers() {
 
 // Tells crossplay who came and went since the last call.
 void sync_cross_play_peers() {
+    if (g_role == Role::None) g_cross_joined.clear();  // out of the session: no game of theirs joined ours any more
     bool any = !g_cross_peers.empty();
     for (const auto& [id, game] : g_peer_game) any = any || game == kGameRemastered;
     if (!any) return;  // PTDE players only: nothing to look at
@@ -8094,13 +8097,12 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             p->vow = as(&more4) ? more4.vow : 0;
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
-            // Protocol 10: a Remastered player's game says so (every older game sends 0, PTDE). Never taken back
-            // here: a player's game does not change within a session. PTDE is noted only where nothing was.
-            if (as(&more6) && more6.game == kGameRemastered) {
-                g_peer_game[from] = kGameRemastered;
-            } else if (as(&more6)) {
-                g_peer_game.emplace(from, kGamePtde);
-            }
+            // Protocol 10: a Remastered player's game says so (every older game sends 0, PTDE). The newest word wins,
+            // as from a Hello or a Welcome: one Steam account can run either edition, and a fellow guest sends us no
+            // Hello or Welcome. Kept only while they are with us (kLeft, finish): a Remastered entry left from an
+            // earlier visit made the same account, back on PTDE, a cross-play member here when the host told us it
+            // arrived, so our game's frames to it went as kGameFrame, which a PTDE game drops.
+            if (as(&more6)) g_peer_game[from] = more6.game == kGameRemastered ? kGameRemastered : kGamePtde;
             if (as(&more6)) p->game = more6.game == kGameRemastered ? kGameRemastered : kGamePtde;  // edition_tag
             InfoMore7 more7{};
             if (as(&more7)) {
@@ -8677,6 +8679,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             g_peers.erase(std::remove_if(g_peers.begin(), g_peers.end(),
                                          [who](const PeerInfo& q) { return q.id == who; }),
                           g_peers.end());
+            // Their game is forgotten with them: if the account comes back, perhaps on the other edition, its Info
+            // or its first Remastered frame says which (sync_cross_play_peers lets a Remastered one go next frame).
+            g_peer_game.erase(who);
+            g_cross_joined.erase(who);
+            g_cross_arrived.erase(who);
             // Steam keeps a lost player in the lobby for a while: stop sending to them as the host does.
             if (m.lost && !is_lost(who)) g_lost.push_back(who);
             break;

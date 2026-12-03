@@ -116,6 +116,14 @@ std::wstring fmt(const wchar_t* pattern, const std::wstring& arg) {
     if (at != std::wstring::npos) s.replace(at, 2, arg);
     return s;
 }
+// 2.9.0, the user (2026-12-03): "a small indicator in their message ... which indicates which edition they are
+// playing". An arriving player's game goes behind their name in the lines that tell of an arrival ("Zofrea2
+// [Remastered] has joined!"), and the world's behind the first sentence of our own arrival's line ("Joined another
+// world! [PTDE]"). Shown always, never translated; no tag while the game is not known (edition_tag). importance()
+// reads a line without it.
+constexpr const wchar_t* kTagPtde = L" [PTDE]";
+constexpr const wchar_t* kTagRemastered = L" [Remastered]";
+constexpr uint8_t kGameUnknown = 0xFF;  // PeerInfo.game before their hello or Info
 constexpr const wchar_t* kMsgJoined = L"{} has joined!";
 constexpr const wchar_t* kMsgInvaded = L"Evil spirit {} has invaded!";
 // A group invasion (1.6.0) is coming in: its first player's knock was let in (1.7.0, kGroupComing).
@@ -1016,8 +1024,14 @@ bool fills(const std::wstring& line, const wchar_t* tmpl) {
 }
 
 int importance(const std::wstring& line) {
+    // An edition tag (kTagPtde, kTagRemastered) is no part of the template it fills.
+    std::wstring bare = line;
+    for (const wchar_t* tag : {kTagPtde, kTagRemastered}) {
+        const std::wstring t(tag);
+        for (size_t at = bare.find(t); at != std::wstring::npos; at = bare.find(t)) bare.erase(at, t.size());
+    }
     for (const Importance& i : kImportance) {
-        if (fills(line, i.line)) return i.times;
+        if (fills(bare, i.line)) return i.times;
     }
     return 1;
 }
@@ -4817,6 +4831,33 @@ bool retry_join() {
     return true;
 }
 
+// The tag of a player's game for the arrival lines (kTagPtde): from their hello (a host's view of its joiner) or their
+// Info (the others'; a new guest's Info goes to everyone from its join on, long before its arrival), this session.
+// Empty while neither has come: no tag rather than a wrong one.
+std::wstring edition_tag(uint64_t id) {
+    const PeerInfo* p = find_peer(id);
+    if (!p || p->game == kGameUnknown) return L"";
+    return p->game == kGameRemastered ? kTagRemastered : kTagPtde;
+}
+
+// The tag of the world we arrived in: its host's game, from this join's Welcome (a host of 2.8.0 or older sends no
+// game: PTDE).
+std::wstring host_edition_tag() {
+    const auto it = g_peer_game.find(g_host);
+    if (!g_host || it == g_peer_game.end()) return L"";
+    return it->second == kGameRemastered ? kTagRemastered : kTagPtde;
+}
+
+// Our own arrival's line with the world's tag behind its first sentence: "Joined another world! [PTDE]", "Invaded
+// another world! [Remastered] Defeat 2 players".
+std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
+    if (tag.empty()) return line;
+    const size_t end = line.find(L'!');
+    if (end == std::wstring::npos) return line + tag;
+    line.insert(end + 1, tag);
+    return line;
+}
+
 void guest_arrived() {
     set_step(Step::InWorld);
     // Our respawn in the host's world: the host's bonfire (or our own rest there), in the game's last bonfire from here
@@ -4846,10 +4887,11 @@ void guest_arrived() {
                       charges);
         }
         int defeat = g_host_coop_players;
-        say(fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)));
+        say(tag_first_sentence(fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)),
+                               host_edition_tag()));
         if (forced_open()) say(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
     } else {
-        say(g_protect ? kMsgBladeMission : kMsgGuestMission);
+        say(tag_first_sentence(g_protect ? kMsgBladeMission : kMsgGuestMission, host_edition_tag()));
         g_protect_peace = 0;
         g_protect_met = g_protect_fell = false;
         knell::joined();  // the summon arrival, once we stand (1.5.0)
@@ -8430,6 +8472,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             steam::accept(from);
             unmark_lost(from);  // asking again
             PeerInfo* p = peer(from);
+            p->game = game;
             m.name[sizeof(m.name) - 1] = 0;
             // From 1.1.0 on the hello names the character (PeerInfo.name keeps the Steam name); 1.0.0's names the
             // Steam account.
@@ -8651,6 +8694,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             InfoMore6 more6{};
             p->look = as(&more6) ? more6.look : 0;
             // (A fellow guest's game, more6.game, was taken at the top: note_fellow_game.)
+            if (as(&more6)) p->game = more6.game == kGameRemastered ? kGameRemastered : kGamePtde;  // edition_tag
             InfoMore7 more7{};
             if (as(&more7)) {
                 bool sane = true;
@@ -8743,7 +8787,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 const wchar_t* line = m.invader ? (vengeance ? kMsgVengeance : forest ? kMsgForestInvaded : kMsgInvaded)
                                       : blade   ? (g_invade ? kMsgBladeHunts : kMsgBladeCame)
                                                 : kMsgJoined;
-                say(fmt(line, event_name(m)));
+                say(fmt(line, event_name(m) + edition_tag(m.who)));  // "Zofrea2 [Remastered] has joined!"
             }
             break;
         }

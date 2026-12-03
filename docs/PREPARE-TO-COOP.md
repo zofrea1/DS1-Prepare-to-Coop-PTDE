@@ -1069,7 +1069,11 @@ the log line about the upload leaves them out), not the player's. The game's clo
 `ExitProcess` and `TerminateProcess` (of its own process), hooked in its import table; the upload runs on a thread of
 its own and holds the close 12 s at most. A run that ended any other way (a crash, a kill from outside) leaves its log
 as `PTDE-FPS-Unlock.log.prev` (the FPS Unlock keeps the last run's log), and the next start sends that one, unless it
-was sent already: `PTDE-Coop-Log-Sent.txt` beside the DLL holds the start of the last log sent at a close. Before it
+was sent already (`PTDE-Coop-Log-Sent.txt` beside the DLL holds the start of the last log sent at a close) or its run
+had uploads off: only a log with the line every run with uploads on writes at its start (`[coop] Log upload: on: this
+log goes to ...`, read from the log's start as far as that line, 256 KiB at most) is ever sent, so the first start with
+`UploadLogs` on does not send a log from before it, such as a run of the FPS Unlock alone (2.9.0; earlier versions sent it); one
+line says it is not sent. Before it
 sends anything, the start moves that log aside as `PTDE-Coop-Unsent-<its start>.log` (the FPS Unlock replaces the
 `.prev` at every start, so a run that died while its start was still sending lost the log before it; copied there
 when another program holds it and it cannot be moved; `-2`, `-3` ... after the start when a log of the same second

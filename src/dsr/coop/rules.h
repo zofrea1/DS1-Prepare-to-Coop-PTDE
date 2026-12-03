@@ -236,6 +236,9 @@ bool map_in_use(int map);
 // (handle >> 11) & 0x1F, and floors at HitIns +0x1B), loaded or not; 0 when the world has no such block (a player's
 // net handle names the block count). Cross-play's place remaps (crossplay.cpp) read it.
 uint32_t block_map_id(int index);
+// The other way: the index of the map's block (area << 24 | block << 16, any lower bits ignored) in this world, -1 when
+// it has none. D81 takes another player's own map (Info.map) to the map index of their arrival with it.
+int map_index(int map);
 // An event animation starts on a character other than ours (motion.cpp's hook): bosses and watched enemies are
 // followed for a few seconds in the log (diagnostic), and the game whose own event run began it moves the character
 // until it ends (the others are told through set_event_lead_listener).

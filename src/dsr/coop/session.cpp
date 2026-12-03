@@ -531,8 +531,11 @@ std::map<uintptr_t, uint64_t> g_chr_peer;
 // another player's character is new here (they are back in the world after their load, or joined).
 double g_resend_states_at = 0;
 // D81: the map index each other player's character stands in here (its floor's block), by player; a change of it is
-// their arrival there (netrate::resend_block_states).
+// their arrival there (netrate::resend_block_states). The same of their own game's map (Info.map), and the map index
+// last taken as their arrival (either sign's).
 std::map<uint64_t, int> g_peer_block;
+std::map<uint64_t, int> g_peer_map;
+std::map<uint64_t, int> g_peer_arrived;
 // The session member record's name (the Steam name, cut to 16 characters) of each player whose character is matched
 // above: what the game writes on their floating health bar (nameplate_for), whatever Steam tells us of the name.
 std::vector<std::pair<std::wstring, uint64_t>> g_member_names;
@@ -10098,25 +10101,49 @@ void update_remote_players() {
             break;
         }
     }
-    // D81: a player arriving in another map index here (their character's floor, HitIns' map index, turns to it) has
-    // the states of the enemies we move in it sent once more. Standing on it, their game has the block loaded and,
-    // we expect, its copies made (the arriving game measures it: "We entered map index"). Not for a character new
-    // here (its first floor is only noted: the whole resend above covers every map index) nor while that one is due,
-    // so no record goes out twice at once; the copies' own re-take when they wake (netrate) sends nothing.
-    std::map<uint64_t, int> blocks;
+    // D81: a player arriving in another map index here has the states of the enemies we move in it sent once more.
+    // Two signs of an arrival, whichever comes first: their character's floor here (HitIns' map index) turns to that
+    // block, or their own game's map (Info.map: their player's own, once a second) does. Our copy's floor can lag,
+    // keep the old block after a teleport or have none (xplay15b: a copy in the Burg room on the border with Firelink
+    // kept Firelink's block for 45 s, while the player's own map turned to the Burg's at once). The map index taken as
+    // their arrival (g_peer_arrived) keeps the other sign of the same arrival from sending again. Standing on it,
+    // their game has the block loaded and, we expect, its copies made (the arriving game measures it: "We entered map
+    // index"). Not for a character new here (its block is only noted: the whole resend above covers every map index)
+    // nor while that one is due, so no record goes out twice at once; the copies' own re-take when they wake (netrate)
+    // sends nothing.
+    std::map<uint64_t, int> floors, maps, arrived;
+    auto known = [](const std::map<uint64_t, int>& from, uint64_t id) {
+        const auto it = from.find(id);
+        return it != from.end() ? it->second : -1;
+    };
     for (const auto& m : chrs) {
         if (!m.peer) continue;
-        const auto prev = g_peer_block.find(m.peer->id);
-        const int was = prev != g_peer_block.end() ? prev->second : -1;
+        const uint64_t id = m.peer->id;
+        const int was_floor = known(g_peer_block, id), was_map = known(g_peer_map, id), was = known(g_peer_arrived, id);
         uintptr_t hit = 0;
         uint8_t b = 0xFF;
         // The floor chr+0x370 (PTDE 0x29C), its map index HitIns+0x1B (PTDE 0xF).
-        const int at = read_ptr(m.chr + 0x370, &hit) && hit && read8(hit + 0x1B, &b) && b < 0x20 ? b : -1;
-        blocks[m.peer->id] = at >= 0 ? at : was;
-        if (at < 0 || at == was || was < 0 || !g_chr_peer.count(m.chr) || g_resend_states_at > 0) continue;
+        const int floor = read_ptr(m.chr + 0x370, &hit) && hit && read8(hit + 0x1B, &b) && b < 0x20 ? b : -1;
+        const int map = m.peer->map != -1 && m.peer->map != 0 ? rules::map_index(m.peer->map) : -1;
+        floors[id] = floor >= 0 ? floor : was_floor;
+        maps[id] = map >= 0 ? map : was_map;
+        int at = -1;
+        if (floor >= 0 && was_floor >= 0 && floor != was_floor) {
+            at = floor;
+        } else if (map >= 0 && was_map >= 0 && map != was_map) {
+            at = map;
+        }
+        if (!g_chr_peer.count(m.chr)) {  // new here: only noted
+            arrived[id] = floor >= 0 ? floor : map >= 0 ? map : was;
+            continue;
+        }
+        arrived[id] = at >= 0 ? at : was >= 0 ? was : floor >= 0 ? floor : map;
+        if (at < 0 || at == was || was < 0 || g_resend_states_at > 0) continue;
         netrate::resend_block_states(at, m.peer->name.c_str());
     }
-    g_peer_block = blocks;
+    g_peer_block = floors;
+    g_peer_map = maps;
+    g_peer_arrived = arrived;
     g_chr_peer = matched;
     g_member_names.clear();
     for (const auto& r : members) {

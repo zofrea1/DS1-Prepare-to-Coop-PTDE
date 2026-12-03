@@ -195,6 +195,15 @@ int can_use(int32_t id) {
         case 116:
             if (!in_session) return -1;
             return host && !invader_present ? 2 : 0;
+        // D64: the game runs offline, and its rule refuses these rows' disable_offline items there (items.cpp), while
+        // PTDE's online game lets them be used. Each has its use here (use_item): the Eye of Death our Gravelording;
+        // the White and Red Sign Soapstones the note that vanilla summons are off; the Red Eye Orb, the Cracked Red Eye
+        // Orb, the Blue Eye Orb and the Dragon Eye CovenantItems' invasion and blade, or the note that vanilla
+        // invasions are off. They take the game's rule as on PTDE, without the offline bit.
+        case 109:
+        case 100: case 101:
+        case 102: case 111: case 113: case 114:
+            return 3;
         default:
             return -1;
     }

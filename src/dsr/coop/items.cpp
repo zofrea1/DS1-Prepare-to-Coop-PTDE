@@ -240,6 +240,15 @@ struct GoodsRow {
 
 using GoodsGetterFn = void (*)(GoodsRow* out, int32_t id);
 
+// D64: the game runs offline (cutoff.cpp), and its item check (kCanUse) refuses a goods row with disable_offline
+// (+0x44 bit 6) while offline (the online flag 0x2CB0E0, called at 0x2E061F): the soapstones, the orbs, the Eye of
+// Death. PTDE's game is online. For an item Prepare to Co-op gives a use (the co-op rules' answer 3), the check reads
+// a copy of the row without that bit, so every other rule of the row stands; no other reader sees the copy.
+constexpr size_t kGoodsRowSize = 0x5C;     // EquipParamGoods' row
+constexpr uint8_t kDisableOffline = 0x40;  // +0x44 bit 6
+thread_local int32_t t_offline_ok = 0;     // the goods whose check runs without the bit, on this thread
+thread_local uint8_t t_offline_row[kGoodsRowSize];
+
 // PTDE: a naked hook on edi.
 void hk_goods_row(GoodsRow* out, int32_t id) {
     if (id >= kFirst && id <= kLast) {
@@ -250,6 +259,11 @@ void hk_goods_row(GoodsRow* out, int32_t id) {
         }
     }
     reinterpret_cast<GoodsGetterFn>(g_goods_orig)(out, id);
+    if (t_offline_ok && id == t_offline_ok && out->row && out->id == id) {
+        std::memcpy(t_offline_row, reinterpret_cast<const void*>(out->row), kGoodsRowSize);
+        t_offline_row[0x44] = static_cast<uint8_t>(t_offline_row[0x44] & ~kDisableOffline);
+        out->row = reinterpret_cast<uintptr_t>(t_offline_row);
+    }
 }
 
 const wchar_t* item_text(uint32_t id, text::Fmg kind) {
@@ -281,6 +295,12 @@ char hk_can_use(int32_t goods, uintptr_t chr, uintptr_t p3, int type, int weapon
         const int decision = g_can_use_fn(goods);
         if (decision == 0 || decision == 1) return static_cast<char>(decision);
         if (decision == 2) return orig(goods, chr, p3, type, weapon, flag);
+        if (decision == 3) {
+            t_offline_ok = goods;
+            const char ok = orig(goods, chr, p3, type, weapon, flag);
+            t_offline_ok = 0;
+            return ok;
+        }
     }
     if (goods >= kFirst && goods <= kLast) return 0;  // never through the game's rule (refId -100..)
     return orig(goods, chr, p3, type, weapon, flag);

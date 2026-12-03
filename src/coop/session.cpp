@@ -4794,8 +4794,9 @@ void guest_tick() {
     }
     switch (g_step) {
         case Step::Searching:
-            // One lobby-list request hung after the previous session's P2P failure. Ask once more
-            // without restarting the wait; an empty answer still finishes as "No sessions found".
+            // A lobby list that has not come is asked for once more without restarting the wait (steam.cpp
+            // sends the search again if it has been out 2 s; one the game's own search cancelled goes again
+            // by itself); an empty answer still finishes as "No sessions found".
             if (g_search_waves < 2 && in_step > kSearchRetryAfter) {
                 LOG_INFO("[coop] Still searching; asking Steam again");
                 issue_search();

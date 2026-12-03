@@ -2,6 +2,7 @@
 // Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
 #include "steam.h"
 
+#include "hook.h"
 #include "log.h"
 #include "netlog.h"
 #include "steamguard.h"  // the FPS Unlock's SteamPauseGuard
@@ -12,6 +13,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <vector>
@@ -424,7 +426,58 @@ void __fastcall hk_leave_lobby(void* self, void*, uint64_t lobby) {
     g_leave_orig(self, nullptr, lobby);
 }
 
+// Lobby searches, one at a time. Steam keeps one lobby search at a time: a RequestLobbyList made while another is out
+// cancels the one out, and the cancelled one is never answered (our tagged search never ended, 2026-11-26). After a
+// load the game searches for players to link with, four searches in a row every second or two (0x722D10, its answer
+// 0x7223C0; the Deck's log, 2026-12-02 20:47:13-19), and a join's search made nine seconds after a load went
+// unanswered, its second ask too: "Failed to find session", where the next try found the world at once (2026-12-02
+// 20:21:52; the Deck's first try at 20:54 never reached the host's lobby either). Our searches (a join's, a group's,
+// the links', the count's, a covenant's) go one at a time, each only while no search of the game's is out; one that a
+// search of the game's cancels goes again once the game has its answer. Ours no longer cancel the game's.
+struct LobbySearch {
+    std::vector<std::pair<std::string, std::string>> equal, not_equal;
+    int max_results = 0;
+    std::vector<std::function<void(std::vector<uint64_t>)>> done;  // every caller that asked for this search
+    uint32_t send = 0;  // our send whose answer is awaited (0: not out)
+    ULONGLONG sent_at = 0;
+};
+std::deque<LobbySearch> g_searches;  // ours: the first is out or goes next
+uint32_t g_search_sends = 0;
+bool g_game_search_out = false;  // a search of the game's, sent and not yet answered
+ULONGLONG g_game_search_at = 0;  // when it was sent, or answered
+int g_searches_cancelled = 0;
+int g_searches_lost = 0;
+constexpr ULONGLONG kGameSearchSettle = 100;   // ms after the game's answer (its next search in a row comes in 20 ms)
+constexpr ULONGLONG kGameSearchWait = 2000;    // a search of the game's still out after this is waited for no longer
+constexpr ULONGLONG kSearchAskedAgain = 2000;  // ours out this long when its caller asks again: sent again
+constexpr ULONGLONG kSearchLost = 6000;        // ours out this long: left unanswered (as a lost one was), the next goes
+
+// The game's answer to its own search: the member function its call result runs (thiscall: the list, the failure),
+// set for each search at 0x723181 (mov [esi+1Ch], 7223C0h).
+constexpr uint32_t kGameListAnswer = 0x007223C0;
+constexpr uint32_t kGameListAnswerSlot = 0x00723184;
+using GameListAnswerFn = void(__fastcall*)(void*, void*, const LobbyMatchList_t*, bool);
+GameListAnswerFn g_game_list_answer_orig = nullptr;
+void __fastcall hk_game_list_answer(void* self, void* edx, const LobbyMatchList_t* r, bool failed) {
+    g_game_search_out = false;
+    g_game_search_at = GetTickCount64();
+    g_game_list_answer_orig(self, edx, r, failed);
+}
+
+// The game's RequestLobbyList: ours, if out, is cancelled by it.
+void note_game_search() {
+    g_game_search_out = true;
+    g_game_search_at = GetTickCount64();
+    if (g_searches.empty() || !g_searches.front().send) return;
+    g_searches.front().send = 0;
+    if (++g_searches_cancelled <= 20) {
+        LOG_INFO("[coop] Lobby search: the game's own search cancelled ours (Steam keeps one at a time); ours goes "
+                 "again after the game's answer");
+    }
+}
+
 SteamAPICall_t __fastcall hk_request_lobby_list(void* self, void*) {
+    if (!g_bypass) note_game_search();
     steamguard_before_lobby_request(self);  // the distance filter the game set (SteamPauseGuard keeps it until now)
     const SearchShape shape = g_shape;
     g_shape = SearchShape{};
@@ -524,6 +577,61 @@ struct Bypass {
     ~Bypass() { g_bypass = false; }
 };
 
+void pump_searches();
+void send_search(LobbySearch& s) {
+    SteamAPICall_t call = k_uAPICallInvalid;
+    const uint32_t send = ++g_search_sends;
+    s.send = send;
+    s.sent_at = GetTickCount64();
+    {
+        Bypass bypass;
+        for (const auto& kv : s.equal) {
+            g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
+        }
+        for (const auto& kv : s.not_equal) {
+            g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonNotEqual);
+        }
+        g_mm->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
+        g_mm->AddRequestLobbyListResultCountFilter(s.max_results);
+        call = g_mm->RequestLobbyList();
+    }
+    // `s` may be gone from here: a call Steam did not take is answered at once.
+    await<LobbyMatchList_t>(call, [send](const LobbyMatchList_t* r, bool) {
+        if (g_searches.empty() || g_searches.front().send != send) return;  // cancelled, or left as lost
+        std::vector<uint64_t> out;
+        if (r) {
+            for (uint32_t i = 0; i < r->m_nLobbiesMatching; ++i) {
+                out.push_back(g_mm->GetLobbyByIndex(static_cast<int>(i)).ConvertToUint64());
+            }
+        }
+        auto done = std::move(g_searches.front().done);
+        g_searches.pop_front();
+        for (auto& fn : done) fn(out);
+        pump_searches();
+    });
+}
+
+// Every frame, and as searches are asked for and answered: the next of ours goes when none is out and the game has
+// no search out.
+void pump_searches() {
+    while (!g_searches.empty() && g_mm) {
+        const ULONGLONG t = GetTickCount64();
+        LobbySearch& s = g_searches.front();
+        if (s.send) {
+            if (t - s.sent_at < kSearchLost) return;
+            if (++g_searches_lost <= 20) {
+                LOG_INFO("[coop] Lobby search: no answer from Steam in %.0f s; left unanswered, the next goes",
+                         static_cast<double>(t - s.sent_at) / 1000.0);
+            }
+            g_searches.pop_front();
+            continue;
+        }
+        if (t - g_game_search_at < (g_game_search_out ? kGameSearchWait : kGameSearchSettle)) return;
+        send_search(s);
+        return;
+    }
+}
+
 bool __cdecl hk_restart(uint32_t) {
     // Running as another app id: Steam must not relaunch the game as PTDE.
     return false;
@@ -535,6 +643,7 @@ void __cdecl hk_run_callbacks() {
         Timed timed("the game's SteamAPI_RunCallbacks");
         g_api.run_callbacks();
     }
+    pump_searches();
     if (g_in_tick) return;
     g_in_tick = true;
     if (g_tick) g_tick();
@@ -594,6 +703,17 @@ void install_game_net_log() {
 bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag, bool game_net_log) {
     g_net_diag = game_net_log;
     if (game_net_log) install_game_net_log();
+    {
+        uint32_t old = 0;
+        if (swap_pointer(kGameListAnswerSlot, kGameListAnswer, reinterpret_cast<const void*>(&hk_game_list_answer),
+                         &old)) {
+            g_game_list_answer_orig = reinterpret_cast<GameListAnswerFn>(static_cast<uintptr_t>(old));
+        } else {
+            LOG_ERROR("[coop] Lobby search: the game's search answer (0x%08X) is not as expected; our searches wait "
+                      "%.0f s after each of the game's",
+                      kGameListAnswerSlot, kGameSearchWait / 1000.0);
+        }
+    }
     g_app_id = app_id;
     g_game_tag = game_tag;
     g_tick = tick;
@@ -713,25 +833,23 @@ void find_lobbies(const std::vector<std::pair<std::string, std::string>>& equal,
 void find_lobbies_except(const std::vector<std::pair<std::string, std::string>>& equal,
                          const std::vector<std::pair<std::string, std::string>>& not_equal, int max_results,
                          std::function<void(std::vector<uint64_t>)> done) {
-    Bypass bypass;
     if (!g_mm) return done({});
-    for (const auto& kv : equal) {
-        g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonEqual);
+    for (LobbySearch& s : g_searches) {
+        if (s.equal != equal || s.not_equal != not_equal || s.max_results != max_results) continue;
+        // The same search asked for again (a join's second ask): one answer for both; if it has been out this long
+        // without one, it is sent again.
+        s.done.push_back(std::move(done));
+        if (s.send && GetTickCount64() - s.sent_at >= kSearchAskedAgain) s.send = 0;
+        pump_searches();
+        return;
     }
-    for (const auto& kv : not_equal) {
-        g_mm->AddRequestLobbyListStringFilter(kv.first.c_str(), kv.second.c_str(), k_ELobbyComparisonNotEqual);
-    }
-    g_mm->AddRequestLobbyListDistanceFilter(k_ELobbyDistanceFilterWorldwide);
-    g_mm->AddRequestLobbyListResultCountFilter(max_results);
-    await<LobbyMatchList_t>(g_mm->RequestLobbyList(), [done](const LobbyMatchList_t* r, bool) {
-        std::vector<uint64_t> out;
-        if (r) {
-            for (uint32_t i = 0; i < r->m_nLobbiesMatching; ++i) {
-                out.push_back(g_mm->GetLobbyByIndex(static_cast<int>(i)).ConvertToUint64());
-            }
-        }
-        done(out);
-    });
+    LobbySearch s;
+    s.equal = equal;
+    s.not_equal = not_equal;
+    s.max_results = max_results;
+    s.done.push_back(std::move(done));
+    g_searches.push_back(std::move(s));
+    pump_searches();
 }
 
 void join_lobby(uint64_t lobby, LobbyResult done) {

@@ -61,6 +61,10 @@ double since_update(uint32_t manip);
 // of the enemies we move go out once more over the next frames (packet type 0x21), so that their game's new copies
 // leave the starting animation their map gives them. Only what the game sends anyway when a state changes.
 void resend_enemy_states();
+// D81: another player arrived in map index `block` here (their character's floor turned to it; `who` for the log): the
+// states of the enemies we move in it go out once more, at most 32 a frame, after any whole resend (and not while one
+// is running: that covers every map index). Records of zeros and records already marked for the next packet are left.
+void resend_block_states(int block, const char* who);
 // Every frame on the game thread: send `rate` updates a second (kVanilla .. kMax), and receive as that rate wants.
 void tick(int rate);
 

@@ -93,6 +93,8 @@ public:
     static int map_pc(uint32_t event, int pc, bool to_dsr);
     static bool speffect_in_ptde(uint32_t id);
     static bool bullet_in_ptde(uint32_t id);
+    // An entity id PTDE's maps have too (false for the parts only Remastered's MSBs hold; negative ids: none).
+    static bool entity_in_ptde(int32_t id);
     // Type 35 toward Remastered: the request's source its receiver checks (section 3.6).
     struct Sp35From {
         int32_t atk, bullet, slot;
@@ -101,10 +103,11 @@ public:
 
     // PTC's own messages that name enemies by their place in their block or floors by their place among its
     // collisions (crossplay-design.md section 8): kNear, kHurtList, kDeadList, kEventLead, kNpcPhantoms, kNpcSummons,
-    // kBulletAim, and the floor of kInfo (InfoMore5) and kSign (SignFloorMsg). ptc_remaps: the message type is one.
-    // ptc_message: `msg` (the whole message, protocol.h Header first) rewritten in place for the other game; a list
-    // leaves out the enemies that game lacks (counted in `left_out`), a floor it lacks becomes none. Drop: the
-    // message's one enemy is one the other game lacks, or the message does not read.
+    // kBulletAim, the floor of kInfo (InfoMore5), kSign (SignFloorMsg) and kItemDrop (its entry's), and the ones that
+    // name a part or a bullet only Remastered has (kAnimDone, kEventLead, the NPC lists, kBulletAim). ptc_remaps: the
+    // message type is one. ptc_message: `msg` (the whole message, protocol.h Header first) rewritten in place for
+    // the other game; a list leaves out the enemies that game lacks (counted in `left_out`), a floor it lacks becomes
+    // none. Drop: the message's one enemy (or bullet) is one the other game lacks, or the message does not read.
     static bool ptc_remaps(uint8_t type);
     Verdict ptc_message(std::vector<uint8_t>& msg, bool to_dsr, const char** why, int* left_out = nullptr) const;
 
@@ -119,6 +122,7 @@ private:
     bool enemy_remap_active() const;
     Verdict handles_u32(Frame& f, uint32_t first, uint32_t stride, bool to_dsr, const char** why) const;
     Verdict handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required, const char** why) const;
+    uint32_t floor_item_id(uint32_t id, bool to_dsr) const;
     Verdict type15(Frame& f, bool to_dsr, const char** why) const;
     Verdict type40(Frame& f, bool to_dsr, const char** why) const;
     Verdict type41(Frame& f, bool to_dsr, const char** why) const;

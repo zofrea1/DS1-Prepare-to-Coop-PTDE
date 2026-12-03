@@ -596,8 +596,8 @@ void test_ptc_messages() {
     int left = 0;
 
     check(Translator::ptc_remaps(protocol::kNear) && Translator::ptc_remaps(protocol::kDeadList) &&
-              !Translator::ptc_remaps(protocol::kFlags) && !Translator::ptc_remaps(protocol::kAnimDone),
-          "PTC types with places: kNear, kDeadList yes; kFlags, kAnimDone (entity ids) no");
+              !Translator::ptc_remaps(protocol::kFlags) && !Translator::ptc_remaps(protocol::kLoopPhase),
+          "PTC types with places: kNear, kDeadList yes; kFlags, kLoopPhase (Anor Londo's lifts) no");
 
     // kNear: u16 n, n x u16 handles.
     std::vector<uint8_t> near = ptc_head(protocol::kNear);
@@ -769,11 +769,119 @@ void test_ptc_messages() {
           "kSign floor in a map without remaps: as it was");
 
     // Types without places pass untouched.
-    std::vector<uint8_t> other = ptc_head(protocol::kAnimDone);
-    add32(other, 1300100);
-    add32(other, 7000);
+    std::vector<uint8_t> other = ptc_head(protocol::kLoopPhase);
+    add32(other, 0x0F010000);
+    add32(other, 1);
     std::vector<uint8_t> o1 = other;
-    check(r.t.ptc_message(o1, false, nullptr) == Verdict::Ok && o1 == other, "kAnimDone (entity ids) untouched");
+    check(r.t.ptc_message(o1, false, nullptr) == Verdict::Ok && o1 == other, "kLoopPhase (entity ids) untouched");
+}
+
+// The design's other rows of section 8: Remastered-only entities and bullets dropped toward PTDE, floor items' floors
+// (type 42 entries and kItemDrop) remapped, animation ids passed as they are.
+void test_ptc_entities_bullets_floors() {
+    Run r;
+    Run plain;
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }, nullptr});
+    const uint32_t same2 = (3u << 11) | 2u;
+    int left = 0;
+
+    check(Translator::entity_in_ptde(1300100) && !Translator::entity_in_ptde(1300962) &&
+              !Translator::entity_in_ptde(1210666) && Translator::entity_in_ptde(1210667) &&
+              !Translator::entity_in_ptde(1609999) && Translator::entity_in_ptde(-1),
+          "Remastered-only entities: m13_00 1300962, m12_01 1210661-666, m16_00 1609999; -1 is none");
+
+    // kAnimDone: dropped toward PTDE for a Remastered-only character; its animation id (9180) passes.
+    protocol::AnimDoneMsg done{};
+    done.h = protocol::Header{protocol::kMagic, protocol::kAnimDone};
+    done.entity = 1300962;
+    done.anim = 9180;
+    std::vector<uint8_t> d1 = msg_of(done), d2 = d1;
+    check(r.t.ptc_message(d1, false, nullptr) == Verdict::Drop,
+          "kAnimDone on a Remastered-only character dropped to PTDE");
+    check(r.t.ptc_message(d2, true, nullptr) == Verdict::Ok && d2 == msg_of(done), "kAnimDone from PTDE: as it was");
+    done.entity = 1300100;
+    std::vector<uint8_t> d3 = msg_of(done);
+    check(r.t.ptc_message(d3, false, nullptr) == Verdict::Ok && d3 == msg_of(done),
+          "kAnimDone to PTDE with animation 9180: as it was (no receiver plays it)");
+
+    // kEventLead: a Remastered-only entity is dropped toward PTDE even where its handle passes; animation 9180 passes.
+    protocol::EventLeadMsg lead{};
+    lead.h = protocol::Header{protocol::kMagic, protocol::kEventLead};
+    lead.handle = same2;
+    lead.entity = 1210661;
+    lead.anim = 9181;
+    std::vector<uint8_t> l1 = msg_of(lead);
+    check(r.t.ptc_message(l1, false, nullptr) == Verdict::Drop, "kEventLead naming entity 1210661 dropped to PTDE");
+    lead.entity = 1300100;
+    std::vector<uint8_t> l2 = msg_of(lead);
+    check(r.t.ptc_message(l2, false, nullptr) == Verdict::Ok && l2 == msg_of(lead),
+          "kEventLead with animation 9181 to PTDE: as it was");
+
+    // kNpcPhantoms: an entry naming a Remastered-only entity is left out toward PTDE, kept from PTDE.
+    protocol::NpcPhantomsMsg np{};
+    np.h = protocol::Header{protocol::kMagic, protocol::kNpcPhantoms};
+    np.count = 2;
+    np.p[0].entity = 1210662;
+    np.p[0].handle = 0xFFFFFFFFu;
+    np.p[1].entity = 6000;
+    np.p[1].handle = 0xFFFFFFFFu;
+    std::vector<uint8_t> p1 = msg_of(np), p2 = p1;
+    const bool p1_ok = r.t.ptc_message(p1, false, nullptr, &left) == Verdict::Ok && left == 1;
+    const protocol::NpcPhantomsMsg np1 = msg_as<protocol::NpcPhantomsMsg>(p1);
+    check(p1_ok && np1.count == 1 && np1.p[0].entity == 6000,
+          "kNpcPhantoms to PTDE: the entry of Remastered-only 1210662 left out");
+    check(r.t.ptc_message(p2, true, nullptr) == Verdict::Ok && p2 == msg_of(np), "kNpcPhantoms from PTDE: as it was");
+
+    // kBulletAim: Remastered's own bullet 10099 has no copy in PTDE.
+    aimsync::Aim aim{};
+    aim.param = 10099;
+    std::vector<uint8_t> a1 = ptc_head(protocol::kBulletAim);
+    std::vector<uint8_t> ab = msg_of(aim);
+    a1.insert(a1.end(), ab.begin(), ab.end());
+    std::vector<uint8_t> a2 = a1, a3 = a1;
+    check(r.t.ptc_message(a2, false, nullptr) == Verdict::Drop,
+          "kBulletAim of Remastered-only bullet 10099 dropped to PTDE");
+    check(plain.t.ptc_message(a3, true, nullptr) == Verdict::Ok && a3 == a1,
+          "kBulletAim of bullet 10099 from PTDE: as it was");
+
+    // Type 42 entries: the floor id (block << 20 | place among the block's collisions) in m10_01 (block 1).
+    Frame e = frame(42, 4 + 0x9C, 0);
+    put16(e, 0, 1);
+    put16(e, 2, 4);
+    put32(e, 4, 0x61);
+    put32(e, 4 + 0x20, (1u << 20) | 74u);
+    Out o1;
+    check(r.to_ptde(e, o1) == Verdict::Ok && u32(o1.frames[0], 4 + 0x20) == ((1u << 20) | 73u),
+          "type 42/4 to PTDE in m10_01: floor collision 74 -> 73");
+    Out o2;
+    check(r.to_dsr(o1.frames[0], o2) == Verdict::Ok && u32(o2.frames[0], 4 + 0x20) == ((1u << 20) | 74u),
+          "type 42/4 from PTDE in m10_01: floor collision 73 -> 74");
+    put32(e, 4 + 0x20, (1u << 20) | 73u);
+    Out o3;
+    check(r.to_ptde(e, o3) == Verdict::Ok && u32(o3.frames[0], 4 + 0x20) == ((1u << 20) | 73u),
+          "type 42/4 on Remastered-only collision 73: its id kept (the block is what the item managers read)");
+    put32(e, 4 + 0x20, (2u << 20) | 90u);
+    Out o4, o5;
+    check(r.to_ptde(e, o4) == Verdict::Ok && u32(o4.frames[0], 4 + 0x20) == ((2u << 20) | 90u) &&
+              plain.to_ptde(e, o5) == Verdict::Ok && u32(o5.frames[0], 4 + 0x20) == ((2u << 20) | 90u),
+          "type 42/4 floor in a block without remaps: as it was");
+
+    // kItemDrop: PTC's copy of the same entry.
+    protocol::ItemDropMsg drop{};
+    drop.h = protocol::Header{protocol::kMagic, protocol::kItemDrop};
+    drop.map = 0x0A010000;
+    const uint32_t f73 = (1u << 20) | 73u, f74 = (1u << 20) | 74u;
+    std::memcpy(drop.entry + 0x20, &f73, 4);
+    std::vector<uint8_t> i1 = msg_of(drop);
+    uint32_t got = 0;
+    const bool i1_ok = r.t.ptc_message(i1, true, nullptr) == Verdict::Ok;
+    std::memcpy(&got, i1.data() + offsetof(protocol::ItemDropMsg, entry) + 0x20, 4);
+    check(i1_ok && got == f74 && i1.size() == sizeof(drop), "kItemDrop from PTDE in m10_01: floor collision 73 -> 74");
+    std::vector<uint8_t> i2 = i1;
+    check(r.t.ptc_message(i2, false, nullptr) == Verdict::Ok && i2 == msg_of(drop), "kItemDrop round trip");
+    std::vector<uint8_t> i3 = msg_of(drop);
+    check(plain.t.ptc_message(i3, true, nullptr) == Verdict::Ok && i3 == msg_of(drop),
+          "kItemDrop without remaps: as it was");
 }
 
 }  // namespace
@@ -793,6 +901,7 @@ int main() {
     test_misc();
     test_handles_19_39_50();
     test_ptc_messages();
+    test_ptc_entities_bullets_floors();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

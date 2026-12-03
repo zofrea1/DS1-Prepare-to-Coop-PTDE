@@ -174,6 +174,18 @@ Translator::Sp35From Translator::sp35_source(uint32_t id) {
 }
 bool Translator::bullet_in_ptde(uint32_t id) { return !in_sorted(kDsrOnlyBullet, id); }
 
+namespace {
+// Entity ids only Remastered's MSBs hold (sections 6.2 and 6.3, msb_remap.py), sorted: m10_01 o1421_0001; m12_01's
+// six c1000 parts (1210661-666), its o0200_0005..0010 (one id for all six, PTDE's 1211500-505) and o2920_0001; m13_00
+// c1000_0003 and o0200_0003; m16_00 o6450_0010. Every other entity id names the same part in both games.
+constexpr uint32_t kDsrOnlyEntity[] = {1011972, 1210661, 1210662, 1210663, 1210664, 1210665, 1210666,
+                                       1211666, 1211900, 1300962, 1301962, 1609999};
+// A Bullet row Remastered's params have too (kPtdeOnlyBullet holds only its "none" mark today).
+bool bullet_in_dsr(uint32_t id) { return id == 0xFFFFFFFFu || !in_sorted(kPtdeOnlyBullet, id); }
+}  // namespace
+
+bool Translator::entity_in_ptde(int32_t id) { return id < 0 || !in_sorted(kDsrOnlyEntity, static_cast<uint32_t>(id)); }
+
 bool Translator::enemy_remap_active() const {
     if (!world_.map_of_block) return false;  // unknown world: remaps off (crossplay.h set_world)
     for (int b = 0; b < 32; ++b) {
@@ -208,6 +220,20 @@ bool Translator::remap_chr(uint32_t* handle, bool to_dsr) const {
 }
 
 // ---------------------------------------------------------------- per-type helpers
+
+// A floor item's floor (its entry +0x20): the id of the collision it lies on, block << 20 | its place in the block's
+// HitIns array (PTDE HitIns +4, set by the block's collision loader at 0xDD4064 from the loop index and the block;
+// Remastered HitIns +8, 0x1403E5E71). Both games' item managers read only the block of it (PTDE 0xDC6CF0 / 0xDC6FB0,
+// Remastered 0x1403F93A0 / 0x1403F9A60: the items of a block that is unloaded), so the place is remapped only so that
+// the id names the same collision in the other game; one that game lacks keeps its id (its block is still right).
+uint32_t Translator::floor_item_id(uint32_t id, bool to_dsr) const {
+    if (id == 0xFFFFFFFFu || !world_.map_of_block) return id;
+    const uint32_t map = world_.map_of_block(static_cast<int>((id >> 20) & 0xFF));
+    if (!map) return id;
+    const int place = remap_index(map, 2, static_cast<int>(id & 0xFFFFF), to_dsr);
+    if (place < 0 || place > 0xFFFFF) return id;
+    return (id & ~0xFFFFFu) | static_cast<uint32_t>(place);
+}
 
 // Lists of {u32 net handle, ...}: a handle with no counterpart becomes -1, as the senders mark unused entries.
 Verdict Translator::handles_u32(Frame& f, uint32_t first, uint32_t stride, bool to_dsr, const char** why) const {
@@ -370,6 +396,8 @@ Verdict Translator::type41(Frame& f, bool to_dsr, const char** why) const {
 // Type 42, floor items (section 3.7): {u16 1, u16 subtype} + payload. Entries: PTDE 0x90 bytes, Remastered 0x9C (the
 // first 0x90 in PTDE's layout). Subtype 6 gives items: PTDE {u32 n, 6 x 16 bytes}, Remastered {u32 handle} (the
 // client gives itself its own copy's items).
+constexpr size_t kEntryFloor = 0x20;  // a floor item entry's floor (floor_item_id), the same offset in both games
+
 Verdict Translator::type42(const Frame& in, Peer& peer, Out& out, bool to_dsr, const char** why) {
     const std::vector<uint8_t>& d = in.data;
     if (d.size() < 4) return drop(why, "type 42 too short");
@@ -393,6 +421,7 @@ Verdict Translator::type42(const Frame& in, Peer& peer, Out& out, bool to_dsr, c
         if (d.size() != from) return drop(why, "type 42 entry size");
         Frame f = make(42, to);
         std::memcpy(f.data.data(), d.data(), 4 + ptde_entry);
+        wr32(f.data, 4 + kEntryFloor, floor_item_id(rd32(d, 4 + kEntryFloor), to_dsr));
         const uint32_t handle = rd32(d, 4);
         Entry& e = entries_[handle];
         std::memcpy(e.ptde, d.data() + 4, ptde_entry);
@@ -882,6 +911,13 @@ constexpr size_t kAimNet = kPtcHead + offsetof(aimsync::Aim, net);
 constexpr size_t kAimCaster = kPtcHead + offsetof(aimsync::Aim, caster);
 constexpr size_t kAimCasterNet = kPtcHead + offsetof(aimsync::Aim, caster_net);
 static_assert(sizeof(aimsync::Aim) == protocol::kAimBytes, "aimsync::Aim is part of the wire format");
+// kAnimDone: AnimDoneMsg.entity; kEventLead: EventLeadMsg.entity.
+constexpr size_t kAnimDoneEntity = offsetof(protocol::AnimDoneMsg, entity);
+constexpr size_t kLeadEntity = offsetof(protocol::EventLeadMsg, entity);
+// kBulletAim's bullet: its BulletParam id.
+constexpr size_t kAimParam = kPtcHead + offsetof(aimsync::Aim, param);
+// kItemDrop: ItemDropMsg.entry, PTDE's floor item entry; its floor at +0x20 (floor_item_id).
+constexpr size_t kDropFloor = offsetof(protocol::ItemDropMsg, entry) + kEntryFloor;
 // kInfo (InfoMore5) and kSign (SignFloorMsg, tagged): a floor {i32 map, i32 index}, -1 none.
 constexpr size_t kInfoFloor = offsetof(protocol::InfoMore5, floor_map);
 constexpr size_t kSignFloor = offsetof(protocol::SignFloorMsg, floor_map);
@@ -914,6 +950,8 @@ bool Translator::ptc_remaps(uint8_t type) {
     case protocol::kSign:
     case protocol::kNear:
     case protocol::kBulletAim:
+    case protocol::kAnimDone:
+    case protocol::kItemDrop:
         return true;
     default:
         return false;
@@ -966,11 +1004,32 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
         if (m.size() < kLeadHandle + 4) return drop(why, "kEventLead too short");
         uint32_t h = rd32(m, kLeadHandle);
         if (!remap_net(&h, to_dsr)) return drop(why, "kEventLead: a character the other game lacks");
+        if (!to_dsr && m.size() >= kLeadEntity + 4 && !entity_in_ptde(static_cast<int32_t>(rd32(m, kLeadEntity)))) {
+            return drop(why, "kEventLead: a character PTDE lacks");
+        }
         wr32(m, kLeadHandle, h);
         break;
     }
+    case protocol::kAnimDone:
+        // Its animation id passes as it is: no receiver plays it (a game's events only wait for one they play).
+        if (!to_dsr && m.size() >= kAnimDoneEntity + 4 &&
+            !entity_in_ptde(static_cast<int32_t>(rd32(m, kAnimDoneEntity)))) {
+            return drop(why, "kAnimDone: a character PTDE lacks");
+        }
+        break;
+    case protocol::kItemDrop:
+        if (m.size() >= kDropFloor + 4) wr32(m, kDropFloor, floor_item_id(rd32(m, kDropFloor), to_dsr));
+        break;
     case protocol::kBulletAim: {
-        // Its copy is of a bullet the other game has only with both characters: as type 16 with its handles.
+        // Its copy is of a bullet the other game has only with both characters: as type 16 with its handles. A
+        // bullet the other game's params lack (section 9: Remastered's 10099) has no copy there to match.
+        if (m.size() >= kAimParam + 4) {
+            const int32_t param = static_cast<int32_t>(rd32(m, kAimParam));
+            if (param >= 0 && (to_dsr ? !bullet_in_dsr(static_cast<uint32_t>(param))
+                                      : !bullet_in_ptde(static_cast<uint32_t>(param)))) {
+                return drop(why, "kBulletAim: a bullet the other game lacks");
+            }
+        }
         if (m.size() >= kAimNet + 2 && m[kAimKind] == 1) {
             uint32_t h = rd16(m, kAimNet);
             if (!remap_net(&h, to_dsr)) return drop(why, "kBulletAim: a target the other game lacks");
@@ -994,7 +1053,7 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
         for (uint32_t i = 0; i < n; ++i) {
             const size_t at = kNpcEntries + i * kNpcStride;
             uint32_t h = rd32(m, at + kNpcHandle);
-            if (!remap_chr(&h, to_dsr)) {
+            if (!remap_chr(&h, to_dsr) || (!to_dsr && !entity_in_ptde(static_cast<int32_t>(rd32(m, at))))) {
                 if (left_out) ++*left_out;
                 continue;
             }

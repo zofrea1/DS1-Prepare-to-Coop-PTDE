@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
+//
+// Remastered: the pull databases (pulldb.h). PTDE's games pass messages to each other as node packets (slot 1
+// 0xBDDF30, kind 0); Remastered's FrpgNetBloodMessageDb (FrpgNetManImp [0x1C8A9A0] + 0xB58; PTDE [0x137E204] + 0xB40)
+// sent its own to FromSoftware's server and asked the server for others' (online-extras-design.md section 3):
+//  * Writing one: the soapstone's write 0x797900 refuses while FrpgNetManImp +8 (online) is clear, which it always is
+//    here (D64: the game runs offline, cutoff.cpp). PTDE's game is online and takes it. Only that test goes (its jz
+//    becomes two nops), so the gate's other refusals stand. 0x7979A0 then keeps the write request (0x50 bytes) in the
+//    database's own list (+0x40, at most +0x70 = 6, the oldest dropped), and 0x797CD0 makes its item and places it.
+//  * Registering it: 0x797CD0 has the item's register request built by 0x79D670 (item, &job) while the item has no
+//    server id (+0x40), and queues the job (0x1410DF4B0 skips a null one). The builder is detoured to build none:
+//    nothing goes to FromSoftware's server. Our own messages are read from the own list instead (own_messages).
+//  * Others' messages: every +0xD0 s (param 0x23 +0x54, else 120 s; 0x7975E0) the game asks the server for a list
+//    (0x79A450 -> 0x79A5B0, only while connected) with per-area counts (0x79B220: param +0xB8 "best" 3, +0xBC 2,
+//    an area's cap +0xC0 10, the reply's total +0x50 40; an area that already has messages asks for fewer, to its
+//    cap), and each message of the reply goes in through 0x7984E0 (db, record): the game's own checks (0x7985F0: an
+//    author, an id, a map, a finite place; 0x79CF10: the place's range), its item, the same-author-and-id merge and
+//    the drop of our own (0x797660), and its placement when its map is loaded. Its list keeps +0x38 (0x80): the update
+//    0x796E80 drops others' oldest above it, to 0x60.
+//  * Placing others' messages when their map loads: 0x7994E0 (db, block) places every item of the block's map while
+//    FrpgNetManImp +8 is set (and +0x9EB, +0x9E9 are not 1), else only our own; offline, others' messages vanished
+//    once their map was left and loaded again. The same +8 test goes there (its jz becomes two nops).
+// Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
+// with the game's counts for each map they are in, the map we are in first.
+#include "pulldb.h"
+
+#include "game.h"
+#include "hook.h"
+#include "log.h"
+#include "steam.h"
+#include "../../shared/pullitems.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace coop::pulldb {
+namespace {
+
+using pullitems::kMessageSize;
+
+constexpr uintptr_t kNetDbsVar = 0x1C8A9A0;  // FrpgNetManImp (PTDE [0x0137E204])
+constexpr uintptr_t kNetMapAt = 0xA20;       // its current map (0x0CCD80 reads it), -1 while none
+constexpr uintptr_t kMessageDbAt = 0xB58;    // FrpgNetBloodMessageDb (PTDE +0xB40)
+
+// The message database (ctor 0x796960): its lists are std::lists, the field the head node's pointer, a node's value
+// at +0x10.
+constexpr uintptr_t kMsgItemsHead = 0x28;  // the items (FrpgNetBloodMessageDbItem, 0x58 bytes)
+constexpr uintptr_t kMsgItemsCap = 0x38;   // u32: the items kept (0x80)
+constexpr uintptr_t kMsgOwnHead = 0x48;    // our write requests (0x50 bytes; 0x797BC0)
+constexpr uintptr_t kMsgListEvery = 0xD0;  // float: seconds between list requests
+// An item: +0x08 author (16), +0x18 id, +0x20 map, +0x4C flags (2 ours, 4 dropped).
+constexpr uintptr_t kItemAuthor = 0x08, kItemId = 0x18, kItemMap = 0x20, kItemFlags = 0x4C;
+constexpr uint32_t kItemDropped = 4;
+// A write request: +0x00 author (FrpgNetManImp +0xA08, all zero offline), +0x10 id (0x77E7C0), +0x18 map, +0x1C u32,
+// +0x20 place, +0x2C facing, +0x30 template, +0x32 word, +0x34 / +0x36 ratings.
+constexpr size_t kRequestRead = 0x38;
+// The server's record of a message (0x7984E0, 0x79CDC0): PTDE's 0x34 bytes, then +0x34 u32 its server id (item
+// +0x40) and +0x38 u32 its server area (item +0x44, which the list request counts by; 0 here, as it is offline).
+constexpr size_t kRecordSize = 0x3C;
+
+// The write's online test: cmp byte [rcx+8], 0 ; jz 0x797968 (refused).
+constexpr uintptr_t kMessageGate = 0x79790E;
+static const uint8_t kMessageGateCode[6] = {0x80, 0x79, 0x08, 0x00, 0x74, 0x54};
+constexpr uintptr_t kMessageGateJz = 0x797912;
+static const uint8_t kMessageGateJzCode[2] = {0x74, 0x54};
+static const uint8_t kTwoByteNop[2] = {0x66, 0x90};
+// The map-load placement's online test: cmp byte [r14+8], 0 ; jz 0x79956C (our own only).
+constexpr uintptr_t kMessageLoadPlace = 0x799551;
+static const uint8_t kMessageLoadPlaceCode[7] = {0x41, 0x80, 0x7E, 0x08, 0x00, 0x74, 0x14};
+constexpr uintptr_t kMessageLoadPlaceJz = 0x799556;
+static const uint8_t kMessageLoadPlaceJzCode[2] = {0x74, 0x14};
+// The register request's builder: mov r11, rsp ; push rbx ; sub rsp, 0C0h ; mov qword [rsp+28h], -2
+constexpr uintptr_t kMessageRegister = 0x79D670;
+static const uint8_t kMessageRegisterCode[20] = {0x4C, 0x8B, 0xDC, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00,
+                                                 0x00, 0x48, 0xC7, 0x44, 0x24, 0x28, 0xFE, 0xFF, 0xFF, 0xFF};
+// A server record into the list: (db, record).
+constexpr uintptr_t kMessageAdd = 0x7984E0;
+// Param 0x23 (NetworkParam, one row), as 0x5322D0(0x23, 0) finds it: the param table [0x1C7E000], 0x48 bytes an
+// entry (+0x10 its count, +0x18 its resource), the resource's +0x38 its file, whose first row's data is at +[file+0x34].
+constexpr uintptr_t kParamTable = 0x1C7E000;
+constexpr uintptr_t kNetworkParam = 0x23;
+constexpr uintptr_t kParamListBest = 0xB8, kParamListMore = 0xBC, kParamAreaCap = 0xC0;  // floats: 3, 2, 10
+constexpr uintptr_t kParamListTotal = 0x50;                                               // int: 40
+
+constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
+
+using RegisterFn = uintptr_t* (*)(uintptr_t item, uintptr_t* job);
+using MessageAddFn = void (*)(uintptr_t db, const uint8_t* record, uintptr_t, uintptr_t);
+
+struct Kept {
+    uint8_t data[kMessageSize];
+    double arrived;
+};
+// The linked games' messages, by (author, id): the server's part. Game thread.
+std::map<std::pair<uint64_t, uint64_t>, Kept> g_kept;
+bool g_installed = false;
+
+double now() { return static_cast<double>(GetTickCount64()) / 1000.0; }
+
+uintptr_t message_db() {
+    uintptr_t dbs = 0, db = 0;
+    return read_ptr(va(kNetDbsVar), &dbs) && dbs && read_ptr(dbs + kMessageDbAt, &db) ? db : 0;
+}
+
+// Each value of a database's std::list (head: the field holding the head node's pointer).
+template <typename F>
+void each_value(uintptr_t head_at, F f) {
+    uintptr_t head = 0, node = 0;
+    if (!read_ptr(head_at, &head) || !head || !read_ptr(head, &node)) return;
+    for (int i = 0; node && node != head && i < 4096; ++i) {
+        uintptr_t v = 0;
+        if (read_ptr(node + 0x10, &v) && v) f(v);
+        if (!read_ptr(node, &node)) return;
+    }
+}
+
+uintptr_t* hk_register(uintptr_t, uintptr_t* job) {
+    if (job) *job = 0;  // no job: 0x1410DF4B0 queues none, and the caller has nothing to release
+    return job;
+}
+
+// Param 0x23's row, 0 if the params are not loaded.
+uintptr_t network_param() {
+    uintptr_t table = 0, res = 0, file = 0;
+    int32_t count = 0;
+    uint16_t rows = 0;
+    uint32_t off = 0;
+    if (!read_ptr(va(kParamTable), &table) || !table) return 0;
+    const uintptr_t e = table + kNetworkParam * 0x48;
+    if (!read(e + 0x10, &count) || count <= 0 || !read_ptr(e + 0x18, &res) || !res || !read_ptr(res + 0x38, &file) ||
+        !file || !read(file + 0xA, &rows) || !rows || !read(file + 0x34, &off) || !off) {
+        return 0;
+    }
+    return file + off;
+}
+
+// A float count of the param as 0x79B220 reads it, else its default.
+uint32_t param_count(uintptr_t row, uintptr_t at, uint32_t fallback) {
+    float f = 0;
+    if (!row || !read(row + at, &f) || !(f >= 1.0f) || f > 1000.0f) return fallback;
+    return static_cast<uint32_t>(static_cast<int64_t>(f));
+}
+
+bool add_record(uintptr_t db, const uint8_t* record) {
+    __try {
+        reinterpret_cast<MessageAddFn>(va(kMessageAdd))(db, record, 0, 0);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+
+// One list round: for each map with messages kept, the map we are in first, as many as the game's request would ask
+// for there (its "best" and "more" counts, fewer when the map already holds messages, to its cap), at most the
+// reply's total in all. Returns how many went in; -1 if nothing was kept for any map.
+int deliver(uintptr_t db) {
+    std::map<uint32_t, std::vector<const Kept*>> by_map;
+    std::set<std::pair<uint64_t, uint64_t>> have;
+    std::map<uint32_t, uint32_t> count;
+    each_value(db + kMsgItemsHead, [&](uintptr_t item) {
+        uint8_t author[16];
+        uint64_t id = 0;
+        uint32_t map = 0, flags = 0;
+        if (!read(item + kItemAuthor, author, sizeof(author)) || !read(item + kItemId, &id) ||
+            !read(item + kItemMap, &map) || !read(item + kItemFlags, &flags)) {
+            return;
+        }
+        have.insert({pullitems::author_id(author), id});
+        if (!(flags & kItemDropped)) ++count[map];
+    });
+    if (g_kept.empty()) return -1;
+    for (const auto& k : g_kept) {
+        if (have.count(k.first)) continue;
+        uint32_t map = 0;
+        std::memcpy(&map, k.second.data + pullitems::kMapAt, sizeof(map));
+        by_map[map].push_back(&k.second);
+    }
+    const uintptr_t row = network_param();
+    const uint32_t best = param_count(row, kParamListBest, 3), more = param_count(row, kParamListMore, 2);
+    const uint32_t cap = param_count(row, kParamAreaCap, 10);
+    int32_t total = 0;
+    if (!row || !read(row + kParamListTotal, &total) || total <= 0 || total > 1000) total = 40;
+    uintptr_t dbs = 0;
+    uint32_t here = 0xFFFFFFFF;
+    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
+    std::vector<uint32_t> maps;
+    if (by_map.count(here)) maps.push_back(here);
+    for (const auto& m : by_map) {
+        if (m.first != here) maps.push_back(m.first);
+    }
+    static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64()));
+    int added = 0;
+    std::string where;
+    for (uint32_t map : maps) {
+        if (added >= total) break;
+        const uint32_t holds = count[map];
+        const uint32_t room = cap > holds ? cap - holds : 0;
+        uint32_t n = (std::min)(best + more, room);
+        n = (std::min)(n, static_cast<uint32_t>(total - added));
+        auto& list = by_map[map];
+        std::shuffle(list.begin(), list.end(), rng);
+        uint32_t in = 0;
+        for (const Kept* k : list) {
+            if (in >= n) break;
+            uint8_t record[kRecordSize] = {};
+            std::memcpy(record, k->data, kMessageSize);
+            if (add_record(db, record)) ++in;
+        }
+        if (!in) continue;
+        added += static_cast<int>(in);
+        char b[40];
+        std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u", where.empty() ? "" : ", ", in, map >> 24, (map >> 16) & 0xFF);
+        where += b;
+    }
+    if (added) {
+        LOG_INFO("[coop] Online extras: %d message(s) of other Prepare to Co-op players went into our game's list (%s; "
+                 "%zu kept)", added, where.c_str(), g_kept.size());
+    }
+    return added;
+}
+
+}  // namespace
+
+bool install() {
+    if (g_installed) return true;
+    g_installed = true;
+    bool ok = bytes_match(kMessageGate, kMessageGateCode, sizeof(kMessageGateCode)) &&
+              patch(kMessageGateJz, kMessageGateJzCode, kTwoByteNop, sizeof(kTwoByteNop));
+    if (!ok) {
+        LOG_ERROR("[coop] Online extras: the game's message write (0x%llX) does not match this build (%s); messages "
+                  "cannot be written here", static_cast<unsigned long long>(kMessageGate), last_error());
+    }
+    if (!bytes_match(kMessageLoadPlace, kMessageLoadPlaceCode, sizeof(kMessageLoadPlaceCode)) ||
+        !patch(kMessageLoadPlaceJz, kMessageLoadPlaceJzCode, kTwoByteNop, sizeof(kTwoByteNop))) {
+        LOG_ERROR("[coop] Online extras: the game's message placement at a map's load (0x%llX) does not match this "
+                  "build (%s); others' messages show only until their map is loaded again",
+                  static_cast<unsigned long long>(kMessageLoadPlace), last_error());
+        ok = false;
+    }
+    if (!detour(kMessageRegister, kMessageRegisterCode, sizeof(kMessageRegisterCode),
+                reinterpret_cast<void*>(&hk_register))) {
+        LOG_ERROR("[coop] Online extras: the game's message register request (0x%llX) does not match this build (%s)",
+                  static_cast<unsigned long long>(kMessageRegister), last_error());
+        ok = false;
+    }
+    if (ok) {
+        LOG_INFO("[coop] Online extras: messages are written here too; ours go to the Prepare to Co-op games we are "
+                 "linked with, and theirs come into our game's list at its own interval and counts");
+    }
+    return ok;
+}
+
+std::vector<std::vector<uint8_t>> own_messages() {
+    std::vector<std::vector<uint8_t>> out;
+    const uintptr_t db = message_db();
+    const uint64_t me = steam::self();
+    if (!db || !me) return out;
+    uint8_t mine[16], zero[16] = {};
+    pullitems::put_author(mine, me);
+    each_value(db + kMsgOwnHead, [&](uintptr_t req) {
+        uint8_t r[kRequestRead];
+        if (!read(req, r, sizeof(r))) return;
+        // Written here (offline: no author) or by this player's game online before.
+        if (std::memcmp(r, zero, 16) != 0 && std::memcmp(r, mine, 16) != 0) return;
+        std::vector<uint8_t> m(kMessageSize);
+        std::memcpy(m.data(), mine, 16);
+        std::memcpy(m.data() + pullitems::kIdAt, r + 0x10, 8);
+        std::memcpy(m.data() + pullitems::kMapAt, r + 0x18, 4);
+        std::memcpy(m.data() + pullitems::kPosAt, r + 0x20, 12);
+        std::memcpy(m.data() + pullitems::kAngleAt, r + 0x2C, 4);
+        std::memcpy(m.data() + pullitems::kTemplateAt, r + 0x30, 8);  // template, word, ratings
+        if (pullitems::message_ok(m.data(), m.size(), me)) out.push_back(std::move(m));
+    });
+    return out;
+}
+
+void message_received(const uint8_t* data) {
+    uint64_t id = 0;
+    std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
+    const auto key = std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id);
+    Kept& k = g_kept[key];
+    std::memcpy(k.data, data, kMessageSize);
+    k.arrived = now();
+    // As many as the game's own list keeps (+0x38); the oldest go first.
+    uint32_t cap = 0x80;
+    if (const uintptr_t db = message_db()) {
+        read(db + kMsgItemsCap, &cap);
+        if (cap < 0x20 || cap > 0x1000) cap = 0x80;
+    }
+    while (g_kept.size() > cap) {
+        auto oldest = g_kept.begin();
+        for (auto it = g_kept.begin(); it != g_kept.end(); ++it) {
+            if (it->second.arrived < oldest->second.arrived) oldest = it;
+        }
+        g_kept.erase(oldest);
+    }
+}
+
+void tick() {
+    static double next = 0;
+    if (!g_installed || now() < next || !game::in_game() || game::loading() || game::loading_screen()) return;
+    const uintptr_t db = message_db();
+    if (!db) return;
+    float every = 0;
+    if (!read(db + kMsgListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
+    const int added = deliver(db);
+    next = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+}
+
+}  // namespace coop::pulldb

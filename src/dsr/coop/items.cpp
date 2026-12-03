@@ -302,9 +302,9 @@ using CanUseFn = char (*)(int32_t, uintptr_t, uintptr_t, int, int, char);
 
 // An answer-3 item the game's rule holds unusable for our character: once per item and play region, and once when it
 // is usable again. The check runs every frame for the quick bar's item and for each item the menu shows, not only for a
-// use, and the game holds these items unusable for 0.5 s as its menu opens (xplay21f: "refuses it here" 1.4 s before
-// that use went through), so a state is logged only once it has held for kRefusedHold: Firelink Shrine's, not the
-// menu's moment.
+// use, and before each of xplay21f's four uses the game held the item unusable for 0.5 s (most likely as its menu
+// opened: "refuses it here" came 1.4 s before that use went through), so a state is logged only once it has held for
+// kRefusedHold: Firelink Shrine's, not such a moment.
 constexpr ULONGLONG kRefusedHold = 1500;  // ms
 void log_refused(int32_t goods, uintptr_t chr, bool ok) {
     struct Seen {

@@ -1106,6 +1106,28 @@ void say(const std::wstring& w, int times = 0) {
     LOG_INFO("[coop] %s", narrow);
 }
 
+// Our own arrival's lines (guest_arrived), said once the game's loading screen is gone (game::loading_screen). They
+// come at join step 5 with a character in the host's world (0x24F4BA, at the end of MoveMapStep; PTDE step 4,
+// 0xEFCC43), which in PTDE came with the world on screen. Here the same point comes with the loading screen still up,
+// and the box showed the lines under it, where no one saw them (xplay19: four shots, the item-tip screen in each). Both
+// games wait for the loading screen as the game's own HUD does (0x138807, 0x138AD6); any other line goes as before.
+std::vector<std::wstring> g_arrival_lines;
+
+void say_on_arrival(const std::wstring& line) {
+    if (game::loading_screen() || !g_arrival_lines.empty()) {
+        g_arrival_lines.push_back(line);
+    } else {
+        say(line);
+    }
+}
+
+// guest_tick: the held arrival lines, in order, once the loading screen is gone.
+void say_arrival_lines() {
+    if (g_arrival_lines.empty() || game::loading_screen()) return;
+    for (const std::wstring& line : g_arrival_lines) say(line);
+    g_arrival_lines.clear();
+}
+
 std::string utf8(const std::wstring& w) {
     char out[256];
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out, sizeof(out), nullptr, nullptr);
@@ -2543,6 +2565,7 @@ void finish(const std::wstring& why) {
     g_world_sent.clear();
     rules::set_host_world(false, false, 0);
     g_guest_bonfire = -1;
+    g_arrival_lines.clear();  // not shown before the session ended: no longer news
     // A join's stand at the host's bonfire armed for a load that never came (a join left before its load): the next
     // load at home took it for the join's (xplay15b: "Joined: this load (map 00000000, our own world) is not ...").
     rules::arm_join_bonfire(-1);
@@ -4978,11 +5001,11 @@ void guest_arrived() {
                       charges);
         }
         int defeat = g_host_coop_players;
-        say(tag_first_sentence(fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)),
-                               host_edition_tag()));
-        if (forced_open()) say(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
+        say_on_arrival(tag_first_sentence(
+            fmt(g_forest ? kMsgForestMission : kMsgBreakInMission, std::to_wstring(defeat)), host_edition_tag()));
+        if (forced_open()) say_on_arrival(fmt(kMsgForcedWaits, minutes_seconds(forced_left())));
     } else {
-        say(tag_first_sentence(g_protect ? kMsgBladeMission : kMsgGuestMission, host_edition_tag()));
+        say_on_arrival(tag_first_sentence(g_protect ? kMsgBladeMission : kMsgGuestMission, host_edition_tag()));
         g_protect_peace = 0;
         g_protect_met = g_protect_fell = false;
         knell::joined();  // the summon arrival, once we stand (1.5.0)
@@ -5143,6 +5166,7 @@ void guest_travel_tick() {
 
 void guest_tick() {
     const double in_step = now() - g_step_since;
+    say_arrival_lines();
     // A player who falls in their own world while joining (before the game's move into the host's world) never gets
     // there: the death's reload replaces that move. Aimed at the host's bonfire as a guest's death is, it stood them
     // at that bonfire of their OWN world, half in the session, until they left (2026-10-19 19:56). The join is called

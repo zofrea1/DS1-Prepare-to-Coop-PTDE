@@ -21,6 +21,11 @@ constexpr uintptr_t kSessManVar = 0x1C7D010;       // PTDE 0x0137D82C FrpgSessio
 constexpr uintptr_t kEventFlagManVar = 0x1C7C5F0;  // PTDE 0x0137D7D4 EventFlagMan (+0x218 active store: +0x28 own
                                                    // world, +0x120 other; PTDE +0x10C, +0x14, +0x90)
 constexpr uintptr_t kLuaEventsVar = 0x1C7B1B0;     // PTDE 0x0137D790 Lua event system (+8 the script; PTDE +4)
+// FrpgMenuMan and its loading screen's state (2.9.0): 0 none, 1 fading in, 2 up, 3 fading out, 4 gone (the dialog
+// still open). FrpgMenuDlgNowLoading's update (0x6FEC50; PTDE 0xC383C0) moves it on through 0x71B600 / 0x71B640, and
+// its destructor (0x6FE950) sets it back to 0. The game's own HUD waits for 0 (0x138807, 0x138AD6).
+constexpr uintptr_t kMenuManVar = 0x1C88D98;       // PTDE 0x013786D0
+constexpr uintptr_t kMenuLoadingScreen = 0x800;    // PTDE 0x7EC
 // Not mapped yet (PTDE 0x0137E204 FrpgNetManImp, 0x0137D5F8 WorldObjMan): no Remastered user so far.
 
 // FrpgSessionManagerImp fields (PTDE offsets in the comments).
@@ -118,6 +123,7 @@ uintptr_t override_manipulator(uintptr_t chr);
 int last_bonfire();
 bool loading();                // no local player (map load in progress)
 bool in_game();                // a character is loaded (not title/menu)
+bool loading_screen();         // the game's loading screen is up (kMenuLoadingScreen not 0), its fades included
 
 // Host: starts a session (state 1 -> 3), like touching a white sign. Remastered's CreateSession (0x50A740) takes no
 // map: `map` is ignored. Timeout in s.

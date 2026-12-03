@@ -194,11 +194,19 @@ std::map<uintptr_t, int> g_scaled;  // EnemyIns -> applied effect id
 struct Fill {
     int hp = 0, max = 0;  // its health and max HP before the change
     double at = 0;
+    bool count = false;   // a player count change made in place (retarget), not a first scaling
 };
 std::map<uintptr_t, Fill> g_fill_hp;
 std::map<uintptr_t, int> g_base_max;     // EnemyIns -> its max HP before our scaling (when first applied)
 std::map<uintptr_t, double> g_scaled_at; // EnemyIns -> when our scaling was first applied
 std::map<uintptr_t, int> g_forced_max;   // EnemyIns -> the max HP we wrote while the game did not update it
+// An enemy whose max HP settle_max raised while our effect on it was not counted yet, until the game has updated it
+// with the effect counted (first_update_tick).
+struct FirstUpdate {
+    int max = 0;  // the max HP we wrote
+    int hp = 0;   // its health as last seen at that max
+};
+std::map<uintptr_t, FirstUpdate> g_first_update;
 double g_last_scale = 0;
 int g_debuff_applied = 0;          // debuff effect id on the local player (0 none)
 void (*g_wither_fn)() = nullptr;   // the Crimson Blossoms leave the inventory (coop.cpp)
@@ -442,6 +450,14 @@ uintptr_t find_effect(uintptr_t chr, int id, uintptr_t* ctrl_out) {
         if (!read_ptr(node + 0x40, &node)) return 0;
     }
     return 0;
+}
+
+// The game counts the effect in the character's sums (the node's flags +0x14, as 0x403E70 tests them): not ending, and
+// not new. An effect given to a character the game does not update stays new until the game next updates it.
+constexpr uint32_t kFxNotCounted = 0x800C0003;
+bool counted(uintptr_t node) {
+    uint32_t flags = 0;
+    return node && read32(node + 0x14, &flags) && (flags & kFxNotCounted) == 0;
 }
 
 void remove(uintptr_t chr, int id) {
@@ -1539,10 +1555,14 @@ void watch_low_hp(uintptr_t chr, int h, int m, bool was_up) {
         w.action = static_cast<int>(action);
         w.action_at = t;
     }
+    // A death begun: asked (+0x2A7 bit 5, PTDE 0x1FF) or run (bit 7, set by its last step at 0x32FA31, PTDE 0xE78B31;
+    // its drops set bits 6 and 0, 0x32F8DA), as zombie_check reads it. The game clears bit 5 again while the
+    // character's group reads inactive here (0x32CB44, PTDE 0xE8083A), so bit 5 alone took dead enemies lying in their
+    // death animation for ones whose death had not begun (xplay8, xplay10, xplay11: 2A7 C1).
     uint8_t f1ff = 0;
     read8(chr + 0x2A7, &f1ff);
     const bool acting = w.action >= 3000 && w.action < 5000;
-    const bool no_death = h <= 0 && !(f1ff & 0x20);
+    const bool no_death = h <= 0 && !(f1ff & 0xA0);
     if (w.told || t - w.since < 4.0 || !(acting || no_death) || g_low_hp_lines >= 20) return;
     w.told = true;
     ++g_low_hp_lines;
@@ -1557,7 +1577,10 @@ void watch_low_hp(uintptr_t chr, int h, int m, bool was_up) {
     read_ptr(chr + 0x578, &net);
     read32(chr + 0xD8, &team);
     if (ctrl) read8(ctrl + 0x100, &ai);  // PTDE +0xC0
-    // The death state (PTDE [ChrCtrl+0x2C]+0x1C4, 2: a death asked, 0xE80790) is not mapped on Remastered: -1.
+    // The death state: [ChrCtrl+0x48]+0x1E4 (PTDE [+0x2C]+0x1C4), 2 a death asked (0x32CB2A, PTDE 0xE80790), 9 the
+    // other kind (0x32CB10).
+    uintptr_t action_ctrl = 0;
+    if (ctrl && read_ptr(ctrl + 0x48, &action_ctrl) && action_ctrl) read32(action_ctrl + 0x1E4, &death);
     LOG_INFO("[coop] Enemy %llX (entity %d, team %u): its health has read %d/%d for %.0f s but it %s (animation %d, "
              "moved by %s, AI %s, host's report %d, flags 2A4 %08X, rate %d, death state %d, group %s)", chr,
              static_cast<int>(entity), team, h, m, t - w.since, acting ? "still attacks" : "has not begun to die",
@@ -1889,6 +1912,26 @@ int settled_hp(int h, int m, int to) {
     return std::max(1, std::min(to, static_cast<int>(static_cast<double>(h) * to / m + 0.5)));
 }
 
+// Gives an enemy the game does not update the max HP `to` in place of `m`, with the health `h`. The game's growth
+// reference (+0x408, PTDE +0x2F4) moves with it (see the Bloody Mary above): once the game updates the enemy again it
+// works the same max out, and without this it added the growth to the health a second time. An effect given while the
+// game did not update the enemy is not counted in its first update: that one is watched (first_update_tick).
+void force_max(uintptr_t chr, int want, int m, int to, int h) {
+    *ptr<int>(chr + 0x3EC) = to;
+    *ptr<int>(chr + 0x3E8) = h;
+    if (to > m) {
+        uint32_t ref = 0;
+        if (read32(chr + 0x408, &ref)) *ptr<int>(chr + 0x408) = static_cast<int>(ref) + (to - m);
+    }
+    g_forced_max[chr] = to;
+    const uintptr_t node = to > m ? find_effect(chr, want, nullptr) : 0;
+    if (node && !counted(node)) {
+        g_first_update[chr] = FirstUpdate{to, h};
+    } else {
+        g_first_update.erase(chr);
+    }
+}
+
 void settle_max(uintptr_t chr, int want) {
     const auto b = g_base_max.find(chr);
     if (b == g_base_max.end() || b->second <= 0) return;
@@ -1899,6 +1942,7 @@ void settle_max(uintptr_t chr, int want) {
         // one the game worked out with our row on while it still updated the enemy (see below).
         const bool ours = f != g_forced_max.end() && m == f->second;
         if (f != g_forced_max.end()) g_forced_max.erase(f);
+        g_first_update.erase(chr);
         if ((ours || (m != base && other_level_max(base, m, 0))) && m > 0 && h > 0) {
             *ptr<int>(chr + 0x3EC) = base;
             *ptr<int>(chr + 0x3E8) = settled_hp(h, m, base);
@@ -1914,19 +1958,34 @@ void settle_max(uintptr_t chr, int want) {
     // again (the game works it out only then): the scaling seemed to go up as players joined and never come down.
     const bool stale = m == base || (f != g_forced_max.end() && m == f->second) || other_level_max(base, m, want);
     if (!stale || std::abs(m - expected) <= 1 || h <= 0) return;
-    *ptr<int>(chr + 0x3EC) = expected;
-    *ptr<int>(chr + 0x3E8) = settled_hp(h, m, expected);
-    // The game's growth reference moves with it (+0x2F4, see the Bloody Mary above): once the game updates the enemy
-    // again it works the same max out, and without this it added the growth to the health a second time.
-    if (expected > m) {
-        uint32_t ref = 0;
-        if (read32(chr + 0x408, &ref)) *ptr<int>(chr + 0x408) = static_cast<int>(ref) + (expected - m);  // PTDE +0x2F4
-    }
-    g_forced_max[chr] = expected;
+    force_max(chr, want, m, expected, settled_hp(h, m, expected));
     static int lines = 0;
     if (++lines <= 20) {
         LOG_INFO("[coop] An enemy this game does not update kept %s max HP: scaled here (%d/%d -> %d/%d)",
                  m == base ? "its own" : "an older scaling's", h, m, hp(chr), expected);
+    }
+}
+
+// A player count change on an enemy the game does not update (far from this game's player, or not run here at all):
+// the game works no new max out, and settle_max would give it the new one with the points lost kept, its rule for a
+// max the game never worked out. A count change keeps the share in every game: the new max and the share of it are
+// given here, less what the enemy lost since the change. With VicinityScaling the host's copy of an enemy a guest
+// fights far from the host is such an enemy, and the host's number is the one the other games take.
+void share_unupdated(uintptr_t chr, const Fill& f) {
+    const auto b = g_base_max.find(chr);
+    const auto s = g_scaled.find(chr);
+    if (b == g_base_max.end() || b->second <= 0 || s == g_scaled.end()) return;
+    const int m = max_hp(chr), h = hp(chr);
+    const int to = scaled_max(b->second, s->second);
+    if (std::abs(m - to) <= 1 || h <= 0) return;
+    const double share = std::min(1.0, static_cast<double>(f.hp) / f.max);
+    const int lost = std::max(0, f.hp - h);
+    const int want = std::max(1, std::min(to, static_cast<int>(share * to + 0.5) - lost));
+    force_max(chr, s->second, m, to, want);
+    static int lines = 0;
+    if (++lines <= 20) {
+        LOG_INFO("[coop] An enemy this game does not update: its player count changed, its share of health kept here "
+                 "(%d/%d -> %d/%d)", h, m, want, to);
     }
 }
 
@@ -1939,14 +1998,19 @@ void settle_max(uintptr_t chr, int want) {
 // enemy that had been whole (at the next scaling tick, half a second later) filled it again: it came in whole
 // (2026-10-25). Applied before our row, the growth made it 76 %. Once the game has the new max, the health is set to
 // the old share of it, less whatever the enemy lost since the change (a hit, such an effect). True when done; an
-// enemy the game does not update keeps its max, and settle_max scales that one. A guest leaves the health of an enemy
+// enemy the game does not update keeps its max: a player count change gets its share here (share_unupdated), and
+// settle_max scales any other (a first scaling, a Bloody Mary's count). A guest leaves the health of an enemy
 // the host's game reports to the host: the host's own result comes through the game's HP sync (each change of it),
 // and worked out here as well, on top of the host's number, the loss would count twice.
 bool keep_share(uintptr_t chr, const Fill& f) {
     const int h = hp(chr), m = max_hp(chr);
     if (h <= 0 || m <= 0 || f.max <= 0) return true;
     if (session::guest() && rules::host_hp_report(chr) >= 0) return true;
-    if (m == f.max) return now() - f.at > 1.0;
+    if (m == f.max) {
+        if (now() - f.at <= 1.0) return false;
+        if (f.count) share_unupdated(chr, f);
+        return true;
+    }
     int lost = 0;
     if (h != f.hp) {
         const int game = m > f.max ? f.hp + (m - f.max) : std::min(f.hp, m);  // the game's own result, nothing lost
@@ -1965,6 +2029,50 @@ bool dying(uintptr_t chr) {
     return read8(chr + 0x2A7, &f) && (f & 0x20) != 0;
 }
 
+// The game's first update of an enemy whose max HP settle_max raised while our effect on it was not counted yet (given
+// while the game did not update the enemy): in that update the game works the max out without the effect, cuts the
+// health down to it and takes the growth reference (+0x408, PTDE +0x2F4) down with it, and in the next one the effect
+// counts, the max grows back and the growth goes onto the health a second time, on top of settle_max's. In the
+// 2026-12-02 cross-play test a Burg hollow at 42/70 in the host's game, far from the host, went to 59/70 as the host
+// came near, and with the player count change at the same moment to 104/123, where its share was 56. Seen each frame:
+// after an update without the effect, the max, the reference and the health go back to settle_max's, so the next update
+// works out the same max with nothing to add. Done once the effect counts at that max.
+void first_update_tick() {
+    if (g_first_update.empty()) return;
+    each_enemy([&](uintptr_t chr) {
+        const auto it = g_first_update.find(chr);
+        if (it == g_first_update.end()) return;
+        FirstUpdate& w = it->second;
+        const int m = max_hp(chr), h = hp(chr);
+        if (h <= 0 || dying(chr) || m > w.max) {
+            g_first_update.erase(it);
+            return;
+        }
+        if (m == w.max) {
+            w.hp = h;  // not updated yet, or updated with the effect counted (scale_tick then drops it)
+            return;
+        }
+        // Updated without our effect (still on it): what that max cut off the health goes back, and so does the
+        // reference.
+        const auto s = g_scaled.find(chr);
+        if (s == g_scaled.end() || !find_effect(chr, s->second, nullptr)) {
+            g_first_update.erase(it);
+            return;
+        }
+        uint32_t ref = 0;
+        if (read32(chr + 0x408, &ref)) *ptr<int>(chr + 0x408) = static_cast<int>(ref) + (w.max - m);  // PTDE +0x2F4
+        const int cut = w.hp - std::min(w.hp, m);
+        const int back = std::min(w.max, h + cut);
+        *ptr<int>(chr + 0x3EC) = w.max;  // PTDE +0x2D8
+        *ptr<int>(chr + 0x3E8) = back;   // PTDE +0x2D4
+        static int lines = 0;
+        if (++lines <= 20) {
+            LOG_INFO("[coop] An enemy this game updates again was worked out without its scaling once: kept at %d/%d "
+                     "(the game had %d/%d)", back, w.max, h, m);
+        }
+    });
+}
+
 // A living enemy with our row `want` on it whose row is another Bloody Mary count's: pointed at the count in force (see
 // the Bloody Mary above). The game works its max HP out with it from the next frame on.
 int g_followed = 0;  // in this pass
@@ -1976,6 +2084,7 @@ void follow_count(uintptr_t chr, int want) {
     if (!node || !read_ptr(node + 0x38, &row) || our_row(row, &count) != i || count == g_bloody) return;
     *ptr<uintptr_t>(node + 0x38) = reinterpret_cast<uintptr_t>(rows_now()[i]);  // PTDE +0x2C
     if (session::guest()) g_regrow[chr] = Regrow{max_hp(chr), now()};
+    g_first_update.erase(chr);
     ++g_followed;
 }
 
@@ -2022,6 +2131,7 @@ bool retarget(uintptr_t chr, int have, int want) {
 void scale_tick() {
     enemy_hp_tick();
     enemy_stall_tick();
+    first_update_tick();
     // An enemy whose scaling changed gets its share back in the frame the game has its new max (keep_share), not up to
     // half a second later: in between the game's own growth stood on it, and the host's HP report took it to the
     // other games.
@@ -2094,12 +2204,16 @@ void scale_tick() {
         }
         // Applied once is not enough: an effect the game has since taken off the enemy is applied again.
         if (!(want == have && (!want || find_effect(chr, want, nullptr)))) {
+            g_first_update.erase(chr);  // keep_share or settle_max takes it from here
             const int before = max_hp(chr);
             const Fill was{hp(chr), before, now()};
             if (have && want && have != want && retarget(chr, have, want)) {
                 // The game grows (or cuts) its max from the next frame; keep_share then puts its share back.
                 g_scaled[chr] = want;
-                if (!g_fill_hp.count(chr)) g_fill_hp[chr] = was;
+                if (!g_fill_hp.count(chr)) {
+                    g_fill_hp[chr] = was;
+                    g_fill_hp[chr].count = true;
+                }
                 if (session::guest()) g_regrow[chr] = Regrow{before, now()};
                 ++g_retargeted;
             } else {
@@ -2129,6 +2243,11 @@ void scale_tick() {
         }
         regrow_check(chr);
         if (!g_fill_hp.count(chr)) settle_max(chr, g_scaled.count(chr) ? want : 0);
+        const auto first = g_first_update.find(chr);
+        if (first != g_first_update.end() && max_hp(chr) == first->second.max &&
+            counted(find_effect(chr, want, nullptr))) {
+            g_first_update.erase(first);  // the game counts our effect at the max we gave it
+        }
     });
     if (g_followed) {
         static int lines = 0;
@@ -2190,6 +2309,9 @@ void scale_tick() {
     }
     for (auto it = g_regrow.begin(); it != g_regrow.end();) {
         it = seen.count(it->first) ? std::next(it) : g_regrow.erase(it);
+    }
+    for (auto it = g_first_update.begin(); it != g_first_update.end();) {
+        it = seen.count(it->first) ? std::next(it) : g_first_update.erase(it);
     }
 }
 
@@ -3134,6 +3256,7 @@ void tick() {
         g_hands.clear();
         g_spot_watch.clear();
         g_forced_max.clear();
+        g_first_update.clear();
     }
 }
 
@@ -3308,7 +3431,11 @@ void remote_rest() {
 }
 
 bool scale_ready(uintptr_t chr) {
-    if (!enemy_level(chr)) return true;
+    // With no other co-op player for it, a Bloody Mary still scales it (the rows of no extra player, scale_tick). Taken
+    // as ready before that, a reload's hurt list gave its share of the unscaled max and the Mary's growth then came on
+    // top in points: a Burg hollow at 57/123 in the guest's game came back at 25/53 and then 42/70 in the host's
+    // (2026-12-02 cross-play test).
+    if (!g_active || (!g_bloody && !enemy_level(chr))) return true;
     const auto it = g_scaled.find(chr);
     if (it == g_scaled.end() || g_fill_hp.count(chr)) return false;
     const auto b = g_base_max.find(chr);

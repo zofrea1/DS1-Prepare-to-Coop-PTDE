@@ -1539,10 +1539,14 @@ void watch_low_hp(uintptr_t chr, int h, int m, bool was_up) {
         w.action = static_cast<int>(action);
         w.action_at = t;
     }
+    // A death begun: asked (+0x2A7 bit 5, PTDE 0x1FF) or run (bit 7, set by its last step at 0x32FA31, PTDE 0xE78B31;
+    // its drops set bits 6 and 0, 0x32F8DA), as zombie_check reads it. The game clears bit 5 again while the
+    // character's group reads inactive here (0x32CB44, PTDE 0xE8083A), so bit 5 alone took dead enemies lying in their
+    // death animation for ones whose death had not begun (xplay8, xplay10, xplay11: 2A7 C1).
     uint8_t f1ff = 0;
     read8(chr + 0x2A7, &f1ff);
     const bool acting = w.action >= 3000 && w.action < 5000;
-    const bool no_death = h <= 0 && !(f1ff & 0x20);
+    const bool no_death = h <= 0 && !(f1ff & 0xA0);
     if (w.told || t - w.since < 4.0 || !(acting || no_death) || g_low_hp_lines >= 20) return;
     w.told = true;
     ++g_low_hp_lines;
@@ -1557,7 +1561,10 @@ void watch_low_hp(uintptr_t chr, int h, int m, bool was_up) {
     read_ptr(chr + 0x578, &net);
     read32(chr + 0xD8, &team);
     if (ctrl) read8(ctrl + 0x100, &ai);  // PTDE +0xC0
-    // The death state (PTDE [ChrCtrl+0x2C]+0x1C4, 2: a death asked, 0xE80790) is not mapped on Remastered: -1.
+    // The death state: [ChrCtrl+0x48]+0x1E4 (PTDE [+0x2C]+0x1C4), 2 a death asked (0x32CB2A, PTDE 0xE80790), 9 the
+    // other kind (0x32CB10).
+    uintptr_t action_ctrl = 0;
+    if (ctrl && read_ptr(ctrl + 0x48, &action_ctrl) && action_ctrl) read32(action_ctrl + 0x1E4, &death);
     LOG_INFO("[coop] Enemy %llX (entity %d, team %u): its health has read %d/%d for %.0f s but it %s (animation %d, "
              "moved by %s, AI %s, host's report %d, flags 2A4 %08X, rate %d, death state %d, group %s)", chr,
              static_cast<int>(entity), team, h, m, t - w.since, acting ? "still attacks" : "has not begun to die",

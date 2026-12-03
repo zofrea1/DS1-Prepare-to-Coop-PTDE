@@ -1576,10 +1576,14 @@ void watch_low_hp(uint32_t chr, int h, int m, bool was_up) {
         w.action = static_cast<int>(action);
         w.action_at = t;
     }
+    // A death begun: asked (0x1FF bit 5) or run (bit 7, set by its last step 0xE78A40 at 0xE78B31 on every death
+    // path; its drops set bits 6 and 0), as zombie_check reads it. The game clears bit 5 again while the character's
+    // group reads inactive here (0xE80790 at 0xE8083A), so bit 5 alone took dead enemies lying in their death
+    // animation (2200, 2205, then 2250, 2255) for ones whose death had not begun (xplay8, xplay10, xplay11: 1FF C1).
     uint8_t f1ff = 0;
     read8(chr + 0x1FF, &f1ff);
     const bool acting = w.action >= 3000 && w.action < 5000;
-    const bool no_death = h <= 0 && !(f1ff & 0x20);
+    const bool no_death = h <= 0 && !(f1ff & 0xA0);
     if (w.told || t - w.since < 4.0 || !(acting || no_death) || g_low_hp_lines >= 20) return;
     w.told = true;
     ++g_low_hp_lines;

@@ -8178,6 +8178,17 @@ void pump_game_frames() {
     log_session_keys();
 }
 
+// A player's game, in the route at once when a message tells it (pump_game_frames sets the route only once a frame).
+// A PTDE host's first game frames come right behind its Welcome, in the same batch of messages; with the route still
+// holding the host as Remastered (game_of's default while we knock) they were ignored as "not the game they said".
+// Those are the join's own frames (types 23, 51 and 14, sent once): xplay14's two joins to a PTDE host in the
+// Catacombs lost 17 frames there and stalled at step 2.
+void route_game_now(uint64_t id, uint8_t game) {
+    AcquireSRWLockExclusive(&g_route_lock);
+    g_route[id] = game;
+    ReleaseSRWLockExclusive(&g_route_lock);
+}
+
 bool game_frame_peer(uint64_t from, uint8_t* game) {
     AcquireSRWLockShared(&g_route_lock);
     const auto it = g_route.find(from);
@@ -8193,6 +8204,7 @@ void note_fellow_game(uint64_t from, uint8_t game) {
     if (known != g_peer_game.end() && known->second == game) return;
     g_peer_game[from] = game;
     crossplay::peer_game(from, game);
+    if (in_route(from)) route_game_now(from, game);  // a lobby member: in the route with game_of's default
     if (game != kGameRemastered) {
         LOG_INFO("[coop] %s plays Dark Souls: Prepare to Die Edition", steam::persona(from).c_str());
     }
@@ -8395,6 +8407,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             crossplay::set_ptde_host(host_game != kGameRemastered ? from : 0);
             crossplay::peer_game(from, host_game);
             g_peer_game[from] = host_game;
+            route_game_now(from, host_game);  // its game frames that came behind this Welcome (route_game_now)
             if (host_game != kGameRemastered && as(&m) && m.w.status == kOk) {
                 if (!as(&m2) || !m2.game_lobby) {
                     LOG_INFO("[coop] %s hosts in Dark Souls: Prepare to Die Edition but named no game lobby: not joining",

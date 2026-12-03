@@ -1607,15 +1607,22 @@ void watch_low_hp(uint32_t chr, int h, int m, bool was_up) {
     // path; its drops set bits 6 and 0), as zombie_check reads it. The game clears bit 5 again while the character's
     // group reads inactive here (0xE80790 at 0xE8083A), so bit 5 alone took dead enemies lying in their death
     // animation (2200, 2205, then 2250, 2255) for ones whose death had not begun (xplay8, xplay10, xplay11: 1FF C1).
+    // A death runs in the character's update, so one this game does not update (WorldChrMan's rate -1: its map part
+    // not active here, as runs_here reads it) cannot begin it here. The map events' Force Character Death (0xD799E0:
+    // SetHP 0, then the death asked) keeps such enemies dead at every load and rest, and their death stays asked
+    // (death state 2) with no bit left (xplay12: 14 lines at the Remastered host's reload, 1FF 00, rate -1). Such an
+    // enemy is left alone until this game updates it.
     uint8_t f1ff = 0;
     read8(chr + 0x1FF, &f1ff);
     const bool acting = w.action >= 3000 && w.action < 5000;
-    const bool no_death = h <= 0 && !(f1ff & 0xA0);
+    const bool no_death = h <= 0 && !(f1ff & 0xA0) && runs_here(chr);
     if (w.told || t - w.since < 4.0 || !(acting || no_death) || g_low_hp_lines >= 20) return;
     w.told = true;
     ++g_low_hp_lines;
     uint32_t entity = 0, f1fc = 0, rate = 0, current = 0, own = 0, net = 0, team = 0, manip = 0, death = 0xFFFFFFFF;
-    uint8_t ai = 0;
+    uint32_t part = 0;
+    uint8_t ai = 0, part_flags = 0;
+    const bool has_part = read32(chr + 0xC, &part) && part && read8(part + 0x14, &part_flags);  // bit 0: disabled
     read32(chr + 0x208, &entity);
     read32(chr + 0x1FC, &f1fc);
     read32(chr + 0xF4, &rate);
@@ -1626,11 +1633,12 @@ void watch_low_hp(uint32_t chr, int h, int m, bool was_up) {
     if (ctrl) read8(ctrl + 0xC0, &ai);
     if (ctrl && read32(ctrl + 0x2C, &manip) && manip) read32(manip + 0x1C4, &death);  // 2: a death asked (0xE80790)
     LOG_INFO("[coop] Enemy %08X (entity %d, team %u): its health has read %d/%d for %.0f s but it %s (animation %d, "
-             "moved by %s, AI %s, host's report %d, flags 1FC %08X, rate %d, death state %d, group %s)", chr,
-             static_cast<int>(entity), team, h, m, t - w.since, acting ? "still attacks" : "has not begun to die",
+             "moved by %s, AI %s, host's report %d, flags 1FC %08X, rate %d, death state %d, group %s, disabled %s)",
+             chr, static_cast<int>(entity), team, h, m, t - w.since, acting ? "still attacks" : "has not begun to die",
              w.action, !current ? "nothing" : current == own ? "this game" : current == net ? "another game" : "neither",
              (ai & 1) ? "on" : "off", session::guest() ? rules::host_hp_report(chr) : -2, f1fc, static_cast<int>(rate),
-             static_cast<int>(death), group_active(chr) ? "active" : "inactive");
+             static_cast<int>(death), group_active(chr) ? "active" : "inactive",
+             has_part ? ((part_flags & 1) ? "yes" : "no") : "?");
 }
 
 // An enemy at 0 HP that lives on. The 2026-11-15 test: Burg hollows near the guest stood at 0 HP for minutes (one

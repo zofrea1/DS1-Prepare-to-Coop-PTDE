@@ -108,7 +108,7 @@ it is encoded as WMV9 with Windows' own encoder, like the original, then built i
 | Rule | Prepare to Co-op (as in ds1sc) |
 | --- | --- |
 | Guests | Keep their own body (human or hollow), level, items and progress. They pick up items, get their own enemy drops and boss rewards, rest at bonfires, level up and talk to NPCs. A drop the world gives once (an enemy that never comes back, a boss's rewards) reaches every player of the session: a player whose game did not roll it (loading, in a map their game had not loaded, or down when it died) gets their own roll into the inventory a few seconds later, and in a session such an enemy's floor drop goes into the inventory too (see One-time drops). The host's game decides its NPCs' deaths, and a scripted death waits while another player stands at the NPC (Oscar dies once the guest who talked to him walks away, not in the middle of the talk because the host stands in the hall). |
-| Joining | A guest arrives at the host's last bonfire (where the host last rested; 2.9.0: also when the host has not rested since starting the game, where the game stands a player at that bonfire; while the host's last bonfire is still the Undead Asylum's and the host has left the Asylum, beside the host). |
+| Joining | A guest arrives at the host's last bonfire (where the host last rested; 2.9.0: also when the host has not rested since starting the game, where the game stands a player at that bonfire, in any map, the Undead Asylum's included: a guest rides the crow back as the host does). |
 | Deaths | You respawn at your last bonfire in the host's world (the host's, until you rest at one yourself). The session goes on, the host's death included. A death keeps the world as it is: the enemies killed since the last rest stay dead in your reload, as they are for everyone else, host or guest. They come back at a rest, or for everyone after a team wipe. The enemies the others had hurt keep their wounds in your reload too. Every death is announced. After any load (a death, bonfire travel) each player's game builds the other players' characters again, and a player who died is rebuilt for the others as soon as they are back on their feet. |
 | Messages | Joins, departures, deaths and the like appear in the box at the bottom of the screen that the game uses for "Phantom X summoned", and fade by themselves. The game's own summon texts and its "phantom returned home" / "sent home" boxes, which wait for a button, are not shown during a session. |
 | Bosses and areas | Defeating a boss or crossing into another area no longer ends the session. Joining is never locked. Players roam the host's world freely. |
@@ -196,8 +196,9 @@ search asked for twice shares one answer, and one with no answer in 6 s is given
    welcome also names the host's last bonfire's map (`WelcomeMore2.arrival`), and the guest's game places the join's
    load with the game's own bonfire placement (`0xEFAA0C`: the bonfire's spawn point, `0xDE2150`, else the map's
    default point), once, for a load into another player's world in that bonfire's map; the host's spot goes as the
-   join point only if that placement does not take. A host whose last bonfire is still the Undead Asylum's, once it
-   has left the Asylum, sends its spot instead (the Asylum is left only by the crow). A 2.8.0 joiner, which does not
+   join point only if that placement does not take. That holds for the Undead Asylum's bonfire too, which stays the
+   host's last after the revisit's ride back (event 11810150 sets no respawn): a guest takes that ride as the host
+   does (the event is in the list whose multiplayer tests fail, see World events). A 2.8.0 joiner, which does not
    know the placement, gets the host's rest point there when there is one, else the host's spot. The game then loads the guest
    into the host's world ("other world": separate event-flag store, own world saved for the return).
 4. On arrival the game would turn the guest into a white phantom (`0xEA15B0`); the guest keeps their own

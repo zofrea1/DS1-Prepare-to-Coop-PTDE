@@ -2769,7 +2769,6 @@ bool boss_fight_in_world() {
 // through 0xDE2240). Any other summon stands where its sign lay (0xDB4250, the only other writer of the join point).
 constexpr float kNearPoint = 30.0f;
 constexpr float kNearRise = 6.0f;
-constexpr int kAsylumMap = 0x12010000;  // m18_01, the Undead Asylum
 
 bool invader_arrival(game::InvasionPoint* ip, bool blade) {
     const char* who = blade ? "the blade of the Darkmoon" : "the invader";
@@ -2921,25 +2920,22 @@ void host_answer(const Pending& p) {
         const auto& st = rules::state();
         // Where the joiner stands. A co-op guest: at our last bonfire, where we last rested there, else where their
         // game stands a player at that bonfire (kArrivalBonfire, rules::arm_join_bonfire), in whatever map it is (the
-        // README's rule), unless that map is one they could not walk out of to us; else on us, as 2.8.0 did, which can
-        // be inside an object (a guest put on us by Firelink Shrine's lever stood inside it, 2026-12-02 20:54). An
-        // invader or a blade of the Darkmoon: at a black invasion point (invader_arrival), else at that bonfire only
-        // when it is in the map we stand in (they must be able to walk to us), else on us, as 2.8.0 did (the user,
-        // 2026-12-03: never refused for want of a point; little risk for those roles).
+        // README's rule, and where their deaths respawn). That includes the Undead Asylum's bonfire, which can be our
+        // last one while we are out (the revisit's ride back to Firelink, event 11810150, keeps it; the first ride,
+        // 11810000, makes Firelink's 1022960 the last): a guest rides the crow back as we do (a session lets the ride
+        // play in every game: rules.cpp, kEventsNoMultiplay). With no bonfire, or for a 2.8.0 joiner where we have not
+        // rested, on us, as 2.8.0 did, which can be inside an object (a guest put on us by Firelink Shrine's lever
+        // stood inside it, 2026-12-02 20:54). An invader or a blade of the Darkmoon: at a black invasion point
+        // (invader_arrival), else at that bonfire only when it is in the map we stand in (they must be able to walk to
+        // us), else on us, as 2.8.0 did (the user, 2026-12-03: never refused for want of a point; little risk for those
+        // roles).
         // A 2.8.0 joiner (p.arrival false) stands on the welcome's point whatever `arrival` says: for one, that point
         // is always in the welcome's map.
         const int bonfire = game::last_bonfire();
         const int bonfire_map = bonfire >= 0 ? game::bonfire_map(bonfire) : -1;
         const int our_map = static_cast<int>(static_cast<uint32_t>(game::map_id()) & 0xFFFF0000u);
         const bool spirit = p.invade || p.protector;
-        // The Undead Asylum is not left on foot, only by the crow's cutscene warp. Its bonfire can be our last one
-        // while we are out: the revisit's ride back to Firelink (event 11810150) keeps it (the first ride, 11810000,
-        // makes Firelink's 1022960 the last). A guest rides back as we do (a session lets the ride play in every
-        // game: rules.cpp, kEventsNoMultiplay), and does after a death there, where their respawn stays until they
-        // rest; a join is not sent on that detour, so the guest arrives on us. Every other bonfire's map has a way
-        // out on foot.
-        const bool walk_out = bonfire_map != kAsylumMap || bonfire_map == our_map;
-        const bool use_bonfire = bonfire_map != -1 && (spirit ? bonfire_map == our_map : walk_out);
+        const bool use_bonfire = bonfire_map != -1 && (!spirit || bonfire_map == our_map);
         const bool rested = use_bonfire && g_rest.valid && g_rest.bonfire == bonfire;
         const char* who = p.protector ? "The blade of the Darkmoon" : "The invader";
         game::Vec3 pos{};
@@ -2973,9 +2969,6 @@ void host_answer(const Pending& p) {
                      : bonfire_map != our_map ? "no invasion point near us, and our last bonfire is in another map"
                                               : "no invasion point near us, and their Prepare to Co-op (2.8.0 or "
                                                 "older) cannot be stood at our bonfire, where we have not rested");
-        } else if (bonfire_map != -1 && !walk_out) {
-            LOG_INFO("[coop] Our last bonfire %d is in the Undead Asylum, which a guest cannot walk out of: the guest "
-                     "arrives on us, in map %08X", bonfire, static_cast<uint32_t>(map));
         }
         w.map = map;
         w.pos[0] = pos.x;

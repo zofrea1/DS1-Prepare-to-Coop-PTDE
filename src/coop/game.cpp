@@ -546,5 +546,7 @@ void set_souls(int value) { put<int>(player_game_data(), 0x8C, value < 0 ? 0 : v
 int humanity() { return field<int>(player_game_data(), 0x7C, 0); }  // talk function 29(10) reads the same
 void set_humanity(int value) { put<int>(player_game_data(), 0x7C, value < 0 ? 0 : value); }
 int death_count() { return field<int>(game_data_man(), 0x5C, 0); }
+// GameDataMan+0x3C: its getter 0xD69DC0; 0xEA4490 picks the NG+ scale by it from a table of 7 (0 .. 6, then capped).
+int ng_cycle() { return field<int>(game_data_man(), 0x3C, 0); }
 
 }  // namespace coop::game

@@ -42,6 +42,8 @@ constexpr uintptr_t kPgdSouls = 0x94;       // PTDE 0x8C (likely: the +8 shift)
 constexpr uintptr_t kPgdRing1 = 0x288;      // PTDE 0x280 (likely: the +8 shift)
 constexpr uintptr_t kPgdRing2 = 0x28C;      // PTDE 0x284
 constexpr uintptr_t kGdmDeaths = 0x98;      // PTDE 0x5C (AddDeathCount: 0x4B01F0 -> 0x7589D0; PTDE 0xD5DE20)
+constexpr uintptr_t kGdmClearCount = 0x78;  // PTDE 0x3C (the NG cycle: getter 0x7F7B50; the NG+ scale 0x2E0330,
+                                            // PTDE 0xEA4490, from a table of 7, then capped)
 
 // Characters.
 constexpr uintptr_t kWcmPlayer = 0x68;       // PTDE 0x3C
@@ -507,5 +509,6 @@ void set_souls(int value) { put<int>(player_game_data(), kPgdSouls, value < 0 ? 
 int humanity() { return field<int>(player_game_data(), kPgdHumanity, 0); }
 void set_humanity(int value) { put<int>(player_game_data(), kPgdHumanity, value < 0 ? 0 : value); }
 int death_count() { return field<int>(game_data_man(), kGdmDeaths, 0); }
+int ng_cycle() { return field<int>(game_data_man(), kGdmClearCount, 0); }
 
 }  // namespace coop::game

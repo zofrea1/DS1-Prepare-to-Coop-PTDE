@@ -214,6 +214,31 @@ status kVersion), and both are told ("Can't join: the host has ..."; "A player w
 player finds every host by `ptdesc_ver` = 8, knocks, and says only "Failed to connect"; its host is told (an invader
 as "An evil spirit with Prepare to Co-op 1.0.0 can't invade", once a minute per player at most).
 
+Two more refusals keep the editions apart (2.9.0, `host_answer`, both games); the host turns away whichever player
+comes second and is shown who and why (once a minute per player), and its "Answered" log line says it:
+
+- **Status 7, `kEditionMix`.** A Prepare to Die Edition game of 2.8.0 or older cannot play beside a Remastered one:
+  nothing of the Remastered game reaches it (game frames travel only as `kGameFrame`, which it ignores), so the two
+  would share the world without seeing each other's characters, and the enemies the other game moves would stand
+  still. A Remastered search never lists a 2.8.0 host (no `ptdesc_xproto`), and a 2.8.0 host refuses a Remastered
+  knock by protocol (10 against 9: "Can't join: the host has Prepare to Co-op 2.9.0"). A 2.9.0 Prepare to Die
+  Edition host takes both, one kind at a time; a 2.8.0 game is known by its hello (`HelloMore.arrival` 0, which every
+  later hello sets; `g_pre_cross`). While a Remastered player is in its world, an older co-op guest gets `kVersion`
+  (its own "Can't join: the host has Prepare to Co-op 2.9.0 ... Please update to join this host") and an older
+  invader or blade `kRefused`, which sends it to another world. While a 2.8.0 player is in it, a Remastered joiner
+  gets `kEditionMix` ("A player in that world needs Prepare to Co-op 2.9.0 to play with your edition"); an invader or
+  a blade tries another world. A Remastered host takes only protocol 10 games, so it never holds a 2.8.0 game and
+  never sends status 7.
+- **Status 8, `kCrossPlayOff`.** `CrossPlay = false` keeps a player apart from the other edition whoever hosts,
+  fellow guests included. A 2.9.0 hello says the joiner's setting (`HelloMore2.cross_off`; with `CrossPlay` on, a
+  Prepare to Die Edition guest's hello to a Prepare to Die Edition host is the same bytes as before, and a 2.8.0 host
+  reads the `HelloMore` part of a longer one as before). The host, of either edition, turns away a CrossPlay-off
+  joiner while a player of the other edition is in the world, and a joiner of the other edition while a CrossPlay-off
+  player is in it. Every joiner that can get this status knows cross-play, and its own setting tells it which case
+  it was: off, "A Remastered player is in that world, and your CrossPlay is off" (or "A Prepare to Die Edition player
+  ..."); on, "A player in that world has CrossPlay off, so they can't play with your edition". Invaders and blades
+  try another world, and the joiner's notice comes after the next world has been tried.
+
 The Steam lobby has room for 16 members, while a session keeps `MaxPlayers` players (8 by default since 1.4.0; the
 game's own 4 before; the host and the others, guests and invaders together), which the host enforces when it answers. Players of other games that use Spacewar, or
 knocks that never get through, can sit in a lobby but cannot fill it. Steam lobbies cannot remove a member.
@@ -1602,8 +1627,11 @@ Prepare to Die Edition and Remastered players of 2.9.0 join each other's session
   mixed sessions: the arena's events run in each game by itself, as above, and its matches need FromSoftware's
   servers in any case.
 - **`CrossPlay = false`.** A Prepare to Die Edition host publishes no `ptdesc_xproto` and answers a protocol 10 hello
-  that its version is not taken; its guests never join a Remastered lobby. A Remastered game's searches skip Prepare
-  to Die Edition lobbies, and Prepare to Die Edition joiners are refused.
+  that its version is not taken, and its searches leave Remastered worlds out. A Remastered game's searches skip
+  Prepare to Die Edition lobbies, and Prepare to Die Edition joiners are refused. In another player's world, the host
+  keeps a CrossPlay-off player and the other edition apart, fellow guests included (status 8, `kCrossPlayOff`, under
+  Finding and joining). A 2.8.0 Prepare to Die Edition game and a Remastered game never share a world either (status 7,
+  `kEditionMix`).
 
 ## Differences from the Remastered mod
 

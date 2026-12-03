@@ -295,6 +295,7 @@ struct Pending {
     int max_players = 4;          // what the joiner's game can hold (HelloMore)
     bool protector = false;       // 2.8.0: a blade of the Darkmoon (HelloMore.protector)
     bool forest = false;          // 2.8.0: a Forest Hunter's summon (HelloMore.forest)
+    bool arrival = false;         // after 2.8.0: can be stood at our bonfire (HelloMore.arrival, kArrivalBonfire)
 };
 
 struct RestPoint {
@@ -2759,21 +2760,28 @@ bool boss_fight_in_world() {
 // region we stand in (the collision's PlayRegionID, PlayerIns+0x284; one point per play region in the maps'
 // MSBs). Where our play region has none (connecting stretches the multiplayer walls used to close, Firelink
 // Shrine, the Undead Asylum), the nearest point of our own map within kNearPoint across and kNearRise up or down;
-// with none in reach, on the host (false). Until 1.3.0 that was any point within 50 m in a straight line: from
-// Firelink, the New Londo Ruins' points below it, and the invader stood behind a lift the host had not used yet.
+// with none in reach, false: host_answer then uses our last bonfire. Until 1.3.0 that was any point within 50 m in a
+// straight line: from Firelink, the New Londo Ruins' points below it, and the invader stood behind a lift the host had
+// not used yet.
+// A blade of the Darkmoon arrives so too; up to 2.8.0 it stood on the host, wherever the host stood. The game keeps
+// the local player's own black invasion point in GameMan+0x24 (0xD6BB50: area/block * 10000 + 4000 + region, set on
+// every load); the one join it makes from no sign, type -11 (a dark spirit by 0xEA15B0), is stood there (0xEA1F40,
+// through 0xDE2240). Any other summon stands where its sign lay (0xDB4250, the only other writer of the join point).
 constexpr float kNearPoint = 30.0f;
 constexpr float kNearRise = 6.0f;
 
-bool invader_arrival(game::InvasionPoint* ip) {
+bool invader_arrival(game::InvasionPoint* ip, bool blade) {
+    const char* who = blade ? "the blade of the Darkmoon" : "the invader";
     game::Vec3 me{};
     const int region = game::play_region();
     const int map = game::map_id();
     if (!game::position(&me, nullptr) || !game::invasion_point(region, me, map, kNearPoint, kNearRise, ip)) {
-        LOG_INFO("[coop] No invasion point for play region %d, nor one of map %08X within %.0f m (%.0f m up or down): "
-                 "the invader arrives on the host", region, map, kNearPoint, kNearRise);
+        LOG_INFO("[coop] No invasion point for play region %d, nor one of map %08X within %.0f m (%.0f m up or down), "
+                 "for %s", region, map, kNearPoint, kNearRise, who);
         return false;
     }
-    LOG_INFO("[coop] The invader arrives at invasion point %d (%s, %.0f m away, map %08X)", ip->id,
+    LOG_INFO("[coop] %s arrives at invasion point %d (%s, %.0f m away, map %08X)",
+             blade ? "The blade of the Darkmoon" : "The invader", ip->id,
              ip->exact ? "our play region's" : "the nearest", std::sqrt(ip->dist), ip->map);
     return true;
 }
@@ -2907,49 +2915,62 @@ void host_answer(const Pending& p) {
         w.status = kBusy;
         busy = "no game lobby for a Remastered joiner: " + no_lobby;
     }
+    uint8_t arrival = kArrivalPoint;
     if (w.status == kOk) {
         const auto& st = rules::state();
-        // Guests arrive at the host's last bonfire (where the host last rested; their game stands them where it
-        // stands a player at that bonfire, rules::arm_join_bonfire); invaders at a black invasion point
-        // (invader_arrival), else on the host.
+        // Where the joiner stands. A co-op guest: at our last bonfire, where we last rested there, else where their
+        // game stands a player at that bonfire (kArrivalBonfire, rules::arm_join_bonfire). An invader or a blade of
+        // the Darkmoon: at a black invasion point (invader_arrival), else at that bonfire too. Never on our own spot,
+        // which can be inside an object (a guest put on us by Firelink Shrine's lever stood inside it, 2026-12-02
+        // 20:54), but for a co-op guest when we have no bonfire, or of 2.8.0 when we have not rested at it: as 2.8.0
+        // did.
+        // A 2.8.0 joiner (p.arrival false) stands on the welcome's point whatever `arrival` says: for one, that point
+        // is always in the welcome's map.
         const int bonfire = game::last_bonfire();
         const int bonfire_map = bonfire >= 0 ? game::bonfire_map(bonfire) : -1;
+        const bool rested = g_rest.valid && g_rest.bonfire == bonfire;
+        const bool spirit = p.invade || p.protector;
+        const char* who = p.protector ? "The blade of the Darkmoon" : "The invader";
+        game::Vec3 pos{};
+        float angle = 0;
+        game::position(&pos, &angle);
+        int map = game::map_id();
         game::InvasionPoint ip;
-        if (!p.invade && !p.protector && g_rest.valid && g_rest.bonfire == bonfire) {
-            w.map = g_rest.map;
-            w.pos[0] = g_rest.pos.x;
-            w.pos[1] = g_rest.pos.y;
-            w.pos[2] = g_rest.pos.z;
-            w.angle = g_rest.angle;
-        } else if (!p.invade && !p.protector && bonfire_map != -1) {
-            // No rest at that bonfire since our game started (the rest point is not saved): that bonfire's map all
-            // the same. Up to 2.8.0 this was our own spot, wherever we stood: a guest put on us by Firelink Shrine's
-            // lever stood inside the lever (2026-12-02 20:54). Our position goes with it as the join point, which
-            // the guest's game uses only if that placement does not take.
-            game::Vec3 pos{};
-            float angle = 0;
-            game::position(&pos, &angle);
-            w.map = bonfire_map;
-            w.pos[0] = pos.x;
-            w.pos[1] = pos.y;
-            w.pos[2] = pos.z;
-            w.angle = angle;
-        } else if (p.invade && invader_arrival(&ip)) {
-            w.map = ip.map;
-            w.pos[0] = ip.pos.x;
-            w.pos[1] = ip.pos.y;
-            w.pos[2] = ip.pos.z;
-            w.angle = ip.angle;
-        } else {
-            game::Vec3 pos{};
-            float angle = 0;
-            game::position(&pos, &angle);
-            w.map = game::map_id();
-            w.pos[0] = pos.x;
-            w.pos[1] = pos.y;
-            w.pos[2] = pos.z;
-            w.angle = angle;
+        if (spirit && invader_arrival(&ip, p.protector)) {
+            map = ip.map;
+            pos = ip.pos;
+            angle = ip.angle;
+        } else if (rested) {
+            // Where the game stood us at our last rest: that bonfire's point, for a joiner of any version.
+            arrival = kArrivalBonfire;
+            map = g_rest.map;
+            pos = g_rest.pos;
+            angle = g_rest.angle;
+            if (spirit) LOG_INFO("[coop] %s arrives at our last bonfire %d, where we rested", who, bonfire);
+        } else if (bonfire_map != -1 && p.arrival) {
+            // No rest at that bonfire since our game started (the rest point is not saved): their game stands them
+            // there. Our position goes with it as the join point, used only if that placement does not take.
+            arrival = kArrivalBonfire;
+            map = bonfire_map;
+            if (spirit) {
+                LOG_INFO("[coop] %s arrives where the game stands a player at our last bonfire %d (map %08X)", who,
+                         bonfire, static_cast<uint32_t>(bonfire_map));
+            }
+        } else if (spirit) {
+            // Nowhere of the game's to stand them: no bonfire (a character that never rested), or a 2.8.0 joiner,
+            // who would stand on our spot. They ask again (kBusy), then go on to another world.
+            w.status = kBusy;
+            busy = std::string("no invasion point near us for ") +
+                   (p.protector ? "a blade of the Darkmoon" : "an invader") +
+                   (bonfire_map == -1 ? ", and no bonfire"
+                                      : ", and their Prepare to Co-op (2.8.0 or older) cannot be stood at our bonfire, "
+                                        "where we have not rested");
         }
+        w.map = map;
+        w.pos[0] = pos.x;
+        w.pos[1] = pos.y;
+        w.pos[2] = pos.z;
+        w.angle = angle;
         w.bonfire = bonfire;
         w.world_rules = static_cast<uint8_t>(st.world_rules);
         w.infection = st.infection ? 1 : 0;
@@ -2957,8 +2978,10 @@ void host_answer(const Pending& p) {
         // The host, the admitted guests, and a joining guest (admitted just below).
         const int joining = !p.invade && !admitted(p.from) ? 1 : 0;
         w.coop_players = static_cast<uint8_t>(1 + coop_guest_count() + joining);
-        w.invitation_size = static_cast<uint32_t>(inv.size());
-        std::memcpy(w.invitation, inv.data(), inv.size());
+        if (w.status == kOk) {
+            w.invitation_size = static_cast<uint32_t>(inv.size());
+            std::memcpy(w.invitation, inv.data(), inv.size());
+        }
     }
     set_admitted(p.from, w.status == kOk);
     if (w.status == kOk && holder) {
@@ -2966,19 +2989,17 @@ void host_answer(const Pending& p) {
         group_coming(p.from);
         prune_group_holds();
     }
-    WelcomeMore more{};
+    // WelcomeMore2 for every joiner (after 2.8.0, for `arrival`; before, for a Remastered joiner only): a 2.8.0 joiner
+    // reads the WelcomeMore part.
+    WelcomeMore2 more2{};
+    WelcomeMore& more = more2.more;
     more.w = w;
     more.wait_s = wait;
-    if (remastered) {
-        WelcomeMore2 more2{};
-        more2.more = more;
-        more2.game = kGamePtde;
-        more2.join_type = p.invade ? -2 : -1;
-        more2.game_lobby = game_lobby;
-        send_to(p.from, more2);
-    } else {
-        send_to(p.from, more);
-    }
+    more2.game = kGamePtde;
+    more2.arrival = arrival;
+    more2.join_type = p.invade ? -2 : -1;
+    more2.game_lobby = game_lobby;
+    send_to(p.from, more2);
     // The world's state and its map flags go with the welcome, so the guest's game runs our world's events on them
     // from its first frame here (and again on arrival, for what changed during the load). Until 1.4.0 the map flags
     // came on arrival only, and a guest's game ran our world's events through the load on its copy of our maps as
@@ -3764,6 +3785,7 @@ void guest_send_hello() {
     h.invade = g_invade ? 1 : 0;
     more.protector = g_protect ? 1 : 0;
     more.forest = g_forest ? 1 : 0;
+    more.arrival = 1;
     h.soul_level = game::soul_level();
     strncpy_s(h.name, utf8(own_name()).c_str(), _TRUNCATE);
     strncpy_s(h.version, g_version.c_str(), _TRUNCATE);
@@ -4328,7 +4350,8 @@ void apply_host_rules(int world_rules, bool infection, bool taunt) {
     g_seen_infection = infection ? 1 : 0;
 }
 
-void guest_on_welcome(const Welcome& w, uint32_t wait_s) {
+// `arrival`: WelcomeMore2.arrival (kArrivalPoint from a host that sends none).
+void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
     if (g_step != Step::Hello) return;
     if (w.status == kBusy && g_hello_tries < knock_limit(true)) {
         g_last_busy = true;
@@ -4402,8 +4425,11 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s) {
     int join_map = w.map;
     float join_angle = w.angle;
     // A co-op guest stands where the game stands a player at the host's last bonfire when that is the join's map
-    // (rules::arm_join_bonfire), not on the welcome's point. A blade of the Darkmoon and an invader keep theirs.
-    int join_bonfire = !g_invade && !g_protect && w.bonfire >= 0 &&
+    // (rules::arm_join_bonfire), not on the welcome's point. A blade of the Darkmoon and an invader keep theirs, a
+    // black invasion point, unless the host had none near it and said kArrivalBonfire: then they stand at that
+    // bonfire too.
+    const bool at_bonfire = (!g_invade && !g_protect) || arrival == kArrivalBonfire;
+    int join_bonfire = at_bonfire && w.bonfire >= 0 &&
                                static_cast<uint32_t>(game::bonfire_map(w.bonfire)) ==
                                    (static_cast<uint32_t>(w.map) & 0xFFFF0000u)
                            ? w.bonfire
@@ -7556,6 +7582,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 if (more.max_players >= 4) pending.max_players = more.max_players;
                 pending.protector = more.protector != 0 && !pending.invade;
                 pending.forest = more.forest == 1 && pending.invade;
+                pending.arrival = more.arrival == 1;
             }
             p->protector = pending.protector;
             p->forest = pending.forest;
@@ -7571,6 +7598,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             // invitation is Remastered's), crossplay answers for the lobby, and the host's frames come as kGameFrame.
             WelcomeMore2 m2{};
             const uint8_t host_game = as(&m2) ? m2.game : static_cast<uint8_t>(kGamePtde);
+            const uint8_t arrival = as(&m2) ? m2.arrival : kArrivalPoint;
             g_peer_game[from] = host_game;
             if (host_game == kGameRemastered && as(&m) && m.w.status == kOk) {
                 const uint64_t lobby = crossplay::synthetic_lobby(from);
@@ -7589,7 +7617,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                              why);
                     m.w.status = kVersion;
                     m.w.invitation_size = 0;
-                    guest_on_welcome(m.w, 0);
+                    guest_on_welcome(m.w, 0, kArrivalPoint);
                     break;
                 }
                 LOG_INFO("[coop] %s hosts in Dark Souls Remastered: joining through synthetic lobby %016llx",
@@ -7597,14 +7625,14 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 sync_cross_play_peers();  // the host is a Remastered member before our game's join makes its record
                 std::memcpy(m.w.invitation, inv.data(), inv.size());
                 m.w.invitation_size = static_cast<uint32_t>(inv.size());
-                guest_on_welcome(m.w, m.wait_s);
+                guest_on_welcome(m.w, m.wait_s, arrival);
                 if (g_step != Step::Joining) crossplay::enter_remastered_session(0, 0, {});
                 break;
             }
             if (as(&m)) {
-                guest_on_welcome(m.w, m.wait_s);
+                guest_on_welcome(m.w, m.wait_s, arrival);
             } else if (as(&m.w)) {
-                guest_on_welcome(m.w, 0);  // a host of 1.2.0 or older
+                guest_on_welcome(m.w, 0, kArrivalPoint);  // a host of 1.2.0 or older
             }
             break;
         }

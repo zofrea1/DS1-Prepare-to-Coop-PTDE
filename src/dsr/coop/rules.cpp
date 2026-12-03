@@ -890,6 +890,10 @@ namespace {
 // spot, wherever that was. A PTDE guest put on a host standing by Firelink Shrine's lever stood inside the lever
 // (2026-12-02 20:54). A co-op guest is now stood where the game stands a player at the host's last bonfire, by the
 // game's own bonfire placement (0x25155F, PTDE 0xEFAA0C: the bonfire's spawn point, else the map's default point).
+// So is an invader or a blade of the Darkmoon whose host had no black invasion point near it (session.cpp,
+// kArrivalBonfire). The bonfire goes in as the one-time point that placement reads before the last bonfire
+// (kGmBonfirePoint, put back to -1 as it is read): an invader's own last bonfire stays theirs (a co-op guest's is the
+// host's already, guest_on_welcome).
 int place_join_at_bonfire(uintptr_t step) {
     if (g_join_bonfire < 0) return kPlaceAsGame;
     const int bonfire = g_join_bonfire;
@@ -903,8 +907,7 @@ int place_join_at_bonfire(uintptr_t step) {
                  "would be", map, own ? "our own" : "another's", bonfire);
         return kPlaceAsGame;
     }
-    *ptr<int>(gm + game::kGmLastBonfire) = bonfire;
-    *ptr<int>(gm + kGmBonfirePoint) = -1;
+    *ptr<int>(gm + kGmBonfirePoint) = bonfire;
     *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
     *ptr<uint8_t>(gm + kGmSignWarp) = 0;
     LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "

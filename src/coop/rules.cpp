@@ -792,7 +792,11 @@ int place_at_destination(uint32_t step) {
 // bonfire since its game started, the host's own spot, wherever that was. A guest put on a host standing by Firelink
 // Shrine's lever stood inside the lever (2026-12-02 20:54, "floor none" from the start). A co-op guest is now stood
 // where the game stands a player at the host's last bonfire, by the game's own bonfire placement (0xEFAA0C: the
-// bonfire's spawn point, 0xDE2150, else the map's default point), as Crystal Eye Orb's text says.
+// bonfire's spawn point, 0xDE2150, else the map's default point), as Crystal Eye Orb's text says. So is an invader or
+// a blade of the Darkmoon whose host had no black invasion point near it (session.cpp, kArrivalBonfire).
+// The bonfire goes in as the one-time point that placement reads before the last bonfire (GameMan+0xB08, put back to
+// -1 as it is read): an invader's own last bonfire stays theirs (a co-op guest's is the host's already,
+// guest_on_welcome).
 int g_join_bonfire = -1;  // armed for the join's load (-1 none)
 int place_join_at_bonfire(uint32_t step) {
     if (g_join_bonfire < 0) return kPlaceAsGame;
@@ -807,8 +811,7 @@ int place_join_at_bonfire(uint32_t step) {
                  "would be", map, own ? "our own" : "another's", bonfire);
         return kPlaceAsGame;
     }
-    *ptr<int>(gm + game::kGmLastBonfire) = bonfire;
-    *ptr<int>(gm + 0xB08) = -1;
+    *ptr<int>(gm + 0xB08) = bonfire;
     *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
     *ptr<uint8_t>(gm + 0xB00) = 0;
     LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "

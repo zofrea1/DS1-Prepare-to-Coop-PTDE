@@ -24,7 +24,8 @@ works.
 
 ## Included works under other terms
 
-- **DS1 FPS Unlock** (the `fps-unlock` submodule, built into the same `xinput1_3.dll`): MIT License,
+- **DS1 FPS Unlock** (the `fps-unlock` submodule, built into the same `xinput1_3.dll`, and for Remastered the
+  same `dinput8.dll`): MIT License,
   Copyright (c) 2026 zofrea1. See `fps-unlock/LICENSE` (in a release, `FPS-Unlock-LICENSE.txt`). Its files
   remain available under the MIT License on their own.
 - **DXVK** 3.1.1 (`dxvk_d3d9.dll` in a release, unmodified): zlib/libpng License, Copyright (c) 2017 Philip
@@ -33,14 +34,16 @@ works.
 - **dearxan** 0.5.8 (the Remastered build's `dinput8.dll` links its release library, `dearxan.lib`, fetched and
   SHA-256 checked by `tools/fetch_dearxan.ps1`; its header is `third_party/dearxan/include/dearxan.h`): MIT
   License or Apache License 2.0, at your option, Copyright (c) 2025 William Tremblay (tremwil). See
-  `third_party/dearxan/LICENSE-MIT` and `third_party/dearxan/LICENSE-APACHE`.
+  `third_party/dearxan/LICENSE-MIT` and `third_party/dearxan/LICENSE-APACHE` (in a release,
+  `dearxan-LICENSE-MIT.txt` and `dearxan-LICENSE-APACHE.txt`).
 - **SafetyHook** 0.7.0 (`third_party/safetyhook`, the amalgamated `safetyhook.hpp`/`safetyhook.cpp` of commit
   19223663, unmodified; built into the Remastered build's `dinput8.dll`): Boost Software License 1.0 (the license
-  file names no copyright holder; the project is cursey's). See `third_party/safetyhook/LICENSE`.
+  file names no copyright holder; the project is cursey's). See `third_party/safetyhook/LICENSE` (in a release,
+  `SafetyHook-LICENSE.txt`).
 - **Zydis** 4.1.0 with **Zycore** (`third_party/zydis`, the official amalgamated `Zydis.c`/`Zydis.h` of commit
   569320ad, unmodified; built into the Remastered build's `dinput8.dll`): MIT License, Copyright (c) 2014-2024
   Florian Bernd, Joel Höner (Zycore: 2018-2024). See `third_party/zydis/LICENSE` and
-  `third_party/zydis/LICENSE-zycore`.
+  `third_party/zydis/LICENSE-zycore` (in a release, `Zydis-LICENSE.txt` and `Zycore-LICENSE.txt`).
 - **Title logo and movie** (`assets/PrepareToCoop-Title.png`, `assets/PrepareToCoop-Title.wmv`, and
   `src/title_art.inc` made from the logo):
   derived from Dark Souls: Prepare to Die Edition's own title screen, © Bandai Namco Entertainment Inc. and
@@ -53,6 +56,11 @@ works.
 - **Vigil Soapstone icon** (`assets/VigilSoapstone.png`, and its part of `src/coop/icon_art.inc`): the game's own
   White Sign Soapstone icon, recoloured and with feathers added, © Bandai Namco Entertainment Inc. and FromSoftware,
   Inc. Not covered by the GNU GPL or the MIT License; included only so the mod can show the item in the game.
+- **Remastered's title logo, YOUR TEAM DIED lettering and item icons** (`src/dsr/title_logo.inc`, with the title movie's
+  edition line, `src/dsr/coop/team_died_art.inc`, `assets/DeathKnell-2x.png`,
+  `assets/VigilSoapstone-2x.png` and `src/dsr/coop/icon_art.inc`): made in the same way from Dark Souls:
+  Remastered's own title logo, letters and icons, © Bandai Namco Entertainment Inc. and FromSoftware, Inc. Not
+  covered by the GNU GPL or the MIT License; included only so the mod can show them in the game.
 
 Dark Souls is a trademark of Bandai Namco Entertainment Inc. This mod is not affiliated with or endorsed by
 Bandai Namco Entertainment or FromSoftware.

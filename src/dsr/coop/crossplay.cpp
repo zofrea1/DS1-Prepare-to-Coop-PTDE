@@ -632,6 +632,26 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
         if (d.size() % 12) return drop(why, "type 33 size");
         if (handles_u32(f, 0, 12, true, why) == Verdict::Drop) return Verdict::Drop;
         break;
+    // Three more types with enemy net handles (2026-12-02; same layout in both games, checked in both builders):
+    // 19, a guest's damage to a character, guest -> host, 0xC: {u32 net handle (PTDE chr+0x78, Remastered chr+0xDC),
+    // s16 damage, s16, s16, u16 0} (PTDE sender 0xD31B80 from the hit handler 0xE80140, Remastered 0x140508170;
+    // receiver PTDE 0xE413B0 SetHPs the character the handle names, no ownership test). 39, an enemy's position and
+    // states to one member, 0x14: {packed position, its two-word state record, u16 net handle at +0x10} (PTDE
+    // 0xE57390, Remastered 0x140351F27 -> buffer 0x141C77580). 50, a character's display groups, 0x24: {u32 net
+    // handle, 0x20 bytes of chr+0x264 / Remastered chr+0x334} (ChrIns vt+0x50, PTDE 0xE83BC0, Remastered 0x140320590,
+    // EnemyIns's update calls it). Unmapped, in a remapped map they named another enemy or none.
+    case 19:
+        if (d.size() != 0xC) return drop(why, "type 19 size");
+        if (handles_u32(f, 0, 0xC, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 39:
+        if (d.size() != 0x14) return drop(why, "type 39 size");
+        if (handle_u16(f, 0x10, true, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 50:
+        if (d.size() != 0x24) return drop(why, "type 50 size");
+        if (handles_u32(f, 0, 0x24, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
     case 11:
         if (handle_u16(f, 2, true, true, why) == Verdict::Drop) return Verdict::Drop;
         break;
@@ -774,6 +794,18 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
     case 33:
         if (d.size() % 12) return drop(why, "type 33 size");
         if (handles_u32(f, 0, 12, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 19:
+        if (d.size() != 0xC) return drop(why, "type 19 size");
+        if (handles_u32(f, 0, 0xC, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 39:
+        if (d.size() != 0x14) return drop(why, "type 39 size");
+        if (handle_u16(f, 0x10, false, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 50:
+        if (d.size() != 0x24) return drop(why, "type 50 size");
+        if (handles_u32(f, 0, 0x24, false, why) == Verdict::Drop) return Verdict::Drop;
         break;
     case 11:
         if (handle_u16(f, 2, false, true, why) == Verdict::Drop) return Verdict::Drop;

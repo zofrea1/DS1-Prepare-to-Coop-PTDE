@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The facts about the dearxan release whose notices third_party/dearxan/THIRD-PARTY.txt holds. Update them at a
+# dearxan bump (README.md in this folder), then rerun the steps there.
+
+[dearxan]
+version = "0.5.8"
+tag = "v0.5.8"
+commit = "53297a372caf4e27d6e0ee8db8589e03a051fa89"
+copyright = "Copyright (c) 2025 William Tremblay"
+# As dearxan's release workflow builds lib/dearxan.lib (cargo build --release -F ffi), with the default features.
+features = ["ffi"]
+target = "x86_64-pc-windows-msvc"
+
+# The compiler that built lib/dearxan.lib: lib_crates.py prints its commit (the /rustc/<commit>/ paths in the library),
+# and rust-lang/rust/<commit>/src/version its version.
+[rust]
+version = "1.99.1"
+commit = "58cf8f9c35b355199727627d07ae34a4e2846d67"
+# library/Cargo.lock at that commit: compiler_builtins' version, and the crates.io crates std uses on this target
+# (std's Cargo.toml; lib_crates.py shows them as /rust/deps/<crate>-<version> paths).
+compiler_builtins = "0.1.160"
+std_crates = ["cfg-if 1.0.4", "hashbrown 0.17.1", "rustc-demangle 0.1.28"]
+
+# Crates whose published package has no licence file: where their notice comes from.
+[override."fxhash 0.2.1"]
+# Its source (lib.rs) carries this copyright under MIT OR Apache-2.0; the MIT text is Rust's LICENSE-MIT.
+mit_copyright = "Copyright 2015 The Rust Project Developers"
+
+[override."iced-x86 1.22.0"]
+# The iced repository's licence at the crate's release tag (fetch_raw.py).
+raw = "icedland/iced/v1.22.0/LICENSE.txt"

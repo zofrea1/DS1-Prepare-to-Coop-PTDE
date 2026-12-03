@@ -2121,8 +2121,27 @@ bool host_loading() {
     return false;
 }
 
+// A guest: why the host's reports cannot be held against our enemies' growth now (null: they can). While the host's
+// game loads, and after it until its character is in our world again, its enemies are not settled and what we have of
+// its reports may be from before the load: xplay13 (2026-12-02, R<->R) cut whole enemies to the host's numbers of
+// before its death reload 1.2 s and 0.9 s before its character came back (272/272 -> 238, 306/306 -> 267), after
+// host_loading() had gone false. Its character is also missing while it plays in another map, where it does not run
+// our enemies.
+const char* host_unsettled() {
+    const uint64_t host = session::world_owner();
+    for (const auto& t : spectate::teammates()) {
+        if (t.id != host) continue;
+        if (t.loading) return "the host's game is loading";
+        if (!t.chr) return "the host's character is not in our world (its reload, or another map)";
+        return nullptr;
+    }
+    return nullptr;
+}
+
 // A guest's enemy that grew with a count change: its health back down to the host's report, if the growth went on top
-// of a report that had it already (see g_regrow). Never up, and never by more than the growth.
+// of a report that had it already (see g_regrow). Never up, and never by more than the growth. Never for an enemy that
+// is whole after the growth: it was whole before it too, and health stops at the max, so no report can have given it
+// the growth already (a report above our old max is cut to it).
 void regrow_check(uintptr_t chr) {
     const auto it = g_regrow.find(chr);
     if (it == g_regrow.end()) return;
@@ -2137,12 +2156,9 @@ void regrow_check(uintptr_t chr) {
     const int r = rules::host_hp_report(chr);
     if (growth <= 0 || r <= 0 || h <= r) return;
     // An out-of-date report (see g_regrow) leaves the growth as our game gave it.
-    const char* old = nullptr;
-    if (host_loading()) {
-        old = "the host's game is loading";
-    } else if (was.count && (!was.known || r == was.before)) {
-        old = "from before the host's count change";
-    }
+    const char* old = h >= m ? "below a whole enemy's (whole before the growth too: no report gave it the growth)" :
+                               host_unsettled();
+    if (!old && was.count && (!was.known || r == was.before)) old = "from before the host's count change";
     if (old) {
         static int kept = 0;
         if (++kept <= 20) {
@@ -2155,8 +2171,8 @@ void regrow_check(uintptr_t chr) {
     *ptr<int>(chr + 0x3E8) = to;
     static int lines = 0;
     if (++lines <= 20) {
-        LOG_INFO("[coop] Bloody Mary: an enemy's growth came on top of the host's number (%d/%d, the host's %d): %d",
-                 h, m, r, to);
+        LOG_INFO("[coop] %s: an enemy's growth came on top of the host's number (%d/%d, the host's %d): %d",
+                 was.count ? "Bloody Mary" : "Enemy scaling", h, m, r, to);
     }
 }
 

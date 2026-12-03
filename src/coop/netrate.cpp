@@ -765,6 +765,138 @@ void resend_tick() {
     if (++lines <= 100) LOG_INFO("[coop] Enemy states sent again: %d enemies we move", g_resent);
 }
 
+// ---------------------------------------------------------------- enemy copies woken here
+// A copy takes a record once: the copy's update (NetAIManipulator vt+0x20, 0xE21DD0) gets it only while the receiver
+// (0xE555E0) has flagged it new (page +0x1C, bit 2, tested by 0xE55290), adopts it into its own two words (+0x1EC
+// layer 1, +0x1F0 layer 0) if it differs from them, and clears the flag (0xE3D610) either way; the action controller
+// applies what was adopted once (vt+0x80 reads and clears +0x28D; 0xE2EB12 -> 0xE2B320 per layer). The manipulator's
+// reset (vt+0x10, 0xE20A20, called through the character's vt+0x34, 0xE6ADF0) sets the two words to -1 and clears
+// the flag too. Far from us a copy's map entity is inactive (chr+0xC, +8 state 0; the copy is not updated either,
+// chr+0xF4 -1); when we come near, the game sets it going again in the starting animation its map gives it, and the
+// record, though it holds the states the owner last sent, is not new any more: the copy stays in that animation until
+// the enemy's state next changes there. In xplay11 (2026-12-02) the Remastered host died, respawned at Firelink and
+// came back to the Burg; its copy of a hollow the PTDE guest had woken and moved had been there since the reload,
+// 130 m off and inactive, and near it again it played its starting animation 9005 until the hollow's state next
+// changed, 26 s on. The owner cannot know when our copy wakes, so it is done here: kRearmDelay after the map entity of
+// a copy the network moves turns active, its record is flagged new again and its two words set to -1, so its next
+// update adopts and applies it as for any new record. A record of zeros (none came since the page was made) is left
+// as it is. Nothing is sent: an owner on 2.8.0 (either game) is the same.
+constexpr uint32_t kChrEntity = 0xC;      // the map entity
+constexpr uint32_t kEntState = 8;         // 2 active
+constexpr uint32_t kChrNetAi = 0x414;     // NetAIManipulator
+constexpr uint32_t kNetStates = 0x1EC;    // layer 1's state, +4 layer 0's: what the copy last adopted
+constexpr uint32_t kNetHandle = 0x230;    // page << 11 | index
+constexpr uint32_t kPageFlags = 0x1C;     // a byte each: bit 2 a new record
+constexpr uint8_t kRecordNew = 4;
+constexpr double kRearmDelay = 0.5;       // the game plays the starting animation first
+constexpr int kRearmBatch = 32;
+constexpr int kRearmPending = 128;
+struct Rearm {
+    uint32_t handle;
+    uint32_t chr;
+    double due;
+};
+Rearm g_rearm[kRearmPending];
+int g_rearm_count = 0;
+uint8_t g_copy_seen[0x10000];  // by handle: bit 0 seen, bit 1 its map entity active
+uint32_t g_rearm_table = 0;
+
+// The record of a handle, and its flag byte; false if the page does not hold it.
+bool record_of(uint32_t table, uint32_t handle, uint32_t** rec, uint8_t** flags, uint32_t* chr) {
+    const uint32_t pi = handle >> 11, idx = handle & 0x7FF;
+    if (pi >= *ptr<uint32_t>(table + 4)) return false;
+    const uint32_t page = *ptr<uint32_t>(table + 8 + pi * 4);
+    if (!page || idx >= *ptr<uint32_t>(page + kPageCount)) return false;
+    const uint32_t chrs = *ptr<uint32_t>(page + kPageChrs), records = *ptr<uint32_t>(page + kPageRecords),
+                   fl = *ptr<uint32_t>(page + kPageFlags);
+    if (!chrs || !records || !fl || idx >= *ptr<uint32_t>(chrs)) return false;
+    const uint32_t entries = *ptr<uint32_t>(chrs + 4);
+    if (!entries) return false;
+    *chr = *ptr<uint32_t>(entries + idx * 0x20);
+    *rec = ptr<uint32_t>(records + idx * 8);
+    *flags = ptr<uint8_t>(fl + idx);
+    return true;
+}
+
+bool entity_active(uint32_t chr) {
+    const uint32_t ent = *ptr<uint32_t>(chr + kChrEntity);
+    return ent && *ptr<uint32_t>(ent + kEntState) == 2;
+}
+
+void rearm_tick() {
+    uint32_t wcm = 0, table = 0;
+    if (game::loading() || !read32(game::kWorldChrManVar, &wcm) || !wcm || !read32(wcm + kChrTable, &table) || !table) {
+        table = 0;
+    }
+    if (table != g_rearm_table) {  // a load: every copy is new
+        g_rearm_table = table;
+        std::memset(g_copy_seen, 0, sizeof(g_copy_seen));
+        g_rearm_count = 0;
+    }
+    if (!table) return;
+    const double c = clock_now();
+    static int lines = 0;
+    __try {
+        // Due ones first, at most kRearmBatch a frame (the rest wait a frame).
+        int done = 0;
+        for (int i = 0; i < g_rearm_count && done < kRearmBatch;) {
+            Rearm& r = g_rearm[i];
+            if (c < r.due) {
+                ++i;
+                continue;
+            }
+            uint32_t* rec = nullptr;
+            uint8_t* flags = nullptr;
+            uint32_t chr = 0;
+            if (record_of(table, r.handle, &rec, &flags, &chr) && chr == r.chr) {
+                const uint32_t net = *ptr<uint32_t>(chr + kChrNetAi);
+                if (net && *ptr<uint32_t>(chr + 0x2C) == net && entity_active(chr) &&
+                    *ptr<uint32_t>(net + kNetHandle) == r.handle && (rec[0] || rec[1])) {
+                    const int anim = game::chr_action(chr);
+                    uint32_t* words = ptr<uint32_t>(net + kNetStates);
+                    words[0] = words[1] = 0xFFFFFFFF;
+                    *flags |= kRecordNew;
+                    ++done;
+                    if (++lines <= 100) {
+                        LOG_INFO("[coop] Enemy copy %08X woken here (animation %d): the owner's last states %08X %08X "
+                                 "taken again",
+                                 chr, anim, rec[0], rec[1]);
+                    }
+                }
+            }
+            r = g_rearm[--g_rearm_count];
+        }
+        // Copies the network moves whose map entities the game has just set going.
+        const uint32_t pages = *ptr<uint32_t>(table + 4);
+        for (uint32_t pi = 0; pi < pages && pi < 0x20; ++pi) {
+            const uint32_t page = *ptr<uint32_t>(table + 8 + pi * 4);
+            if (!page) continue;
+            const uint32_t n = *ptr<uint32_t>(page + kPageCount), chrs = *ptr<uint32_t>(page + kPageChrs);
+            if (!chrs || n > 0x800) continue;
+            const uint32_t chr_count = *ptr<uint32_t>(chrs), entries = *ptr<uint32_t>(chrs + 4);
+            if (!entries) continue;
+            for (uint32_t idx = 0; idx < n && idx < chr_count; ++idx) {
+                const uint32_t handle = pi << 11 | idx;
+                const uint32_t chr = *ptr<uint32_t>(entries + idx * 0x20);
+                uint8_t& seen = g_copy_seen[handle];
+                if (!chr) {
+                    seen = 0;
+                    continue;
+                }
+                const bool active = entity_active(chr);
+                if ((seen & 3) == 1 && active && g_rearm_count < kRearmPending) {
+                    const uint32_t net = *ptr<uint32_t>(chr + kChrNetAi);
+                    if (net && *ptr<uint32_t>(chr + 0x2C) == net) {
+                        g_rearm[g_rearm_count++] = {handle, chr, c + kRearmDelay};
+                    }
+                }
+                seen = static_cast<uint8_t>(1 | (active ? 2 : 0));
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 }  // namespace
 
 void resend_enemy_states() {
@@ -900,6 +1032,7 @@ void send_report(int rate) {
 
 void tick(int rate) {
     resend_tick();
+    rearm_tick();
     // Our frames, for the jitter estimate (note_update): the length of the last one and a mean of the usual ones.
     const double c = clock_now();
     const double dt = g_frame_clock > 0 ? c - g_frame_clock : 0.0;

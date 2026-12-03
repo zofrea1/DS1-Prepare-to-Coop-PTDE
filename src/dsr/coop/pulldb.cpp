@@ -104,6 +104,10 @@ static const uint8_t kMessageGateHead[2] = {0x80, 0x79};
 static const uint8_t kMessageGateJmp[2] = {0xEB, 0x16};
 // The message menu's write condition, added when the menu opens (rbx = the event manager [0x1C7B1B0]): call 0x2CB0E0
 // (online) ; test al, al ; jz 0x486C40 (no condition). The jz becomes two NOPs: the condition is added offline too.
+// 0x486C00 adds this one condition only (its one call, 0x49AB30, builds FrpgEventConditionBloodMenu, 0x4C8700), so no
+// other menu's offline behaviour changes. Its two callers: 0x688710's tail (which opens the message menu, 0x12,
+// itself; called from 0x6BC660's first choice, 0x35A300's case 5 and a debug menu's command in 0x720100) and a player
+// chunk at 0x361C8B. 0x49AB30's other caller, 0x482F10, builds its own and has no online test.
 constexpr uintptr_t kMessageFlow = 0x486C09;
 static const uint8_t kMessageFlowCode[9] = {0xE8, 0xD2, 0x44, 0xE4, 0xFF, 0x84, 0xC0, 0x74, 0x2E};
 constexpr uintptr_t kMessageFlowTest = 0x486C10;  // the jz

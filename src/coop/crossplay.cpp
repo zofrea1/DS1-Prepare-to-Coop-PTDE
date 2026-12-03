@@ -1292,42 +1292,49 @@ void note_invitation(const uint8_t* data, uint32_t size, uint64_t self) {
     };
     const std::vector<size_t> at = find_all(lobby);
     const std::vector<size_t> self_at = self ? find_all(self) : std::vector<size_t>();
-    const std::string hex = hex_of(data, size);
     if (at.size() != 1) {
         if (!told) {
             told = true;
             LOG_ERROR("[coop] Cross-play: our lobby %016llx is in our invitation %zu time(s), not once; it cannot be "
                       "the pattern (%u bytes): %s",
-                      static_cast<unsigned long long>(lobby), at.size(), size, hex.c_str());
+                      static_cast<unsigned long long>(lobby), at.size(), size, hex_of(data, size).c_str());
         }
         return;
     }
     g_invite.assign(data, data + size);
     g_invite_lobby_at = at[0];
     g_invite_self_at = self_at.size() == 1 ? self_at[0] : 0;
-    LOG_INFO("[coop] Cross-play: our invitation (%u bytes, our lobby %016llx at +%zu, our Steam id at +%zu) kept as "
-             "the cross-check for joining a Remastered host: %s",
-             size, static_cast<unsigned long long>(lobby), at[0], g_invite_self_at, hex.c_str());
-    // The cross-check: ours for the same lobby and host, made as for a Remastered host. The game's own has the
-    // session's attributes and our name besides.
+    // Kept as the pattern only for when our own making fails at a Remastered host's join (make_invitation), so not
+    // logged here. The cross-check, once per run: ours for the same lobby and host must be the game's own where the
+    // joiner's game reads it, the first 14 bytes (join type, flag, the serializer's header) and the end from the
+    // host's online id (its Steam id, the data's size, the lobby). Between them the game's has the session's
+    // attributes and the host's name, which ours leaves out (our game takes the Remastered host's lobby properties,
+    // host_properties_tick), so the two always differ in size and from byte 14 (xplay19: 35 bytes against 159, and
+    // every cross join used ours). Silent when the check holds; a line only for a fault.
     int32_t join_type = 0, flag = 0;
     std::memcpy(&join_type, data, 4);
     std::memcpy(&flag, data + 4, 4);
     std::vector<uint8_t> mine;
     const char* why = nullptr;
     if (!self || !make_own_invitation(lobby, self, join_type, flag, &mine, &why)) {
-        LOG_ERROR("[coop] Cross-play: cross-check: our own making of that invitation failed (%s)",
-                  self ? why : "no Steam id");
-    } else if (mine == g_invite) {
-        LOG_INFO("[coop] Cross-play: cross-check: our own making of that invitation is byte for byte the game's");
-    } else {
-        // Expected where the game's has the session's attributes and our name (ours has neither).
-        size_t first = 0;
-        while (first < mine.size() && first < size && mine[first] == data[first]) ++first;
-        LOG_INFO("[coop] Cross-play: cross-check: our own making differs from the game's from byte %zu (%zu bytes "
-                 "against %u): %s",
-                 first, mine.size(), size, hex_of(mine.data(), mine.size()).c_str());
+        LOG_ERROR("[coop] Cross-play: our game could not make an invitation of its own (%s); joining a Remastered "
+                  "host would take the game's own as the pattern (%u bytes): %s",
+                  self ? why : "no Steam id", size, hex_of(data, size).c_str());
+        return;
     }
+    constexpr size_t kHead = 14;
+    const size_t end_at =
+        g_invite_self_at && g_invite_self_at < g_invite_lobby_at ? g_invite_self_at : g_invite_lobby_at;
+    const size_t end = size - end_at;
+    if (mine.size() >= kHead + end && std::memcmp(mine.data(), data, kHead) == 0 &&
+        std::memcmp(mine.data() + mine.size() - end, data + end_at, end) == 0) {
+        return;
+    }
+    LOG_ERROR("[coop] Cross-play: our own invitation is not the game's own in its header or its end from the host's "
+              "id, so joining a Remastered host may fail; ours (%zu bytes): %s; the game's (%u bytes, our lobby at "
+              "+%zu, our Steam id at +%zu): %s",
+              mine.size(), hex_of(mine.data(), mine.size()).c_str(), size, g_invite_lobby_at, g_invite_self_at,
+              hex_of(data, size).c_str());
 }
 
 uint64_t synthetic_lobby(uint64_t host) {
@@ -1339,7 +1346,7 @@ bool make_invitation(uint64_t lobby, uint64_t host, int32_t join_type, int32_t f
     if (!out) return false;
     const char* why = nullptr;
     if (make_own_invitation(lobby, host, join_type, flag, out, &why)) {
-        LOG_INFO("[coop] Cross-play: invitation for synthetic lobby %016llx made (%zu bytes): %s",
+        LOG_INFO("[coop] Cross-play: invitation for synthetic lobby %016llx, of our own making (%zu bytes): %s",
                  static_cast<unsigned long long>(lobby), out->size(), hex_of(out->data(), out->size()).c_str());
         return true;
     }

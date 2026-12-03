@@ -757,19 +757,46 @@ bool queued(uint32_t table, uint32_t handle) {
 bool entity_active(uint32_t chr);  // below
 
 // D81's diagnostics (xplay16: copies in the arriving game that had no states and that no resend reached). A character
-// as "handle entity HP map-entity distance", and for one this game updates (an active map entity) our bid for it now
-// (rules.cpp net_priority: the game bids only for a character it updates), appended to `out` while it has room.
+// as "handle entity HP map-entity distance", and for one this game updates (an active map entity) its update rate and
+// whether the game offers it to the session host's hand-out: "bid N" (our bid now) or "no bid". Appended to `out`
+// while it has room.
+// What the game offers (WorldChrMan's update 0xE40A20, the loop around its bid call 0xE40C26): a character whose map
+// entity is asked for and active ([chr+0xC]+0xC and +8 at 2), whose bid (0xE6D250) is above 0, and that has its
+// update rate chr+0xF4 at -1..4, or is seen (chr+0x1FD bit 3), or whose entity is flagged (+0x14 bit 0, or bit 1
+// unless the entity under it [+0x1C] has bit 0). WorldChrMan's pass gives a character the player's room does not
+// show the rate 5 or 30 (updated every 5th or 30th frame), and the game never offers it: no game is handed it unless
+// another game's room shows it. rules::bid_for works a bid out for any character, so it is shown only for one the
+// game offers (xplay18: "bid 189" was shown for copies no game offered).
 constexpr uint32_t kChrEntityId = 0x208;
 constexpr uint32_t kChrHp = 0x2D4;
+bool offered(uint32_t chr, int* rate) {
+    const uint32_t ent = *ptr<uint32_t>(chr + 0xC);
+    *rate = *ptr<int32_t>(chr + 0xF4);
+    if (!ent || *ptr<int32_t>(ent + 8) != 2 || *ptr<int32_t>(ent + 0xC) != 2) return false;
+    const uint8_t flags = *ptr<uint8_t>(ent + 0x14);
+    const uint32_t under = *ptr<uint32_t>(ent + 0x1C);
+    if ((flags & 1) || ((flags & 2) && !(under && (*ptr<uint8_t>(under + 0x14) & 1)))) return true;
+    return (*rate > -2 && *rate < 5) || (*ptr<uint8_t>(chr + 0x1FD) & 8);
+}
 void describe_chr(char* out, size_t cap, uint32_t handle, uint32_t chr) {
     const size_t used = std::strlen(out);
-    if (used + 72 >= cap) return;
+    if (used + 80 >= cap) return;
     game::Vec3 at{}, me{};
     const bool placed = game::chr_position(chr, &at) && game::position(&me, nullptr);
     const float dx = at.x - me.x, dy = at.y - me.y, dz = at.z - me.z;
     const bool active = entity_active(chr);
-    char bid[20] = "";
-    if (active) std::snprintf(bid, sizeof(bid), " bid %u", rules::bid_for(chr));
+    char bid[32] = "";
+    if (active) {
+        int rate = 0;
+        const bool offer = offered(chr, &rate);
+        uint32_t b = 0;
+        if (offer) b = rules::bid_for(chr);
+        if (offer && b) {
+            std::snprintf(bid, sizeof(bid), " rate %d bid %u", rate, b);
+        } else {
+            std::snprintf(bid, sizeof(bid), " rate %d no bid", rate);
+        }
+    }
     std::snprintf(out + used, cap - used, "%s%04X e%d hp%d %s %.0fm%s", used ? ", " : "", handle,
                   *ptr<int32_t>(chr + kChrEntityId), *ptr<int32_t>(chr + kChrHp), active ? "active" : "inactive",
                   placed ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f, bid);
@@ -1009,15 +1036,16 @@ void watch_arrival(uint32_t table, double c) {
 }
 
 // D81's diagnostics, the owner's side (xplay17): the copies of map index `block` another game moves here, split by
-// whether our game updates them (an active map entity: the game bids for it, our bid shown) or not (no bid from us:
-// the game's own priority, 0xE6D250, says nothing for a character it does not update). Logged at the arrival's walk
-// and kWatchFor later, beside the arriving game's 10 s line: a copy on both games' lists at the same time is moved by
-// no game, and a bid above 0 for it in either game would mean the hand-out left it out.
+// whether our game updates them (an active map entity) or not (no bid from us), and of the updated ones how many our
+// game offers to the hand-out (offered(): "bid N"; "no bid" for one at rate 5 or 30, which our player's room does not
+// show). Logged at the arrival's walk and kWatchFor later, beside the arriving game's 10 s line: a copy on both games'
+// lists at the same time is moved by no game; with "bid N" in either game the hand-out left out a game that offered
+// it, with "no bid" in both no game offered it (the game's own rule).
 void log_others(uint32_t table, uint32_t block, const char* who, bool later) {
     static int lines = 0;
     if (lines >= 100) return;
-    char updated[900] = "", idle[900] = "";
-    int n_updated = 0, n_idle = 0;
+    char updated[1000] = "", idle[800] = "";
+    int n_updated = 0, n_offered = 0, n_idle = 0;
     bool walked = false;
     __try {
         if (block < *ptr<uint32_t>(table + 4)) {
@@ -1036,6 +1064,8 @@ void log_others(uint32_t table, uint32_t block, const char* who, bool later) {
                     const uint32_t handle = block << 11 | idx;
                     if (entity_active(chr)) {
                         ++n_updated;
+                        int rate = 0;
+                        if (offered(chr, &rate)) ++n_offered;
                         describe_chr(updated, sizeof(updated), handle, chr);
                         continue;
                     }
@@ -1051,9 +1081,9 @@ void log_others(uint32_t table, uint32_t block, const char* who, bool later) {
     }
     if (!walked || (!n_updated && !n_idle)) return;
     ++lines;
-    LOG_INFO("[coop] Map index %u%s %s's arrival, moved by another game here: %d updated here [%s]; %d not updated "
-             "here (no bid from us) [%s]",
-             block, later ? ", 10 s after" : " at", who, n_updated, updated, n_idle, idle);
+    LOG_INFO("[coop] Map index %u%s %s's arrival, moved by another game here: %d updated here, %d of them offered by "
+             "our game [%s]; %d not updated here (no bid from us) [%s]",
+             block, later ? ", 10 s after" : " at", who, n_updated, n_offered, updated, n_idle, idle);
 }
 
 struct Later {

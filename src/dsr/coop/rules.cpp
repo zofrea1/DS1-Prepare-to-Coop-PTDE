@@ -4094,6 +4094,37 @@ uintptr_t hk_random_flag(uintptr_t lua, int first, int last, uint8_t on) {
     if (!random_pick_here(g_cur_event, first, last)) return 0;
     return game_fn<RandomFlagFn>(kRandomFlag)(lua, first, last, on);
 }
+
+// Waits for the host's approval (WAIT For Network Approval, 1000[09]: 0x7D36D0 case 9, at 0x7D3A34; PTDE 0xBBFBF5): at
+// once while the session has fewer than two members (0x50BD90, rcx = SessMan; PTDE 0xD28DF0), as alone; the host
+// (SessMan+0xF8 == 3, 0x50CDE0) approves (0x7CA720; PTDE 0xBC4240) and goes on; any other game waits (event +0xC8 set;
+// PTDE +0x88) for the host's approval or the timeout (3 s). See PTDE's rules.cpp: a co-op guest's game passes it as
+// alone, and so does an invader's copy of a lift the co-op games call for it (kInvaderLifts). The user's guest waited
+// the whole 3 s on every ride of New Londo's lift (PTDE, 2026-12-02).
+constexpr uintptr_t kApprovalMembersSite = 0x7D3A61;  // PTDE 0x00BBFC0E
+constexpr uintptr_t kSessionMembers = 0x50BD90;       // PTDE 0x00D28DF0
+using SessionMembersFn = int (*)(uintptr_t sess);
+
+bool approval_alone(uintptr_t ev) {
+    if (!g_world_events || !g_state.active || g_state.leaving || !ev) return false;
+    uint32_t id = 0;
+    if (!read32(ev + kEventId, &id)) return false;
+    const bool alone = seamless_rules() ? g_state.guest
+                                        : g_state.invader && invader_lift(static_cast<int>(id)) != nullptr;
+    if (alone) {
+        static std::map<int, int> told;
+        if (told.size() < 40 && ++told[static_cast<int>(id)] <= 3) {
+            LOG_INFO("[coop] Event %d: its wait for the host's approval passes at once, as alone", static_cast<int>(id));
+        }
+    }
+    return alone;
+}
+
+// The bank's handler runs inside the event step (hk_event_step): g_cur_event is the event that waits.
+int hk_approval_members(uintptr_t sess) {
+    if (approval_alone(g_cur_event)) return 1;
+    return game_fn<SessionMembersFn>(kSessionMembers)(sess);
+}
 }  // namespace
 
 // ---------------------------------------------------------------- one game moves the Demon Ruins lift
@@ -4410,6 +4441,10 @@ int install_world_events_late() {
     failed += install_one("random picks of another game's runs",
                           hooked(redirect_call(kRandomFlagSite, kRandomFlag, reinterpret_cast<const void*>(&hk_random_flag)),
                                  kRandomFlagSite));
+    failed += install_one("a co-op guest's waits for the host's approval",
+                          hooked(redirect_call(kApprovalMembersSite, kSessionMembers,
+                                               reinterpret_cast<const void*>(&hk_approval_members)),
+                                 kApprovalMembersSite));
     return failed;
 }
 

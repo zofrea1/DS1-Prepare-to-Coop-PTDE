@@ -10,6 +10,7 @@
 // thread's frames for S seconds (frames, mean and worst frame time, the 99th percentile) into the log and the reply
 // file. Diagnostics only: a release build's remote control is a stub, so neither command ever comes.
 #include "stress.h"
+#include "coop.h"  // coop_fake_app_id, coop_off_for_run
 #include "achievements.h"
 #include "bells.h"
 #include "vagrants.h"
@@ -840,6 +841,16 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "useitem %d%s: in the log", id, std::strcmp(force, "force") == 0 ? " force" : "");
         return true;
     }
+    if (std::strcmp(cmd, "fakeappid") == 0) {
+        // fakeappid N: the Steam app check (coop.cpp, app_off) sees app N on the next tick, as if this game's Steam ran
+        // it as N (2.9.0: a Steam that keeps the game on another app than the one asked for turns the co-op off for
+        // the run). Not in a session. The co-op stays off for the run once it went off.
+        unsigned app = 0;
+        sscanf_s(line, "%*s %u", &app);
+        coop_fake_app_id(app);
+        std::snprintf(reply, size, "fakeappid %u: in the log%s", app, coop_off_for_run() ? " (already off)" : "");
+        return true;
+    }
     if (std::strcmp(cmd, "nancopy") == 0) {
         // nancopy: an other player's character here is put at (nan, nan, nan), as a copy was on the Deck (2.8.0's
         // copy_nan_watch test).
@@ -1121,6 +1132,15 @@ void tick() {
         }
     }
     if (InterlockedExchange(&g_barlist_req, 0)) log_bars();
+    if (coop_off_for_run()) {
+        // Off for the run (coop.cpp, app_off): what would start the session's work (and reach Steam) is not run; the
+        // item, vow, give, rest and state commands are.
+        const LONG c = g_cov_req;
+        const bool session_test = c == 1 || c == 2 || c == 4 || c == 5 || c == 6 || c == 7 || c == 8 || c == 11;
+        if (session_test) InterlockedCompareExchange(&g_cov_req, 0, c);
+        const LONG s = InterlockedExchange(&g_session_req, 0), r = InterlockedExchange(&g_indict_req, 0);
+        if (session_test || s || r) LOG_INFO("[diag] not run: Prepare to Co-op is off for this run");
+    }
     if (const LONG r = InterlockedExchange(&g_indict_req, 0)) {
         if (r == 1) {
             indict::test_request();

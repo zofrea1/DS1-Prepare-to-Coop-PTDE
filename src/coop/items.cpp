@@ -991,6 +991,25 @@ void grant_missing() {
 void set_can_use(int (*fn)(int32_t)) { g_can_use_fn = fn; }
 void set_use_handler(bool (*fn)(int32_t)) { g_use_fn = fn; }
 bool test_use(int32_t goods_id) { return g_use_fn ? g_use_fn(goods_id) : false; }
+
+// The game's own call for a character's quick item (0xE7C397): the goods, the character, [chr+0x1E0], its type
+// ([chr+0x70]), the weapon in hand (chr vt+0x1C8(-1), thiscall) and whether [[0x13786D0]+0x1A8] is above 0 (the entry
+// Remastered reads through 0x71ABD0(0x63)). Through hk_can_use, as a use from the menu or the quick bar.
+int test_can_use(int32_t goods_id) {
+    const uint32_t me = game::player();
+    if (!me || !g_can_use_orig) return -1;
+    uint32_t p3 = 0, type = 0, vt = 0, fn = 0, table = 0, value = 0;
+    read32(me + 0x1E0, &p3);
+    read32(me + 0x70, &type);
+    int weapon = -1;
+    if (read32(me, &vt) && vt && read32(vt + 0x1C8, &fn) && fn) {
+        using WeaponFn = int(__thiscall*)(uint32_t chr, int slot);
+        weapon = reinterpret_cast<WeaponFn>(fn)(me, -1);
+    }
+    if (read32(0x013786D0, &table) && table) read32(table + 0x1A8, &value);
+    const char flag = static_cast<int32_t>(value) > 0 ? 1 : 0;
+    return hk_can_use(goods_id, me, p3, static_cast<int>(type), weapon, flag) ? 1 : 0;
+}
 void set_dialog_text(const wchar_t* (*fn)()) { g_dialog_fn = fn; }
 
 }  // namespace coop::items

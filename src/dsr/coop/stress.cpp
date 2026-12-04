@@ -93,7 +93,7 @@ volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
 volatile LONG g_barlist_req = 0;  // barlist
 // Covenant tests (2.8.0), done on the game thread: 1 deed (a = which, b = units, c = forest), 2 curse (a = seconds),
 // 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's use; text = the hosts it may knock on,
-// "" those named before), 5 join, 6 invade, 18 eyehosts (text = those hosts, named only).
+// "" those named before), 5 join, 6 invade, 18 testhosts / eyehosts (text = those hosts, named only).
 volatile LONG g_cov_req = 0;
 volatile LONG g_cov_a = 0, g_cov_b = 0, g_cov_c = 0;
 char g_cov_text[64] = "";
@@ -873,17 +873,17 @@ bool remote(const char* line, char* reply, size_t size) {
         return true;
     }
     if (std::strcmp(cmd, "useitem") == 0) {
-        // useitem ID: the co-op's part of using the goods ID (not the Red Eye Orbs or the Dragon Eye: those would
-        // invade whatever world the search picks).
+        // useitem ID [force]: the goods ID used as from the menu: the item check first (the co-op's answer and the
+        // game's own rule, items::test_can_use), then the co-op's part of the use; `force` skips the check (up to
+        // 2.9.0's test builds useitem always did). The invasion items' searches take only the test hosts' worlds
+        // (testhosts; session::test_worlds), so they are not refused here any more.
         int id = 0;
-        sscanf_s(line, "%*s %d", &id);
-        if (id == 102 || id == 111 || id == 114 || id == 389002) {
-            std::snprintf(reply, size, "useitem %d: refused (it would invade a stranger's world; use coopinvade HOST)", id);
-            return true;
-        }
+        char force[16] = "";
+        sscanf_s(line, "%*s %d %15s", &id, force, static_cast<unsigned>(sizeof(force)));
         InterlockedExchange(&g_cov_a, id);
+        InterlockedExchange(&g_cov_b, std::strcmp(force, "force") == 0 ? 1 : 0);
         InterlockedExchange(&g_cov_req, 10);
-        std::snprintf(reply, size, "useitem %d: in the log", id);
+        std::snprintf(reply, size, "useitem %d%s: in the log", id, std::strcmp(force, "force") == 0 ? " force" : "");
         return true;
     }
     if (std::strcmp(cmd, "nancopy") == 0) {
@@ -942,8 +942,13 @@ bool remote(const char* line, char* reply, size_t size) {
         return true;
     }
     if (std::strcmp(cmd, "coopjoin") == 0) {
+        // coopjoin [HOST]: a join (our password) of the world whose host's Steam name holds HOST and of no other;
+        // without HOST, of the hosts `testhosts` named (none named: no search, session::test_search_held).
+        char host[64] = "";
+        sscanf_s(line, "%*s %63s", host, static_cast<unsigned>(sizeof(host)));
+        strncpy_s(g_cov_text, host, _TRUNCATE);
         InterlockedExchange(&g_cov_req, 5);
-        std::snprintf(reply, size, "%s", cmd);
+        std::snprintf(reply, size, "coopjoin %s", host[0] ? host : "(the test hosts)");
         return true;
     }
     if (std::strcmp(cmd, "deed") == 0) {
@@ -975,21 +980,22 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "vow: in the log");
         return true;
     }
-    if (std::strcmp(cmd, "eye") == 0 || std::strcmp(cmd, "eyehosts") == 0) {
-        // eye [HOSTS]: the Eye of Death used now; eyehosts HOSTS: named only, for a use by hand. HOSTS (parts of host
-        // names, comma-separated) are the only worlds this machine's eye knocks on, kept until named again; while none
-        // is named it knocks on none (session::test_eye_guard: a test never curses a stranger's world or the Deck).
+    if (std::strcmp(cmd, "eye") == 0 || std::strcmp(cmd, "eyehosts") == 0 || std::strcmp(cmd, "testhosts") == 0) {
+        // eye [HOSTS]: the Eye of Death used now; testhosts HOSTS (or eyehosts): named only. HOSTS (parts of host
+        // names, comma-separated) are the only worlds this machine's searches take, kept until named again: every
+        // invasion, group invasion, blade, Forest Hunter and Eye of Death; while none is named none is searched
+        // (session::test_eye_guard: a test never invades, asks or curses a stranger's world or the Deck).
         char hosts[64] = "";
         sscanf_s(line, "%*s %63s", hosts, static_cast<unsigned>(sizeof(hosts)));
         const bool use = cmd[3] == 0;
         if (!use && !hosts[0]) {
-            std::snprintf(reply, size, "eyehosts: name the hosts (eyehosts HOST[,HOST])");
+            std::snprintf(reply, size, "%s: name the hosts (%s HOST[,HOST])", cmd, cmd);
             return true;
         }
         strncpy_s(g_cov_text, hosts, _TRUNCATE);
         InterlockedExchange(&g_cov_req, use ? 4 : 18);
         std::snprintf(reply, size, "%s %s: %s", cmd, hosts[0] ? hosts : "(the hosts named before)",
-                      use ? "the Eye of Death used (see the log)" : "the only hosts the eye knocks on");
+                      use ? "the Eye of Death used (see the log)" : "the only hosts this machine's searches take");
         return true;
     }
     if (std::strcmp(cmd, "coophost") == 0 || std::strcmp(cmd, "coopleave") == 0) {
@@ -1194,7 +1200,7 @@ void tick() {
         } else if (c == 18) {
             session::test_eye_hosts(g_cov_text);
         } else if (c == 5) {
-            session::join();
+            session::test_join(g_cov_text);
         } else if (c == 6) {
             session::test_invade(g_cov_text);
         } else if (c == 11) {
@@ -1214,8 +1220,15 @@ void tick() {
         } else if (c == 12) {
             session::test_nan_copy();
         } else if (c == 10) {
-            LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
-                     items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
+            const int usable = g_cov_b ? 1 : items::test_can_use(g_cov_a);
+            if (usable != 1) {
+                LOG_INFO("[diag] useitem %d: not used (%s)", static_cast<int>(g_cov_a),
+                         usable < 0 ? "no character" : "the item check refuses it now, as the menu would");
+            } else {
+                LOG_INFO("[diag] useitem %d%s: %s", static_cast<int>(g_cov_a),
+                         g_cov_b ? " (forced past the item check)" : " (the item check allows it)",
+                         items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
+            }
         } else if (c == 14) {
             knell::test_price(g_cov_a != 0, g_cov_b != 0);
         } else if (c == 15) {

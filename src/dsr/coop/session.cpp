@@ -66,6 +66,10 @@ bool knock_answer(uint64_t from, unsigned minutes);
 bool heard_across(uint64_t from, uint8_t type, const uint8_t* data, uint32_t size);
 // Anything from a knocked world after its session failed: our knock goes again, once (2.9.0).
 void knock_heard(uint64_t from);
+// Tests (2.9.0, below with test_eye_guard): a test machine's searches take only the worlds of the hosts a test named,
+// and none is made while none is named.
+void test_worlds(std::vector<uint64_t>* found, const char* what);  // leaves the named hosts' worlds (all, off a test)
+bool test_search_held(const char* what);  // a test machine with no host named: true, in the log (search nothing)
 
 namespace {
 
@@ -359,7 +363,10 @@ double g_forest_next = 0;           // when the next search of that kind may beg
 std::string g_forest_map = "0C00";  // the host's map that calls (m12_00; diagnostics can change it)
 std::string g_forest_host;          // diagnostics: only a world whose host's name holds this
 int g_test_invader = 0;           // diagnostics: the host counts this many invaders that are not there (fakeinvader N)
-std::string g_test_target;        // diagnostics: our next invasion only takes a world whose host's name holds this
+std::string g_test_target;        // diagnostics: our next invasion or join: only a world whose host's name holds this
+// A test machine's search that test_search_held keeps from being made (no orb or eye is used up).
+constexpr const wchar_t* kMsgTestNoHosts = L"A test machine: no test host is named (testhosts HOST), so no world is "
+                                           L"searched";
 uint64_t g_lobby = 0;
 uint64_t g_host = 0;
 std::string g_key;
@@ -4449,6 +4456,13 @@ void join_world(uint64_t pick) {
 // The most worlds of one search named in the log (a search returns up to 50).
 constexpr int kWorldsLogged = 12;
 
+// What a guest search is, for the test guard's lines (test_worlds, test_search_held).
+const char* search_what() {
+    if (g_protect) return "A blade's search";
+    if (g_invade) return g_forest ? "A Forest Hunter's search" : "An invasion";
+    return "A join";
+}
+
 void issue_search() {
     const int gen = ++g_search_gen;
     ++g_search_waves;
@@ -4478,6 +4492,9 @@ void issue_search() {
             if (++described > kWorldsLogged) return;
             LOG_INFO("[coop] World found: %s: %s", describe_world(l).c_str(), what.c_str());
         };
+        // A test machine's search takes the named hosts' worlds only, before anything else: never a stranger's, also
+        // not to knock on a world of another version (test_worlds). A join's also needs our password, as always.
+        test_worlds(&found, search_what());
         // A world that takes no invaders at all (AllowInvaders off, or an older host's boss fight) is left out.
         if (g_invade) {
             for (uint64_t l : found) {
@@ -4611,24 +4628,6 @@ void issue_search() {
         } else {
             for (uint64_t l : found) note_world(l, l == found.front() ? "we knock here" : "found");
         }
-        if (g_invade && !g_test_target.empty()) {
-            // A test's invasion goes to the named host or nowhere: never into a stranger's world.
-            const std::string want = g_test_target;
-            found.erase(std::remove_if(found.begin(), found.end(),
-                                       [&want](uint64_t l) {
-                                           // the name the host's lobby gives (a stranger's persona may not be known)
-                                           std::string name = steam::lobby_data(l, "ptdesc_name");
-                                           if (name.empty()) name = steam::persona(steam::lobby_owner(l));
-                                           for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                                           return name.find(want) == std::string::npos;
-                                       }),
-                        found.end());
-            LOG_INFO("[diag] Test invasion: %zu world(s) of a host named like '%s'", found.size(), want.c_str());
-            if (found.empty()) {
-                finish(L"Test invasion: that host's world was not found");
-                return;
-            }
-        }
         if (g_invade && g_forest) {
             // The Cat Covenant Ring: only a world whose host is in the forest.
             const std::string map = g_forest_map, host = g_forest_host;
@@ -4661,6 +4660,10 @@ void guest_search() {
     g_search_waves = 0;
     g_refusals = Refusals{};
     set_step(Step::Searching);
+    if (test_search_held(search_what())) {
+        finish(g_protect_quiet || g_forest_quiet ? L"" : kMsgTestNoHosts);
+        return;
+    }
     issue_search();
 }
 
@@ -7027,15 +7030,11 @@ void group_list() {
         const uint32_t t = steam::server_time();
         std::vector<uint64_t> open;
         int closed = 0;
+        // A test machine's group invasion (an orb, or coopinvade HOST while hosting) asks the named hosts' worlds
+        // only, as its own invasion: never a stranger's (test_worlds).
+        test_worlds(&found, "Group invasion");
         for (uint64_t l : found) {
             if (l == g_lobby || steam::lobby_owner(l) == me) continue;
-            if (!g_test_target.empty()) {
-                // A test's group invasion (coopinvade HOST while hosting) goes to the named host or nowhere, as a
-                // test's own invasion does: never into a stranger's world.
-                std::string name = steam::lobby_data(l, "ptdesc_name");
-                for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (name.find(g_test_target) == std::string::npos) continue;
-            }
             const bool takes = steam::lobby_data(l, "ptdesc_invade") == "1";
             if (!takes && steam::lobby_data(l, "ptdesc_boss") != "1") {
                 ++closed;  // takes no invaders at all (AllowInvaders off, or an older host's boss fight)
@@ -7145,6 +7144,10 @@ void group_invade() {
     if (!why.empty()) {
         say(why);
         LOG_INFO("[coop] Group invasion: not now (%s)", utf8(why).c_str());
+        return;
+    }
+    if (test_search_held("Group invasion")) {
+        say(kMsgTestNoHosts);
         return;
     }
     g_group = Group{};
@@ -12293,6 +12296,10 @@ bool alone_at_home();               // below
 
 void protect() {
     if (refuse_while_forced()) return;
+    if (test_search_held("The Blue Eye Orb")) {  // before our world closes for it
+        say(kMsgTestNoHosts);
+        return;
+    }
     if (g_role == Role::Host && alone_at_home()) {
         close_for_covenant(2);  // our open, empty world closes; the search begins once it has
         return;
@@ -12344,6 +12351,7 @@ void close_for_covenant(int what) {
 // Our world is open: a world that calls for our covenant is looked for first, without closing ours (a lobby list);
 // only when there is one does our world close for the summon.
 void covenant_probe(int what) {
+    if (test_search_held(what == 1 ? "A Forest Hunter's summons" : "A blade's summons")) return;
     g_cov_probing = true;
     const int gen = ++g_cov_probe_gen;
     std::vector<std::pair<std::string, std::string>> filters;
@@ -12357,6 +12365,7 @@ void covenant_probe(int what) {
         g_cov_probing = false;
         const std::string me = std::to_string(steam::self());
         size_t calls = 0;
+        test_worlds(&found, "Covenant summons");  // a test machine's: the named hosts' worlds only
         for (uint64_t l : found) {
             if (l == g_lobby || steam::lobby_data(l, "ptdesc_host") == me || !same_version(lobby_version(l))) continue;
             if (what == 1 && !g_forest_host.empty()) {
@@ -12634,16 +12643,30 @@ bool knock_active() {
 }
 
 // Tests (2.9.0): a machine whose remote control is on (test_eye_guard, from stress.cpp; never in a release build, whose
-// remote control is a stub or off) knocks only on the worlds of the hosts a test named (`eye HOST`, test_eye_hosts),
-// none while none is named: the eye's search has no password, so a test Gravelord could curse any world that takes
-// curses (the user's Deck when it hosts, a stranger's after the release). As `coopinvade HOST` keeps a test's invasion.
+// remote control is a stub or off) takes from a search only the worlds of the hosts a test named, and makes none while
+// none is named: every invasion (the Chaos Eye Orb's, the Red Eye Orbs', the Dragon Eye's, alone or a host's group
+// invasion), every blade of the Darkmoon's and Forest Hunter's search (the Blue Eye Orb, the covenant summons), the
+// Eye of Death's knocks, and every co-op join (the Crystal Eye Orb, coopjoin). None of the others has a password, and a
+// join's is empty unless set, so a test machine could invade, ask, curse or join any world: a stranger's (a 2.9.0 PTDE
+// build speaks protocol 9 with 2.8.0's worlds; xplay21: a menu orb's group search counted strangers' worlds with room)
+// or the user's Deck when it hosts. A join still needs our password too. The hosts: `testhosts HOST[,HOST]` (or
+// `eyehosts`, `eye HOST`, test_eye_hosts), kept until named again; `coopinvade HOST` / `coopjoin HOST` take that host
+// alone, for that invasion or join (g_test_target). Nothing is used up by a search held: the orbs never are, the Eye of
+// Death is taken after.
 namespace {
 bool g_test_eye_guard = false;
 std::string g_test_eye_hosts;  // lower case, comma-separated parts of host names
 
-bool test_eye_host(uint64_t lobby) {
+// The name the host's lobby gives (a stranger's persona may not be known), lower case.
+std::string lobby_host_lower(uint64_t lobby) {
     std::string name = steam::lobby_data(lobby, "ptdesc_name");
+    if (name.empty()) name = steam::persona(steam::lobby_owner(lobby));
     for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return name;
+}
+
+bool test_eye_host(uint64_t lobby) {
+    const std::string name = lobby_host_lower(lobby);
     size_t at = 0;
     while (at < g_test_eye_hosts.size()) {
         const size_t end = std::min(g_test_eye_hosts.find(',', at), g_test_eye_hosts.size());
@@ -12658,17 +12681,42 @@ bool test_eye_host(uint64_t lobby) {
 void test_eye_guard() {
     if (g_test_eye_guard) return;
     g_test_eye_guard = true;
-    LOG_INFO("[diag] Eye of Death: a test machine (the remote control is on): the eye knocks only on the worlds of the "
-             "hosts `eye HOST[,HOST]` names");
+    LOG_INFO("[diag] A test machine (the remote control is on): joins, invasions, group invasions, blades, Forest "
+             "Hunters and the Eye of Death take only the worlds of the hosts `testhosts HOST[,HOST]` names, none while "
+             "none is");
 }
 
 void test_eye_hosts(const char* hosts) {
     g_test_eye_hosts = hosts ? hosts : "";
     for (char& c : g_test_eye_hosts) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    LOG_INFO("[diag] Eye of Death: knocks only on the worlds of hosts named like '%s'", g_test_eye_hosts.c_str());
+    LOG_INFO("[diag] Test hosts: this machine's searches take only the worlds of hosts named like '%s'",
+             g_test_eye_hosts.c_str());
 }
 
 bool test_eye_named() { return !g_test_eye_hosts.empty(); }
+
+bool test_search_held(const char* what) {
+    if (!g_test_eye_guard || test_eye_named() || !g_test_target.empty()) return false;
+    static int lines = 0;
+    if (++lines <= 30) {
+        LOG_INFO("[diag] %s: a test machine with no test host named (testhosts HOST[,HOST]): nothing searched", what);
+    }
+    return true;
+}
+
+void test_worlds(std::vector<uint64_t>* found, const char* what) {
+    if (!g_test_eye_guard && g_test_target.empty()) return;
+    const size_t all = found->size();
+    const std::string want = g_test_target;  // coopinvade / coopjoin HOST: that host alone
+    found->erase(std::remove_if(found->begin(), found->end(),
+                                [&want](uint64_t l) {
+                                    return want.empty() ? !test_eye_host(l)
+                                                        : lobby_host_lower(l).find(want) == std::string::npos;
+                                }),
+                 found->end());
+    LOG_INFO("[diag] %s (a test): %zu of %zu world(s) are of a host named like '%s'", what, found->size(), all,
+             want.empty() ? g_test_eye_hosts.c_str() : want.c_str());
+}
 
 bool gravelord_curse() {
     if (!hosting()) {
@@ -12681,6 +12729,10 @@ bool gravelord_curse() {
         return true;
     }
     if (!game::in_game() || !game::own_world()) return true;
+    if (test_search_held("Eye of Death")) {  // the eye is kept
+        say(kMsgTestNoHosts);
+        return true;
+    }
     if (items::take(covenant::kEyeOfDeath, 1) < 1) return true;
     g_knock = CurseKnock{};
     g_knock.searching = true;
@@ -12701,13 +12753,7 @@ bool gravelord_curse() {
                                               steam::lobby_data(l, "ptdesc_curse") != "1";
                                    }),
                     found.end());
-        if (g_test_eye_guard) {
-            const size_t takes = found.size();
-            found.erase(std::remove_if(found.begin(), found.end(), [](uint64_t l) { return !test_eye_host(l); }),
-                        found.end());
-            LOG_INFO("[diag] Eye of Death (a test): %zu of the %zu world(s) that take a curse are of a host named like "
-                     "'%s'", found.size(), takes, g_test_eye_hosts.empty() ? "(none named)" : g_test_eye_hosts.c_str());
-        }
+        test_worlds(&found, "Eye of Death");  // of those that take a curse
         static std::mt19937_64 rng(static_cast<uint64_t>(GetTickCount64()) ^ me);
         std::shuffle(found.begin(), found.end(), rng);
         if (found.size() > kCurseWorlds) found.resize(kCurseWorlds);
@@ -12967,6 +13013,12 @@ void test_invade(const char* host) {
     g_test_target = host ? host : "";
     for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     invade();
+}
+
+void test_join(const char* host) {
+    g_test_target = host ? host : "";
+    for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    join();
 }
 
 // The 32-bit words of [base + from, base + to) as floats where they read as ordinary numbers, for the log.

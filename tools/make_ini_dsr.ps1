@@ -121,7 +121,7 @@ $coopMain = [regex]::Replace($coopMain, '\n# --- The FPS Unlock: frame rate and 
 $coopRest = $template.Substring($main + '@FPS_MAIN@'.Length, $rest - $main - '@FPS_MAIN@'.Length).Trim() + "`n"
 
 $head = @"
-# Prepare to Co-op Edition  v$coop  (Dark Souls: Remastered)  -- WORK IN PROGRESS, NOT FOR PLAY
+# Prepare to Co-op Edition  v$coop  (Dark Souls: Remastered)
 # Includes the DS1 Remastered FPS Unlock v${fps}: this one file holds the settings of both.
 # Place dinput8.dll and this file next to DarkSoulsRemastered.exe.
 #

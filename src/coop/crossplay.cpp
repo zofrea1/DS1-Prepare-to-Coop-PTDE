@@ -171,6 +171,21 @@ bool present_remastered(uint64_t id) {
     return yes;
 }
 
+// A Remastered player is in our session now (g_any_remastered stays set once one came).
+bool any_present_remastered() {
+    if (!g_any_remastered) return false;
+    bool yes = false;
+    AcquireSRWLockShared(&g_lock);
+    for (const auto& [id, peer] : g_peers) {
+        if (peer.remastered && peer.present) {
+            yes = true;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_lock);
+    return yes;
+}
+
 // One of the game's two type tables (kObfTypes, kJoinTypes): what it answers for `index`.
 bool table_says(uint32_t fn, uint32_t index, uint32_t count) {
     if (index >= count || !bytes_match(fn, kTableHead, 3) || !bytes_match(fn + 7, kTableJump, 3)) return false;
@@ -1417,9 +1432,14 @@ void tick() {
         manage_fellows(sess);
         fill_assess(sess);
     }
-    if (!game::loading()) {
+    // Only while a Remastered player is in the session: g_any_remastered stays set, and a later PTDE-only session
+    // logged the draw lines (found, 645cddf).
+    if (!game::loading() && any_present_remastered()) {
         draw_watch_tick();
         late_copy_tick(GetTickCount64());
+    } else {
+        g_draw_seen.clear();
+        g_late.clear();
     }
     const ULONGLONG now = GetTickCount64();
     if (now >= g_next_log) {

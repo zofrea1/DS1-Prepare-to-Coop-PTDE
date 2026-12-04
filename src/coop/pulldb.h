@@ -6,8 +6,8 @@
 // messages to the games it is linked with as node packets, as in 2.8.0; Remastered games are not on its node network,
 // and their own game asked FromSoftware's server for these items (src/dsr/coop/pulldb.h). So Prepare to Co-op hands
 // our own items to the Remastered games we are linked with (session.cpp's carrier, NetExtra) and gives theirs to our
-// game as a linked game's node packet. Between PTDE games nothing changes. Messages, bloodstains and wandering ghosts
-// for now.
+// game as a linked game's node packet. Between PTDE games nothing changes. Messages, bloodstains, wandering ghosts and
+// curse statues.
 
 #include <cstddef>
 #include <cstdint>
@@ -42,5 +42,18 @@ std::vector<uint8_t> own_ghost();
 // kind-1 node packet a linked game sends. Its replay is checked whole again first. False if it is not one, or the
 // call failed (the game may still turn it down: out of the place range, or more seconds than its 40).
 bool add_ghost(const uint8_t* data, size_t size);
+
+// Game thread: our own curse statues (the statue database's own list), each in its node packet's layout
+// (pullitems.h); only those whose author is our Steam id.
+std::vector<std::vector<uint8_t>> own_statues();
+
+// Game thread: a Remastered game's curse statue (pullitems::statue_ok passed) into our game at once, as the kind-0
+// node packet a linked game sends, and kept (the newest 64, the database's +0x2C) for statues_again. False if the
+// game had no statue database or the call failed.
+bool add_statue(const uint8_t* data);
+
+// Game thread: the kept statues into our game again, as a linked PTDE game sends its list again (every 20 s in the
+// 2026-11-25 logs); one still in the list is merged away by the game. The number handed over.
+int statues_again();
 
 }  // namespace coop::pulldb

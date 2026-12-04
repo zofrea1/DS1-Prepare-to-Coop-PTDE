@@ -65,6 +65,21 @@
 //    connection test. The update drops an item once its seconds or plays are spent.
 // Ours go out with the replay inflated by the game and turned into PTDE's form; the linked games' go into the list
 // as they come (a ghost lasts 40 s), their replay in Remastered's form.
+// FrpgNetSpiritualStatueDb (FrpgNetManImp + 0xB70, ctor 0x7A5B30; PTDE [0x137E204] + 0xB4C), the curse statues:
+//  * Our own: a death by the curse (0x48A5A0: the death's curse byte set) has 0x7A8480 -> 0x7A6F40 make a record
+//    (0x7A70F0, 0x50 bytes: the node packet's 0x30, pullitems.h, author FrpgNetManImp +0xA08, all zero offline; +0x30
+//    a type, +0x40 its item) with no connection test, keep it in the own list (+0x48; one of the same type before it
+//    moves to +0x58, 0x7A74F0), add its item marked own (0x7A7200: +0x45, never runs out), and have its register
+//    request built (0x7AAC80, called at 0x7A7028, held at +0xE8). That call goes to a builder of no job.
+//  * Others': the statues ride in the bloodstain lists. While connected (0x7F7A30) the update (0x7A6190 -> 0x7A9400)
+//    has a job ask for one every 120 s (the float at 0x12CCC84, 0x7A5D22) with one entry ([0x1C8B038] +0x154, 8) and
+//    +0x38 (0x40) in all (0x7A9C50), and the reply (0x7A9AC0) takes the entries of type 6: each header (0x38 bytes: the
+//    node packet's 0x30 and two server words) checked (0x7A7670: an author, an id, a map, a finite place in range, a
+//    finite facing, +0x2C below 2), its item made (0x7AA480, 0x50 bytes, +0x40 its 300 s) and added (0x7A6610: the same
+//    author and id merged away). The update drops a linked game's statue when its seconds are spent and keeps at most
+//    +0x38.
+// Here the linked games' statues are kept (as the server kept them) and handed over as the reply's entries at the
+// game's interval, 8 a round, the map we are in first.
 #include "pulldb.h"
 
 #include "game.h"
@@ -155,6 +170,7 @@ constexpr uintptr_t kParamListTotal = 0x50;                                     
 
 constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
 bool g_ghosts_off = false;            // the ghost upload's call did not match this build: no ghosts carried
+bool g_statues_off = false;           // the statue register's call did not match this build: no statues carried
 
 constexpr uintptr_t kStainDbAt = 0xB60;  // FrpgNetBloodStainDb (PTDE +0xB44)
 constexpr uintptr_t kStainItemsHead = 0x28, kStainItemsCap = 0x38, kStainOwnHead = 0x48, kStainListEvery = 0xBC;
@@ -188,6 +204,22 @@ constexpr uintptr_t kStainFromRecord = 0x7A1610;  // (item, record, 0, 0)
 constexpr uintptr_t kStainAdd = 0x79ECD0;         // (db, item) -> the item if it went in (else freed)
 constexpr uintptr_t kGameAlloc = 0xCC3E10;        // (size, alignment, heap), as at 0x79F2DD
 constexpr uintptr_t kGameHeapVar = 0x1B68F70;
+
+constexpr uintptr_t kStatueDbAt = 0xB70;  // FrpgNetSpiritualStatueDb (PTDE +0xB4C)
+constexpr uintptr_t kStatueItemsHead = 0x28, kStatueOwnHead = 0x48, kStatueMenuAt = 0x88;
+constexpr uintptr_t kStatueAuthor = 0x08, kStatueId = 0x18;  // an item's (0x50 bytes)
+constexpr size_t kStatueItemSize = 0x50, kStatueHeaderSize = 0x38;
+constexpr size_t kStatuesKept = 0x40;               // the database's +0x38: the most it keeps
+constexpr uint32_t kStatuesPerList = 8;             // the list request's count (0x7A9C50)
+constexpr uintptr_t kStatueListEvery = 0x12CCC84;   // float 120: the list job's interval (0x7A5D22)
+constexpr uintptr_t kStatueHeaderCheck = 0x7A7670;  // (db, header) -> the reply's check
+constexpr uintptr_t kStatueFromHeader = 0x7AA480;   // (item, header)
+constexpr uintptr_t kStatueMenu = 0x7AA640;         // (item, the debug menu's node, db +0x88; none when 0)
+constexpr uintptr_t kStatueAdd = 0x7A6610;          // (db, item) -> the item, the one it merged into, or 0 (freed)
+// Our statue's register request: call 0x7AAC80 (rcx = the item, rdx = the job's holder).
+constexpr uintptr_t kStatueRegisterCall = 0x7A7028;
+constexpr uintptr_t kStatueRegister = 0x7AAC80;
+static const uint8_t kStatueRegisterCallCode[5] = {0xE8, 0x53, 0x3C, 0x00, 0x00};
 
 constexpr uintptr_t kGhostDbAt = 0xB50;  // FrpgNetWanderingGhostDb (PTDE +0xB3C)
 constexpr uintptr_t kGhostItemsHead = 0x28;
@@ -353,6 +385,74 @@ bool add_stain_record(uintptr_t db, const uint8_t* record) {
 int32_t param_int(uintptr_t row, uintptr_t at, int32_t fallback) {
     int32_t v = 0;
     return row && read(row + at, &v) && v > 0 && v <= 1000 ? v : fallback;
+}
+
+uintptr_t statue_db() {
+    uintptr_t dbs = 0, db = 0;
+    return read_ptr(va(kNetDbsVar), &dbs) && dbs && read_ptr(dbs + kStatueDbAt, &db) ? db : 0;
+}
+
+struct KeptStatue {
+    std::vector<uint8_t> header;  // kStatueHeaderSize bytes: the node packet's and no server words
+    uint32_t map;
+    double arrived;
+};
+std::map<std::pair<uint64_t, uint64_t>, KeptStatue> g_statues;  // game thread: by (author, id)
+
+// A statue into the game's items as the reply's entry goes (0x7A9AC0): its header checked, the item made on the
+// game's heap (0x50 bytes, 8, as there), its debug menu node, then added.
+bool add_statue_header(uintptr_t db, const uint8_t* header) {
+    __try {
+        if (!reinterpret_cast<bool (*)(uintptr_t, const uint8_t*)>(va(kStatueHeaderCheck))(db, header)) return false;
+        uintptr_t heap = 0, menu = 0;
+        if (!read_ptr(va(kGameHeapVar), &heap) || !heap) return false;
+        const uintptr_t item =
+            reinterpret_cast<uintptr_t (*)(size_t, size_t, uintptr_t)>(va(kGameAlloc))(kStatueItemSize, 8, heap);
+        if (!item) return false;
+        reinterpret_cast<uintptr_t (*)(uintptr_t, const uint8_t*)>(va(kStatueFromHeader))(item, header);
+        read_ptr(db + kStatueMenuAt, &menu);
+        reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(va(kStatueMenu))(item, menu);
+        return reinterpret_cast<uintptr_t (*)(uintptr_t, uintptr_t)>(va(kStatueAdd))(db, item) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// One list round for the statues: those kept and not in the game's list, the map we are in first, 8 at most.
+// Returns how many went in; -1 if none is kept.
+int deliver_statues(uintptr_t db) {
+    if (g_statues.empty()) return -1;
+    std::set<std::pair<uint64_t, uint64_t>> have;
+    each_value(db + kStatueItemsHead, [&](uintptr_t item) {
+        uint8_t author[16];
+        uint64_t id = 0;
+        if (read(item + kStatueAuthor, author, sizeof(author)) && read(item + kStatueId, &id)) {
+            have.insert({pullitems::author_id(author), id});
+        }
+    });
+    uintptr_t dbs = 0;
+    uint32_t here = 0xFFFFFFFF;
+    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
+    std::vector<const KeptStatue*> ours, others;
+    for (const auto& k : g_statues) {
+        if (!have.count(k.first)) (k.second.map == here ? ours : others).push_back(&k.second);
+    }
+    static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() * 11));
+    std::shuffle(ours.begin(), ours.end(), rng);
+    std::shuffle(others.begin(), others.end(), rng);
+    ours.insert(ours.end(), others.begin(), others.end());
+    int added = 0, here_added = 0;
+    for (const KeptStatue* k : ours) {
+        if (added >= static_cast<int>(kStatuesPerList)) break;
+        if (!add_statue_header(db, k->header.data())) continue;
+        ++added;
+        if (k->map == here) ++here_added;
+    }
+    if (added) {
+        LOG_INFO("[coop] Online extras: %d curse statue(s) of other Prepare to Co-op players went into our game's list "
+                 "(%d in the map we are in; %zu kept)", added, here_added, g_statues.size());
+    }
+    return added;
 }
 
 uintptr_t ghost_db() {
@@ -676,6 +776,15 @@ bool install() {
         LOG_INFO("[coop] Online extras: wandering ghosts too; ours go to the Prepare to Co-op games we are linked "
                  "with, and theirs come into our game's list as they arrive");
     }
+    if (!redirect_call(kStatueRegisterCall, kStatueRegister, reinterpret_cast<void*>(&hk_register))) {
+        LOG_ERROR("[coop] Online extras: the game's curse statue register (0x%llX) does not match this build (%s); "
+                  "curse statues are not carried", static_cast<unsigned long long>(kStatueRegisterCall),
+                  last_error());
+        g_statues_off = true;
+    } else {
+        LOG_INFO("[coop] Online extras: curse statues too; ours go to the Prepare to Co-op games we are linked with, "
+                 "and theirs come into our game's list at its own interval");
+    }
     if (ok) {
         LOG_INFO("[coop] Online extras: messages are written here too; ours go to the Prepare to Co-op games we are "
                  "linked with, and theirs come into our game's list at its own interval and counts");
@@ -696,7 +805,11 @@ bool install() {
         watch(kGhostUploadCall, "the wandering ghost upload's call", kGhostUploadCallCode,
               sizeof(kGhostUploadCallCode));
     }
-    return ok && stains && !g_ghosts_off;
+    if (!g_statues_off) {
+        watch(kStatueRegisterCall, "the curse statue register's call", kStatueRegisterCallCode,
+              sizeof(kStatueRegisterCallCode));
+    }
+    return ok && stains && !g_ghosts_off && !g_statues_off;
 }
 
 std::vector<std::vector<uint8_t>> own_messages() {
@@ -835,6 +948,41 @@ void stain_received(const uint8_t* data, size_t size) {
     }
 }
 
+std::vector<std::vector<uint8_t>> own_statues() {
+    std::vector<std::vector<uint8_t>> out;
+    const uintptr_t db = statue_db();
+    const uint64_t me = steam::self();
+    if (!db || !me || g_statues_off) return out;
+    uint8_t zero[16] = {};
+    uint8_t mine[16];
+    pullitems::put_author(mine, me);
+    each_value(db + kStatueOwnHead, [&](uintptr_t rec) {
+        std::vector<uint8_t> s(pullitems::kStatueSize);
+        if (!read(rec, s.data(), s.size())) return;
+        if (std::memcmp(s.data(), zero, 16) != 0 && std::memcmp(s.data(), mine, 16) != 0) return;
+        std::memcpy(s.data() + pullitems::kAuthorAt, mine, sizeof(mine));
+        if (pullitems::statue_ok(s.data(), s.size(), me)) out.push_back(std::move(s));
+    });
+    return out;
+}
+
+void statue_received(const uint8_t* data) {
+    uint64_t id = 0;
+    std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
+    KeptStatue& k = g_statues[std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id)];
+    k.header.assign(kStatueHeaderSize, 0);
+    std::memcpy(k.header.data(), data, pullitems::kStatueSize);
+    std::memcpy(&k.map, data + pullitems::kMapAt, sizeof(k.map));
+    k.arrived = now();
+    while (g_statues.size() > kStatuesKept) {
+        auto oldest = g_statues.begin();
+        for (auto it = g_statues.begin(); it != g_statues.end(); ++it) {
+            if (it->second.arrived < oldest->second.arrived) oldest = it;
+        }
+        g_statues.erase(oldest);
+    }
+}
+
 std::vector<uint8_t> own_ghost() {
     static uintptr_t last_item = 0;
     static uint64_t last_id = 0;
@@ -916,7 +1064,7 @@ bool ghost_received(const uint8_t* data, size_t size) {
 }
 
 void tick() {
-    static double next = 0, next_stains = 0;
+    static double next = 0, next_stains = 0, next_statues = 0;
     if (!g_installed || !game::in_game()) return;
     log_net_state();
     watch_patches();
@@ -936,6 +1084,14 @@ void tick() {
             if (!read(db + kStainListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
             const int added = deliver_stains(db);
             next_stains = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+        }
+    }
+    if (now() >= next_statues && !g_statues_off) {
+        if (const uintptr_t db = statue_db()) {
+            float every = 0;
+            if (!read(va(kStatueListEvery), &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
+            const int added = deliver_statues(db);
+            next_statues = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
         }
     }
 }

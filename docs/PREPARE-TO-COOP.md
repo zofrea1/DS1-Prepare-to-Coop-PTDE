@@ -1561,12 +1561,39 @@ has made it a member. Lobbies carry `ptdesc_edition` (`ptde` or `dsr`).
 ### Online extras
 
 Remastered's network databases are fed by FromSoftware's servers, which the cut-off stops, so the mod feeds them from
-other Prepare to Co-op games: messages, bloodstains, ghosts, vagrants, the bells, miracle resonance, curse statues and
-the Gravelord Servants' invitations travel as the mod's own messages (`NetExtra`) between the games of a session and
-between linked games. Every 60 s a Remastered game's own lobby search picks up to three other Prepare to Co-op games to
-link with (protocol 10 lobbies of either edition, the same version, that carry `ptdesc_links`), and publishes them as
-`ptdesc_links`. A link is mutual: the games it picked, and up to eight whose lobbies name it, are let in, and they send
-each other only `NetExtra`.
+other Prepare to Co-op games: messages, bloodstains, ghosts, curse statues, vagrants, the bells, miracle resonance and
+bonfire kindling travel as the mod's own messages (`NetExtra`) between the games of a session and between linked games.
+Every 60 s a Remastered game's own lobby search picks up to three other Prepare to Co-op games to link with (protocol
+10 lobbies of either edition, the same version, that carry `ptdesc_links`), and publishes them as `ptdesc_links`. A
+link is mutual: the games it picked, and up to eight whose lobbies name it, are let in, and they send each other only
+`NetExtra`.
+
+The Gravelord Servants' invitations are not among them, as no Prepare to Co-op game of 2.8.0 or later sends one. Either
+edition's game sends its invitation (Prepare to Die Edition: to its linked nodes; Remastered: its Gravelord requests to
+FromSoftware's server) only while its player has state effect 185, the Eye of Death's (SpEffect 16, which the eye's
+use gives), and the mod takes the eye's use for its own knock on other worlds (2.8.0, the README's Covenants) before
+the game's use runs, in both editions.
+
+Messages, bloodstains, ghosts and curse statues were the server's lists on Remastered: the game asked for them while
+online and registered its own there (`pulldb.cpp`). Every item goes in Prepare to Die Edition's node packet layout, at
+most 0x400 bytes, and a malformed one, or one whose author is not the game that sent it first, is dropped. A replay (a
+bloodstain's or a ghost's) goes as Prepare to Die Edition's form, stored uncompressed in a zlib stream that both games'
+inflate reads, and each side converts it.
+
+- **Our own.** The game's register and upload requests build nothing, so nothing goes to a server. Writing a message,
+  leaving a bloodstain at death and touching one work offline: the game's own connection tests are jumped past there
+  (the game itself stays offline), and the message menu's write, which the game set up only while online, is set up
+  offline too. Our messages (the game keeps six), our last bloodstain, our newest ghost (the game records one every
+  25 s) and our curse statues go once to every linked game, and on from there, up to three links away from ours.
+- **The others'.** Messages and bloodstains are kept as the server kept them and handed to the game as its list
+  replies were, at the game's own list interval and with its per-area counts, the map we are in first; curse statues
+  the same, every 120 s, eight a round. A ghost lasts 40 s, so it goes into the game's list as it arrives. The game's
+  own checks run on each, and it plays, places and drops them by its own rules.
+- **Not carried:** a message's rating, which the game sends to the server by the message's server id.
+
+A Prepare to Die Edition game with `CrossPlay` on sends its own messages, last bloodstain, newest ghost and curse
+statues to its Remastered links and gives theirs to its game as a linked game's node packet; a Remastered game's curse
+statue is given again every 20 s, as a linked game sends its list.
 
 The links live in the world's lobby while the game hosts (its world open). Alone in its own world with the world closed,
 the game keeps an extras-only lobby for them instead (2.9.0): `ptdesc_extras` 1, the link keys, its edition

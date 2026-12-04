@@ -6,7 +6,7 @@
 // FromSoftware's server for and got in its list replies. The server is cut off (D50), so Prepare to Co-op stands in
 // for it: our own items go to the games we are linked with (session.cpp's carrier, NetExtra), and theirs come into our
 // game's lists as the server's replies did, at the game's own interval and per-area counts. Messages, bloodstains
-// (with the replay their ghost plays) and wandering ghosts (into the list as they come) for now.
+// (with the replay their ghost plays), wandering ghosts (into the list as they come) and curse statues.
 // PTDE twin: src/coop/pulldb.h (its node network carries the items between PTDE games; it hands its own to Remastered
 // games and takes theirs).
 
@@ -17,8 +17,8 @@
 namespace coop::pulldb {
 
 // Writes the patches (once, from the session's first frame): a message and a bloodstain written offline, a bloodstain
-// touched offline, and the register, replay and ghost upload requests kept from FromSoftware's server. False if this
-// build does not match.
+// touched offline, and the register, replay, ghost upload and statue register requests kept from FromSoftware's
+// server. False if this build does not match.
 bool install();
 
 // Game thread: our own messages (the game's list of those we wrote, at most its 6), each in PTDE's layout
@@ -46,8 +46,16 @@ std::vector<uint8_t> own_ghost();
 // once, as a list reply's entry, its replay in Remastered's form. False if the game turned it down.
 bool ghost_received(const uint8_t* data, size_t size);
 
-// Game thread, every frame: the messages and bloodstains kept go into the game's lists at their own list intervals
-// and per-area counts.
+// Game thread: our own curse statues (the statue database's own list) in PTDE's layout, with our Steam id as their
+// author.
+std::vector<std::vector<uint8_t>> own_statues();
+
+// Game thread: a linked game's curse statue (pullitems::statue_ok passed), kept for the game's next list rounds (the
+// newest 64).
+void statue_received(const uint8_t* data);
+
+// Game thread, every frame: the messages, bloodstains and curse statues kept go into the game's lists at their own
+// list intervals and counts.
 void tick();
 
 }  // namespace coop::pulldb

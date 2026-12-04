@@ -284,4 +284,22 @@ inline bool ghost_ok(const uint8_t* g, size_t size, uint64_t origin) {
     return stain_replay(g, size, replay) != 0;
 }
 
+// A curse statue (FrpgNetSpiritualStatueDbItem): where a player died of the curse their game makes one (PTDE 0xD78B10
+// -> 0xBD7350, Remastered 0x48A5A0 -> 0x7A8480), keeps it as its own, and the others' games show it for 300 s at a
+// time. It is carried as PTDE's kind-0 node packet of the statue database (0xBD7020 -> 0xBD4B30), 0x30 bytes: +0x00
+// author, +0x10 id, +0x18 map, +0x1C place, +0x28 facing, +0x2C and +0x2E two u16 (Remastered takes +0x2C below 2,
+// 0x7A7670; a death makes both 0).
+constexpr size_t kStatueSize = 0x30;
+constexpr uint8_t kStatueKind = 0;  // FrpgNetDbPacket +4 on PTDE (slot 1 0xBD7020 takes kind 0 only)
+
+// A curse statue from a linked game: its size, a place and facing, and its author is `origin`.
+inline bool statue_ok(const uint8_t* s, size_t size, uint64_t origin) {
+    if (!s || size != kStatueSize || !origin || author_id(s + kAuthorAt) != origin) return false;
+    uint64_t id = 0;
+    uint32_t map = 0;
+    std::memcpy(&id, s + kIdAt, sizeof(id));
+    std::memcpy(&map, s + kMapAt, sizeof(map));
+    return id && map_ok(map) && place_ok(s + kPosAt, s + kAngleAt);
+}
+
 }  // namespace pullitems

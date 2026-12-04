@@ -142,6 +142,11 @@ void test_nan_copy();  // diagnostics: an other player's character here put at (
 // HOST: only a world whose host's name holds it ("": any, as in play). RING: a ring id put on for the test (0: none).
 void test_forest(const char* map, const char* host, int ring);
 void test_invade(const char* host);  // an invasion that only takes a world whose host's name holds HOST ("": any)  // the host counts an invader that is not there (the blades of the Darkmoon's test)
+// Diagnostics (2.9.0): a machine whose remote control is on knocks with the Eye of Death only on the worlds of the
+// hosts a test named (HOSTS: comma-separated parts of host names, "" none: no world); test_eye_guard turns that on.
+void test_eye_guard();
+void test_eye_hosts(const char* hosts);
+bool test_eye_named();
 // FPS Unlock Settings changed an option (any thread): taken over on the next tick. The overhead display applies at
 // once; the rest when no session runs (at once when none does, else when it ends).
 void reconfigure(const Config& cfg);

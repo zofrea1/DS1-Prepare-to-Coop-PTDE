@@ -341,6 +341,15 @@ uint32_t floor_area() {
     return p && read(p + kPlayerFloorArea, &a) ? a : 0;
 }
 
+// The area a linked game's bloodstain, ghost or curse statue goes with here: its own, or none (its whole map) when
+// that is below 0 and not the one we stand in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and
+// Remastered gives some floors of a negative id an area of their own (0x3E56F0, by the map and the collision: m10_00's
+// -12 collisions 0x31 to 0x38 become 100010), so such a PTDE item would never be in the area of a Remastered player
+// standing beside it.
+uint32_t shown_area(uint32_t area, uint32_t here_area) {
+    return static_cast<int32_t>(area) < 0 && area != here_area ? 0 : area;
+}
+
 // The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's
 // own list holds it while we play, with the area of the floor we stand on then when the item is in the map we are in:
 // made then, it was made beside us (a message at the place found, a bloodstain or curse statue where we died, a ghost
@@ -521,8 +530,8 @@ bool add_statue_header(uintptr_t db, const uint8_t* header) {
 
 // One list round for the statues: those kept and not in the game's list, 8 at most (0x7A9C50 asks for one entry,
 // the area we stand in, 8). One with an area comes only while we stand in it; one with none (from a save, or from a
-// build before 2026-12-04) comes from any map as all did before, those of the map we are in first. Returns how many
-// went in; -1 if none is kept.
+// build before 2026-12-04; or below 0 and not ours, shown_area) comes from any map as all did before, those of the
+// map we are in first. Returns how many went in; -1 if none is kept.
 int deliver_statues(uintptr_t db) {
     if (g_statues.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -540,8 +549,8 @@ int deliver_statues(uintptr_t db) {
     std::vector<const KeptStatue*> area, ours, others;
     for (const auto& k : g_statues) {
         if (have.count(k.first)) continue;
-        if (k.second.area) {
-            if (k.second.area == here_area) area.push_back(&k.second);
+        if (const uint32_t a = shown_area(k.second.area, here_area)) {
+            if (a == here_area) area.push_back(&k.second);
         } else {
             (k.second.map == here ? ours : others).push_back(&k.second);
         }
@@ -558,7 +567,7 @@ int deliver_statues(uintptr_t db) {
         if (!add_statue_header(db, k->header.data())) continue;
         ++added;
         if (k->map == here) ++here_added;
-        if (k->area) ++area_added;
+        if (k->area && k->area == here_area) ++area_added;
     }
     if (added) {
         LOG_INFO("[coop] Online extras: %d curse statue(s) of other Prepare to Co-op players went into our game's list "
@@ -606,12 +615,12 @@ uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* dat
 // for each area; the placed counts 0x79EE00 makes beside them are not read there), at most its total (+0x5C, else
 // 0x20). The game asks for the area we stand in and the server's list of others near it, which 0x7F1070 fills only
 // online: here that list is empty, so a stain with an area comes only while we stand in its area (an online player
-// also got those of the areas near). A stain with no area (from a save, or from a build before 2026-12-04) comes as
-// all did before: that count for each map, the map we are in first. Those already in the game's list are left out
-// (the add would merge them: 0x79ECD0, the same author and id); the game's update drops others' oldest above its own
-// cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held stains, as a message area does
-// (0x79B220), so a map holding the count took no new stain while those stayed placed (a placed stain's time does not
-// run, 0x7A1860; our own does not either).
+// also got those of the areas near). A stain with no area (from a save, or from a build before 2026-12-04; or below 0
+// and not ours, shown_area) comes as all did before: that count for each map, the map we are in first. Those already
+// in the game's list are left out (the add would merge them: 0x79ECD0, the same author and id); the game's update
+// drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held
+// stains, as a message area does (0x79B220), so a map holding the count took no new stain while those stayed placed
+// (a placed stain's time does not run, 0x7A1860; our own does not either).
 int deliver_stains(uintptr_t db) {
     if (g_stains.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -625,8 +634,9 @@ int deliver_stains(uintptr_t db) {
     std::map<std::pair<uint32_t, uint32_t>, std::vector<const KeptStain*>> groups;  // by map and area (0: none)
     std::map<const KeptStain*, std::pair<uint64_t, uint64_t>> keys;
     for (const auto& k : g_stains) {
-        if (have.count(k.first) || (k.second.area && k.second.area != here_area)) continue;
-        groups[{k.second.map, k.second.area}].push_back(&k.second);
+        const uint32_t a = shown_area(k.second.area, here_area);
+        if (have.count(k.first) || (a && a != here_area)) continue;
+        groups[{k.second.map, a}].push_back(&k.second);
         keys[&k.second] = k.first;
     }
     const uintptr_t row = network_param();
@@ -1359,7 +1369,7 @@ int deliver_ghosts(uintptr_t db, bool areas) {
 GhostFate ghost_received(const uint8_t* data, size_t size) {
     const uintptr_t db = ghost_db();
     if (!db || g_ghosts_off) return GhostFate::kTurnedDown;
-    const uint32_t area = pullitems::stain_area(data, size);
+    const uint32_t area = shown_area(pullitems::stain_area(data, size), pullitems::area_value(floor_area()));
     if (!area && lists_open()) return hand_ghost(db, data, size) ? GhostFate::kIn : GhostFate::kTurnedDown;
     WaitingGhost& g = g_ghosts_waiting[pullitems::author_id(data + pullitems::kAuthorAt)];
     g.data.assign(data, data + size);

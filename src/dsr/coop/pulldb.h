@@ -49,11 +49,12 @@ void stain_received(const uint8_t* data, size_t size);
 // game's inflate runs once for each of our ghosts.
 std::vector<uint8_t> own_ghost();
 
-// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes). One with no area goes into
-// the game's list at once, as a list reply's entry, its replay in Remastered's form; one with an area waits for the
-// game's ghost list round while we stand in that area (the game asks for its own area's only), and while the game
-// asks for no lists (an arena quick match, or a floor of no area: 0x7F7A30) every one waits. The newest of each
-// writer waits, at most the seconds it lasts.
+// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes). One with no area (or one
+// below 0 that is not ours: a PTDE floor's id Remastered may give another) goes into the game's list at once, as a
+// list reply's entry, its replay in Remastered's form; one with an area waits for the game's ghost list round while
+// we stand in that area (the game asks for its own area's only), and while the game asks for no lists (an arena quick
+// match, or a floor of no area: 0x7F7A30) every one waits. The newest of each writer waits, at most the seconds it
+// lasts.
 enum class GhostFate { kIn, kTurnedDown, kWaits };
 GhostFate ghost_received(const uint8_t* data, size_t size);
 

@@ -1022,6 +1022,25 @@ constexpr size_t kSignTag = offsetof(protocol::SignFloorMsg, tag);
 static_assert(offsetof(protocol::InfoMore5, floor_index) == kInfoFloor + 4, "kInfo floor: map, index");
 static_assert(offsetof(protocol::SignFloorMsg, floor_index) == kSignFloor + 4, "kSign floor: map, index");
 
+// A bonfire PTC names by its warp id (the bonfire's character entity + 2000): kWelcome (where a joiner stands and its
+// respawn), kState (the host's last bonfire), kBonfireWarp and kHomeward (where the guests go), kTravel (where a
+// guest asks the host to take everyone) and kCutFollow (the respawn a cutscene set). Remastered registers one bonfire
+// PTDE's maps lack (2026-12-04, every map's event 0 compared: 2009[03] RegisterBonfire): the Catacombs' third,
+// 1302962 (object o0200_0003 1301962, character c1000_0003 1300962, flag 11300976, at (21.4, -157.5, 250.7)). A PTDE
+// game sent there loads m13_00 at the map's default spot (5, 3, -20), a fall to death, and a PTDE guest takes the
+// host's bonfire as its respawn (the deaths after it end there too). Toward PTDE it is named as the bonfire of that
+// map a PTDE game has nearest it, the Catacombs' first (1302960, 65 m off).
+constexpr size_t kWelcomeBonfire = offsetof(protocol::Welcome, bonfire);
+constexpr size_t kStateBonfire = offsetof(protocol::StateMsg, bonfire);
+constexpr size_t kWarpBonfire = offsetof(protocol::BonfireMsg, bonfire);
+constexpr size_t kHomewardBonfire = offsetof(protocol::HomewardMsg, bonfire);
+constexpr size_t kTravelBonfire = offsetof(protocol::TravelMsg, bonfire);
+constexpr size_t kCutBonfire = offsetof(protocol::CutFollowMsg, bonfire);
+struct BonfireStandIn {
+    int32_t dsr, ptde;
+};
+constexpr BonfireStandIn kDsrOnlyBonfire[] = {{1302962, 1302960}};
+
 // A floor {map, place among the map's collisions} at `at`: the other game's place, or none (-1, -1) when it lacks
 // that collision.
 void floor_remap(std::vector<uint8_t>& m, size_t at, bool to_dsr) {
@@ -1049,10 +1068,23 @@ bool Translator::ptc_remaps(uint8_t type) {
     case protocol::kBulletAim:
     case protocol::kAnimDone:
     case protocol::kItemDrop:
+    case protocol::kWelcome:
+    case protocol::kState:
+    case protocol::kBonfireWarp:
+    case protocol::kHomeward:
+    case protocol::kTravel:
+    case protocol::kCutFollow:
         return true;
     default:
         return false;
     }
+}
+
+int32_t Translator::ptde_bonfire(int32_t bonfire) {
+    for (const BonfireStandIn& b : kDsrOnlyBonfire) {
+        if (b.dsr == bonfire) return b.ptde;
+    }
+    return bonfire;
 }
 
 Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char** why, int* left_out) const {
@@ -1181,6 +1213,24 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
     case protocol::kInfo:
         if (m.size() >= kInfoFloor + 8) floor_remap(m, kInfoFloor, to_dsr);
         break;
+    case protocol::kWelcome:
+    case protocol::kState:
+    case protocol::kBonfireWarp:
+    case protocol::kHomeward:
+    case protocol::kTravel:
+    case protocol::kCutFollow: {
+        const uint8_t t = m[offsetof(protocol::Header, type)];
+        const size_t at = t == protocol::kWelcome       ? kWelcomeBonfire
+                          : t == protocol::kState       ? kStateBonfire
+                          : t == protocol::kBonfireWarp ? kWarpBonfire
+                          : t == protocol::kHomeward    ? kHomewardBonfire
+                          : t == protocol::kTravel      ? kTravelBonfire
+                                                        : kCutBonfire;
+        if (!to_dsr && m.size() >= at + 4) {
+            wr32(m, at, static_cast<uint32_t>(ptde_bonfire(static_cast<int32_t>(rd32(m, at)))));
+        }
+        break;
+    }
     case protocol::kSign:
         if (m.size() >= sizeof(protocol::SignFloorMsg) && rd32(m, kSignTag) == protocol::kSignFloorTag) {
             floor_remap(m, kSignFloor, to_dsr);

@@ -994,6 +994,53 @@ void test_ptc_messages() {
 
 // The design's other rows of section 8: Remastered-only entities and bullets dropped toward PTDE, floor items' floors
 // (type 42 entries and kItemDrop) remapped, animation ids passed as they are.
+// Remastered's own Catacombs bonfire 1302962 is named as 1302960 toward PTDE in every PTC message naming a bonfire;
+// other bonfires, and the way in, are left alone.
+void test_bonfires() {
+    Run r;
+    auto bonfire_at = [](const std::vector<uint8_t>& m, size_t at) { return static_cast<int32_t>(at32(m, at)); };
+    check(Translator::ptde_bonfire(1302962) == 1302960 && Translator::ptde_bonfire(1302961) == 1302961 &&
+              Translator::ptde_bonfire(-1) == -1,
+          "ptde_bonfire: 1302962 -> 1302960, others kept");
+    protocol::WelcomeMore2 w{};
+    w.more.w.h.magic = protocol::kMagic;
+    w.more.w.h.type = protocol::kWelcome;
+    w.more.w.bonfire = 1302962;
+    w.more.w.map = 0x0D000000;
+    w.arrival = protocol::kArrivalBonfire;
+    std::vector<uint8_t> wm(reinterpret_cast<const uint8_t*>(&w), reinterpret_cast<const uint8_t*>(&w) + sizeof(w));
+    std::vector<uint8_t> w1 = wm;
+    check(Translator::ptc_remaps(protocol::kWelcome) && r.t.ptc_message(w1, false, nullptr) == Verdict::Ok &&
+              bonfire_at(w1, offsetof(protocol::Welcome, bonfire)) == 1302960 && w1.size() == wm.size(),
+          "kWelcome to PTDE: the host's bonfire 1302962 -> 1302960");
+    std::vector<uint8_t> w2 = wm;
+    check(r.t.ptc_message(w2, true, nullptr) == Verdict::Ok && w2 == wm, "kWelcome from PTDE: unchanged");
+    protocol::HomewardMsg h{};
+    h.h.magic = protocol::kMagic;
+    h.h.type = protocol::kHomeward;
+    h.bonfire = 1302962;
+    h.bone = 1;
+    std::vector<uint8_t> hm(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
+    check(r.t.ptc_message(hm, false, nullptr) == Verdict::Ok &&
+              bonfire_at(hm, offsetof(protocol::HomewardMsg, bonfire)) == 1302960 && hm.back() == 1,
+          "kHomeward to PTDE: 1302962 -> 1302960, the trip's cost kept");
+    protocol::StateMsg st{};
+    st.h.magic = protocol::kMagic;
+    st.h.type = protocol::kState;
+    st.bonfire = 1022960;
+    std::vector<uint8_t> sm(reinterpret_cast<const uint8_t*>(&st), reinterpret_cast<const uint8_t*>(&st) + sizeof(st));
+    std::vector<uint8_t> s1 = sm;
+    check(r.t.ptc_message(s1, false, nullptr) == Verdict::Ok && s1 == sm,
+          "kState to PTDE with Firelink's bonfire: unchanged");
+    for (uint8_t t : {protocol::kBonfireWarp, protocol::kTravel}) {
+        std::vector<uint8_t> b = ptc_head(t);
+        add32(b, 1302962);
+        b.push_back(0);
+        check(r.t.ptc_message(b, false, nullptr) == Verdict::Ok && bonfire_at(b, sizeof(protocol::Header)) == 1302960,
+              "kBonfireWarp / kTravel to PTDE: 1302962 -> 1302960");
+    }
+}
+
 void test_ptc_entities_bullets_floors() {
     Run r;
     Run plain;
@@ -1423,6 +1470,7 @@ int main() {
     test_handles_19_39_50();
     test_handles_20_21_48_49_53();
     test_ptc_messages();
+    test_bonfires();
     test_ptc_entities_bullets_floors();
     test_stains();
     test_ghosts();

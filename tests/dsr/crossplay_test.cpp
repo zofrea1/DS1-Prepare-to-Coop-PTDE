@@ -1039,6 +1039,42 @@ void test_bonfires() {
         check(r.t.ptc_message(b, false, nullptr) == Verdict::Ok && bonfire_at(b, sizeof(protocol::Header)) == 1302960,
               "kBonfireWarp / kTravel to PTDE: 1302962 -> 1302960");
     }
+    // Lights, Kindles and the host's kindling name the bonfire's object: Remastered's own (1301962) is left out.
+    for (uint8_t t : {protocol::kBonfireLit, protocol::kBonfireKindle}) {
+        std::vector<uint8_t> b = ptc_head(t);
+        add32(b, 1301962);
+        std::vector<uint8_t> b2 = b;
+        check(Translator::ptc_remaps(t) && r.t.ptc_message(b, false, nullptr) == Verdict::Drop &&
+                  r.t.ptc_message(b2, true, nullptr) == Verdict::Ok,
+              "kBonfireLit / kBonfireKindle of Remastered's own bonfire: dropped toward PTDE only");
+        std::vector<uint8_t> c = ptc_head(t);
+        add32(c, 1301960);
+        const std::vector<uint8_t> c0 = c;
+        check(r.t.ptc_message(c, false, nullptr) == Verdict::Ok && c == c0,
+              "kBonfireLit / kBonfireKindle of the Catacombs' first bonfire: unchanged");
+    }
+    auto points = [](std::vector<uint8_t>& m, int32_t object, int16_t a) {
+        add32(m, static_cast<uint32_t>(object));
+        add32(m, static_cast<uint16_t>(a));  // a, b 0
+        add32(m, 1);                         // level 1, pad
+    };
+    std::vector<uint8_t> k = ptc_head(protocol::kBonfires);
+    points(k, 1021960, 20);
+    points(k, 1301962, 10);
+    points(k, 1301960, 10);
+    const std::vector<uint8_t> k0 = k;
+    int left = 0;
+    const size_t first = sizeof(protocol::Header);
+    check(Translator::ptc_remaps(protocol::kBonfires) && r.t.ptc_message(k, false, nullptr, &left) == Verdict::Ok &&
+              left == 1 && k.size() == first + 24 && bonfire_at(k, first) == 1021960 &&
+              bonfire_at(k, first + 12) == 1301960 && at32(k, first + 16) == 10,
+          "kBonfires to PTDE: Remastered's own bonfire's record left out, the others kept in order");
+    std::vector<uint8_t> k2 = k0;
+    check(r.t.ptc_message(k2, true, nullptr, &left) == Verdict::Ok && k2 == k0 && left == 0,
+          "kBonfires from PTDE: unchanged");
+    std::vector<uint8_t> k3 = ptc_head(protocol::kBonfires);
+    check(r.t.ptc_message(k3, false, nullptr) == Verdict::Ok && k3.size() == sizeof(protocol::Header),
+          "kBonfires with no records: unchanged");
 }
 
 void test_ptc_entities_bullets_floors() {

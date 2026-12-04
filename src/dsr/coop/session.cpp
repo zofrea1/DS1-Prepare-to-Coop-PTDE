@@ -10712,7 +10712,8 @@ void send_bonfire_warp(int bonfire) {
     broadcast(m);
 }
 
-// The host: our bonfires' kindling, to one co-op guest (to = 0: to everyone; invaders' games leave it).
+// The host: our bonfires' kindling, to one co-op guest (to = 0: to everyone; invaders' games leave it). Through
+// send_msg: a PTDE guest's copy leaves out our own Catacombs bonfire (crossplay::ptc_message).
 void send_bonfires(uint64_t to) {
     const std::vector<uint8_t> pts = world::bonfire_points();
     std::vector<uint8_t> msg(sizeof(Header) + pts.size());
@@ -10720,7 +10721,7 @@ void send_bonfires(uint64_t to) {
     std::memcpy(msg.data(), &h, sizeof(h));
     if (!pts.empty()) std::memcpy(msg.data() + sizeof(h), pts.data(), pts.size());
     if (to) {
-        steam::send(to, msg.data(), static_cast<uint32_t>(msg.size()), true);
+        send_msg(to, msg.data(), static_cast<uint32_t>(msg.size()), true);
     } else {
         broadcast_raw(msg.data(), static_cast<uint32_t>(msg.size()), true);
     }

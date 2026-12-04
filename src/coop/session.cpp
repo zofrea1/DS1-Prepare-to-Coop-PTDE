@@ -70,6 +70,7 @@ void knock_heard(uint64_t from);
 // and none is made while none is named.
 void test_worlds(std::vector<uint64_t>* found, const char* what);  // leaves the named hosts' worlds (all, off a test)
 bool test_search_held(const char* what);  // a test machine with no host named: true, in the log (search nothing)
+bool test_knock_refused(uint64_t from);   // a test machine: a knock from a player the test did not name
 
 namespace {
 
@@ -3177,6 +3178,8 @@ void host_answer(const Pending& p) {
         LOG_INFO("[coop] %s knocked during a boss fight: %s", p.invade ? "An invader" : "A guest",
                  p.invade ? "refused" : "told to come back after it");
     }
+    // A test machine lets in only the named test hosts' players (test_knock_refused), answered as a full world.
+    if (w.status == kOk && test_knock_refused(p.from)) w.status = kFull;
     // Between maps or at the title screen there is no world to arrive in yet, and none while our death waits
     // (spectating): the joiner asks again. What made us busy goes into the log line below, in words.
     std::string busy;
@@ -12076,8 +12079,7 @@ std::string lobby_host_lower(uint64_t lobby) {
     return name;
 }
 
-bool test_eye_host(uint64_t lobby) {
-    const std::string name = lobby_host_lower(lobby);
+bool test_named(const std::string& name) {  // `name` in lower case
     size_t at = 0;
     while (at < g_test_eye_hosts.size()) {
         const size_t end = std::min(g_test_eye_hosts.find(',', at), g_test_eye_hosts.size());
@@ -12087,6 +12089,8 @@ bool test_eye_host(uint64_t lobby) {
     }
     return false;
 }
+
+bool test_eye_host(uint64_t lobby) { return test_named(lobby_host_lower(lobby)); }
 }  // namespace
 
 void test_eye_guard() {
@@ -12094,7 +12098,7 @@ void test_eye_guard() {
     g_test_eye_guard = true;
     LOG_INFO("[diag] A test machine (the remote control is on): joins, invasions, group invasions, blades, Forest "
              "Hunters and the Eye of Death take only the worlds of the hosts `testhosts HOST[,HOST]` names, none while "
-             "none is");
+             "none is, and our world lets in only their players");
 }
 
 void test_eye_hosts(const char* hosts) {
@@ -12111,6 +12115,23 @@ bool test_search_held(const char* what) {
     static int lines = 0;
     if (++lines <= 30) {
         LOG_INFO("[diag] %s: a test machine with no test host named (testhosts HOST[,HOST]): nothing searched", what);
+    }
+    return true;
+}
+
+// A knock on our world (a co-op guest, an invader, a group's member, a blade, a Forest Hunter) on a test machine: only
+// from a player whose persona the test hosts name, none while none is (2.9.0, xplay24b: a test host with AllowInvaders
+// on let a stranger's invader in; invasions carry no password). It is answered as a full world, so their game moves on.
+bool test_knock_refused(uint64_t from) {
+    if (!g_test_eye_guard) return false;
+    const std::string persona = steam::persona(from);
+    std::string name = persona;
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (test_named(name)) return false;
+    static int lines = 0;
+    if (++lines <= 30) {
+        LOG_INFO("[diag] %s knocked: answered as a full world (a test machine lets in only players named like '%s')",
+                 persona.c_str(), g_test_eye_hosts.c_str());
     }
     return true;
 }

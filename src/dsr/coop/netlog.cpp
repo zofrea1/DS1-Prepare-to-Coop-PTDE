@@ -15,9 +15,11 @@
 //   left out: every item comes over Prepare to Co-op's own channel from a Prepare to Co-op game, and the Remastered
 //   game makes no node search of its own (steam.cpp). The Gravelord guard keeps its rule for the curse's end.
 // - Messages, bloodstains, ghosts, curse statues and the Gravelord invitations are pull databases on Remastered
-//   (online-extras-design.md section 3). Messages, bloodstains and ghosts are carried (pulldb.cpp): ours are logged
-//   as sent, the linked games' as they arrive. Curse statues and the Gravelord invitations are not carried yet: their
-//   lines come once the carrier hands them over.
+//   (online-extras-design.md section 3). Messages, bloodstains, ghosts and curse statues are carried (pulldb.cpp):
+//   ours are logged as sent, the linked games' as they arrive. No Prepare to Co-op game sends a Gravelord invitation:
+//   the game's update (0x7C1D60; PTDE 0xF9FA20) sends one only while the player has state effect 185 (0x404580;
+//   PTDE 0xDC02C0), the Eye of Death's SpEffect 16, and the mod takes the eye's use before the game's (coop.cpp,
+//   2.8.0). So nothing carries them; the invitations' lines stay for completeness.
 #include "netlog.h"
 
 #include "bells.h"

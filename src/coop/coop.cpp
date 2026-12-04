@@ -47,7 +47,6 @@
 
 #include "footik.h"
 #include "overlay.h"
-#include "../title.h"  // title_set_off
 #include "settingsmenu.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -59,6 +58,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 
 namespace {
 
@@ -68,25 +68,25 @@ bool g_installed = false;
 bool g_items = false;
 bool g_steam_hooked = false;
 
-// 2.9.0: the Steam app this run really is (steam::app_id(): ISteamUtils::GetAppID, once Steam is ready) against the app
-// the co-op asked for (the INI's SteamAppId, 480 by default, put in the environment before the game starts Steam). On
-// Steam they are always the same. A steam_api.dll that keeps the game on another app (support reports: "Steam ready:
-// app 211420" with 480 asked) cannot reach other players through Steam; the co-op showed as on and nothing worked.
-// It turns itself off for the run instead (app_off), on the first tick with Steam ready, before the session's tick
-// has made anything: no lobby, search, P2P, link, census or online extra (the tick's work stops), no co-op item is
-// given or can be used, the soapstones, the covenants' orbs and the Eye of Death say so, and the title screen keeps
-// the game's logo and movie (title_set_off; Steam is ready before the game makes its logo).
-// The game's own summons and invasions stay off (vanillamp), as they were put in at the start.
-// Not when the INI asks for the game's own app (211420) or none, nor when GetAppID answers 0.
-// Diagnostics: RemoteControl `fakeappid N` makes the comparison see app N (coop_fake_app_id).
-constexpr uint32_t kGameApp = 211420;  // Dark Souls: Prepare to Die Edition (Remastered: 570940)
-constexpr const wchar_t* kAppOffLine = L"Prepare to Co-op is off: this game's Steam cannot reach other players";
-std::atomic<uint32_t> g_fake_app{0};
-bool g_app_checked = false;  // the app Steam reports was compared (once)
-bool g_app_off = false;      // off for this run
-bool g_app_notice = false;   // the notice is on screen
-bool g_app_notice_in_game = false;
-ULONGLONG g_app_notice_at = 0;
+// 2.9.0: a Steam emulator (support reports: "Steam ready: app 211420, user ... (gse orca)" with 480 asked). Its
+// steam_api.dll answers the game's Steam calls itself and cannot connect to Steam's Spacewar (app 480), where Prepare
+// to Co-op's lobbies and P2P are, so no other player is ever found, while the co-op looked as it always does. Once
+// Steam is ready (steam_check), the official client is looked for: Steam's steamclient.dll, loaded from the Steam
+// folder the registry names (HKCU\Software\Valve\Steam SteamPath; with no SteamPath, the path steam_api loads it from,
+// ActiveProcess SteamClientDll). Proton (the Deck) counts as official: its prefix has the Steam folder, those keys and
+// steamclient there. No such module: the player is told once (the overlay's notice, the update check's kind) and the
+// log says so. The official client answering as another app than the one asked for is only logged. Nothing is turned
+// off: the co-op runs and tries as always, in any environment (PTDE's older versions included). The log line has the
+// evidence. Diagnostics: RemoteControl `fakeemu 1|0` makes the check see no official client (coop_fake_emu).
+#pragma comment(lib, "advapi32.lib")  // RegGetValueW
+constexpr const wchar_t* kClientDll = L"steamclient.dll";
+constexpr const wchar_t* kClientValue = L"SteamClientDll";
+std::atomic<int> g_fake_emu{-1};  // fakeemu: -1 not used, 1 no official client, 0 the check as it is
+int g_emu_checked = -2;           // the g_fake_emu the last check ran with (-2: none ran)
+bool g_emu_told = false;          // the notice was shown (once a run)
+bool g_emu_notice = false;        // it is on screen
+bool g_emu_notice_in_game = false;
+ULONGLONG g_emu_notice_at = 0;
 std::string g_save_report;
 
 // ---------------------------------------------------------------- the co-op save file
@@ -136,7 +136,6 @@ bool area_allows(int32_t id) {
 // Remastered Seamless Co-op's rules for when an item can be used (it replaces the game's check for these ids).
 int can_use(int32_t id) {
     using namespace coop;
-    if (g_app_off) return id >= items::kFirst && id <= items::kLast ? 0 : -1;  // off for the run (app_off)
     const bool in_session = session::in_session();
     const bool host = session::hosting();
     const bool invader = session::invader();
@@ -212,17 +211,6 @@ int can_use(int32_t id) {
 
 bool use_item(int32_t id) {
     using namespace coop;
-    if (g_app_off) {
-        // Off for the run (app_off): the soapstones, the covenants' orbs and the Eye of Death reach nobody, and are
-        // not used up (the game's UseGoods is not run); everything else is the game's own.
-        switch (id) {
-            case 100: case 101: case 102: case 109: case 111: case 113: case 114:
-                text::show(kAppOffLine);
-                return true;
-            default:
-                return false;
-        }
-    }
     if (knell::swallow_use(id)) return true;
     // The game's own summoning and invading are off (vanillamp.cpp): the soapstone or orb answers with a note and
     // keeps its effect (and a Cracked Red Eye Orb is not used up: the game's UseGoods, which takes it, is not run).
@@ -396,7 +384,7 @@ bool homeward_state() {
 // A bonfire rest: the co-op items the player lacks, the Crimson Blossoms wither, and the host remembers where
 // guests arrive.
 void before_rest() {
-    if (g_items && !g_app_off) {  // off for the run (app_off): no co-op item is given
+    if (g_items) {
         coop::items::grant_missing();
         wither_blossoms();
         coop::world::clear_death_debuff();
@@ -467,70 +455,78 @@ void tick_body() {
     }
 }
 
-// Off for the run (above): the log line, the title screen's art and the notice. The notice is the update check's kind:
-// on the title screen until a character is loaded, or 20 s when one already is.
-void app_turn_off(uint32_t asked, uint32_t seen, bool fake) {
-    g_app_off = true;
-    const uint64_t me = coop::steam::self();
-    LOG_ERROR("[coop] Prepare to Co-op is OFF for this run: this game's Steam (steam_api.dll) runs it as app %u, not "
-              "as app %u, the one Prepare to Co-op asked for (its SteamAppId setting); Steam user %016llx (%s)%s. Such "
-              "a Steam cannot reach other players: no lobbies, searches, P2P, links, census or online extras, and no "
-              "co-op items.",
-              seen, asked, static_cast<unsigned long long>(me), coop::steam::persona(me).c_str(),
-              fake ? " (RemoteControl fakeappid)" : "");
-    LOG_INFO("[coop] The game's own summons and invasions stay off (vanillamp), as at the start");
-    coop::steam::set_accept_check({});  // no P2P session is accepted
-    coop::steam::set_link_unmodded(false, &coop::netlog::link_count);  // LinkUnmoddedGames: no untagged searches
-    title_set_off();
-    coop::overlay::set_notice({L"Prepare to Co-op is off",
-                               L"This game's Steam (steam_api.dll) is not Steam, so it cannot reach other players.",
-                               L"Prepare to Co-op needs the Steam version of Dark Souls started through Steam."});
-    g_app_notice = true;
-    g_app_notice_in_game = coop::game::in_game();
-    g_app_notice_at = GetTickCount64();
+// ---------------------------------------------------------------- the Steam check (above)
+// A path as compared: full, long form, '\' separators, lower case, no separator at the end.
+std::wstring steam_check_path(std::wstring p) {
+    if (p.empty()) return p;
+    for (wchar_t& c : p) c = c == L'/' ? L'\\' : c;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 2, buf, nullptr);
+    if (n > 0 && n < MAX_PATH * 2) p = buf;
+    n = GetLongPathNameW(p.c_str(), buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) p = buf;
+    for (wchar_t& c : p) c = static_cast<wchar_t>(std::towlower(c));
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    return p;
 }
 
-// Before the tick's work, once Steam is ready: true while the co-op is off for the run.
-bool app_off() {
-    if (g_app_off) {
-        const bool gone = g_app_notice_in_game ? GetTickCount64() - g_app_notice_at > 20000 : coop::game::in_game();
-        if (g_app_notice && gone) {
+std::wstring steam_check_reg(const wchar_t* key, const wchar_t* value) {
+    wchar_t buf[MAX_PATH * 2] = {};
+    DWORD size = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return L"";
+    return buf;
+}
+
+std::string steam_check_text(const std::wstring& w) {
+    if (w.empty()) return "none";
+    char out[MAX_PATH * 3] = {};
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out, sizeof(out), nullptr, nullptr);
+    return out;
+}
+
+// Each tick: once Steam is ready (and again after `fakeemu`), the check and its log line; the notice's time.
+void steam_check() {
+    if (g_emu_notice) {
+        const bool gone = g_emu_notice_in_game ? GetTickCount64() - g_emu_notice_at > 20000 : coop::game::in_game();
+        if (gone) {
             coop::overlay::set_notice({});
-            g_app_notice = false;
+            g_emu_notice = false;
         }
-        return true;
     }
-    const uint32_t fake = g_fake_app.load();
-    if (g_app_checked && !fake) return false;
-    if (!coop::steam::ready()) return false;  // the session's tick waits for Steam too
-    const uint32_t asked = static_cast<uint32_t>(g_cfg.app_id);
-    const uint32_t seen = fake ? fake : coop::steam::app_id();
-    if (!fake) g_app_checked = true;
-    if (asked == 0 || asked == kGameApp || seen == 0 || seen == asked) {
-        if (fake) {
-            g_fake_app = 0;
-            LOG_INFO("[coop] fakeappid %u: app %u was asked for (no mismatch, or no check for it): Prepare to Co-op "
-                     "stays on", fake, asked);
-        }
-        return false;
-    }
-    if (fake && !coop::session::idle()) {
-        // Only fakeappid can come in a session (the first check comes before the session's first tick with Steam).
-        g_fake_app = 0;
-        LOG_INFO("[coop] fakeappid %u: refused in a session (leave it first)", fake);
-        return false;
-    }
-    app_turn_off(asked, seen, fake != 0);
-    return true;
+    const int fake = g_fake_emu.load();
+    if (fake == g_emu_checked || !coop::steam::ready()) return;
+    g_emu_checked = fake;
+    wchar_t module[MAX_PATH * 2] = {};
+    if (HMODULE client = GetModuleHandleW(kClientDll)) GetModuleFileNameW(client, module, MAX_PATH * 2);
+    const std::wstring steam_path = steam_check_reg(L"Software\\Valve\\Steam", L"SteamPath");
+    const std::wstring active = steam_check_reg(L"Software\\Valve\\Steam\\ActiveProcess", kClientValue);
+    const std::wstring m = steam_check_path(module), folder = steam_check_path(steam_path);
+    const bool in_folder = !m.empty() && !folder.empty() && m.compare(0, folder.size() + 1, folder + L"\\") == 0;
+    const bool official = fake != 1 && (in_folder || (folder.empty() && !m.empty() && m == steam_check_path(active)));
+    const uint32_t asked = static_cast<uint32_t>(g_cfg.app_id), seen = coop::steam::app_id();
+    const bool same_app = asked == 0 || seen == 0 || seen == asked;
+    LOG_INFO("[coop] Steam check: steamclient %s, SteamPath %s, ActiveProcess %s, app %u (asked %u)%s: %s",
+             steam_check_text(module).c_str(), steam_check_text(steam_path).c_str(), steam_check_text(active).c_str(),
+             seen, asked, fake == 1 ? " (RemoteControl fakeemu 1)" : "",
+             !official  ? "no official Steam client, a Steam emulator: the player is told (nothing is turned off)"
+             : same_app ? "the official Steam client"
+                        : "the official Steam client, as another app than the one asked for (only logged)");
+    if (official || g_emu_told) return;
+    g_emu_told = true;
+    coop::overlay::set_notice({L"Steam emulator detected",
+                               L"This game's steam_api.dll is a Steam emulator, not the Steam client.",
+                               L"Prepare to Co-op plays online through Steam's Spacewar (app 480),",
+                               L"which an emulator cannot connect to, so other players cannot be reached.",
+                               L"Start the Steam version of Dark Souls through the Steam client to play online."});
+    g_emu_notice = true;
+    g_emu_notice_in_game = coop::game::in_game();
+    g_emu_notice_at = GetTickCount64();
 }
 
 void tick() {
     if (!g_installed) return;
     __try {
-        if (app_off()) {
-            coop::stress::tick();  // diagnostics: the remote control's commands (the session's are held back)
-            return;
-        }
+        steam_check();
         tick_body();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static int reported = 0;
@@ -825,5 +821,4 @@ void coop_install(const CoopConfig& config) {
 }
 
 bool coop_enabled() { return g_enabled; }
-void coop_fake_app_id(uint32_t app) { g_fake_app = app; }
-bool coop_off_for_run() { return g_app_off; }
+void coop_fake_emu(bool on) { g_fake_emu = on ? 1 : 0; }

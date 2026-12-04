@@ -18,8 +18,6 @@
 //
 // See docs/PREPARE-TO-COOP.md for the design and the game functions involved.
 
-#include <cstdint>
-
 #include "config.h"
 
 // Remastered: dearxan's callback at the game's entry point, once Arxan is neutered and the FromSoftware server cut-off
@@ -30,11 +28,9 @@ void coop_install_early(const CoopConfig& config);
 void coop_install(const CoopConfig& config);
 // True while seamless co-op is switched on (settings), for other modules.
 bool coop_enabled();
-// Diagnostics (RemoteControl `fakeappid N`): the Steam app check (coop.cpp, app_off) sees app N in place of the one
-// Steam reports, once, on the next tick. A co-op turned off stays off for the run.
-void coop_fake_app_id(uint32_t app);
-// True once the co-op turned itself off for this run: Steam answers as another app than the one it asked for.
-bool coop_off_for_run();
+// Diagnostics (RemoteControl `fakeemu 1|0`): the Steam check (coop.cpp, steam_check) runs again on the next tick and
+// sees no official Steam client (true, as under a Steam emulator) or what is there (false).
+void coop_fake_emu(bool on);
 
 // Remastered (D33): what the game must not see of the controller and the keyboard while a co-op view of its own is
 // open (knell's): `fn` is asked on every one of the game's input reads, from whatever thread reads, and returns the

@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
 #include <mutex>
 #include <deque>
@@ -8088,7 +8089,15 @@ RelayQueueFn g_relay_queue_orig = nullptr;
 SRWLOCK g_extra_lock = SRWLOCK_INIT;
 std::vector<std::vector<uint8_t>> g_relay_out;  // under g_extra_lock: our game's relay bytes, for the game thread
 std::deque<std::vector<uint8_t>> g_vagrants_held;  // game thread: vagrants (PTDE layout) waiting for a linked game
-uint32_t g_extra_seq = 0;
+// The first seq of this run: the seconds since 2026-01-01 times 16, so a game's seqs keep rising across its restarts
+// (while it makes fewer than 16 items a second on average). Up to 2026-12-03 they began at 1 in every run, and a
+// restarted game's first items had the (origin, seq) of items the other games had seen from its last run: their
+// extra_seen took them for copies and dropped them.
+uint32_t first_extra_seq() {
+    const long long s = static_cast<long long>(std::time(nullptr)) - 1767225600LL;  // 2026-01-01 00:00 UTC
+    return s > 0 ? static_cast<uint32_t>(s) * 16u : 0u;
+}
+uint32_t g_extra_seq = first_extra_seq();
 std::set<std::pair<uint64_t, uint32_t>> g_extra_seen;  // (origin, seq) of the last kExtraSeen items
 std::deque<std::pair<uint64_t, uint32_t>> g_extra_order;
 constexpr size_t kExtraSeen = 1024;

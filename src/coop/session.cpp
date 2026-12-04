@@ -7150,15 +7150,31 @@ void group_ask_next() {
         g_group.asking = lobby;
         g_group.asking_host = steam::lobby_owner(lobby);
         g_group.asked_at = now();
-        GroupAskMsg m{};
+        // 2.9.0: the group's editions behind the ask (GroupAskMore), and to a Remastered host the protocol our hello
+        // speaks with it (guest_send_hello). Up to 2.9.0's test builds the ask said 9 there and was refused as another
+        // version (answer 4), and a Remastered group's ask here the same.
+        GroupAskMore more{};
+        GroupAskMsg& m = more.ask;
         fill_header(&m, kGroupAsk);
         m.protocol = g_protocol;
+        if (g_cfg.cross_play && steam::lobby_data(lobby, kLobbyKeyEdition) == kEditionRemastered) {
+            m.protocol = kProtocolCrossPlay;
+        }
         strncpy_s(m.version, g_version.c_str(), _TRUNCATE);
         m.max_players = static_cast<uint8_t>(group_max_players());
         m.count = static_cast<uint8_t>(std::min<size_t>(g_group.members.size(), kGroupMax));
-        for (int i = 0; i < m.count; ++i) m.ids[i] = g_group.members[i];
+        more.game = kGamePtde;
+        for (int i = 0; i < m.count; ++i) {
+            const uint64_t id = g_group.members[i];
+            m.ids[i] = id;
+            const uint8_t bit = static_cast<uint8_t>(1u << i);
+            if (id != steam::self() && remastered_peer(id)) more.remastered |= bit;
+            if (id == steam::self() ? !g_cfg.cross_play : g_cross_off.count(id) || g_pre_cross.count(id)) {
+                more.apart |= bit;
+            }
+        }
         steam::accept(g_group.asking_host);
-        send_to(g_group.asking_host, m);
+        send_to(g_group.asking_host, more);
         LOG_INFO("[coop] Group invasion: asked %s for %u invader place(s)", steam::persona(g_group.asking_host).c_str(),
                  m.count);
     });
@@ -7263,24 +7279,51 @@ void group_on_answer(uint64_t from, const GroupAnswerMsg& m) {
     group_ask_next();
 }
 
+// The group's editions against our world (2.9.0), as the hello and host_answer answer each of its players: one from
+// Remastered while our CrossPlay is off speaks another version (kVersion); one that keeps apart from the other edition
+// (its CrossPlay off, or a game older than 2.9.0) cannot come into a world that holds that edition, ours or a
+// player's, nor one of the other edition where a player here keeps apart (kCrossPlayOff); and none from Remastered
+// where a game here is older than 2.9.0 (kEditionMix).
+uint32_t group_editions(const GroupAskMore& m) {
+    const int count = std::max(1, std::min<int>(m.ask.count, kGroupMax));
+    for (int i = 0; i < count; ++i) {
+        if (!m.ask.ids[i]) continue;
+        const bool remastered = (m.remastered >> i) & 1;
+        const bool apart = (m.apart >> i) & 1;
+        if (remastered && !g_cfg.cross_play) return kVersion;
+        if (remastered && apart) return kCrossPlayOff;
+        for (uint64_t id : g_admitted) {
+            if (remastered_peer(id) == remastered) continue;
+            if (apart || g_cross_off.count(id)) return kCrossPlayOff;
+            if (g_pre_cross.count(id)) return kEditionMix;
+        }
+    }
+    return kOk;
+}
+
 // Host: another world's group asks for places (kGroupAsk). The same checks as a knock (host_answer), with the invader
 // limit and MaxPlayers for the whole group; a yes holds the places for kGroupHoldFor. No answer while we cannot say
 // (no session): the asker's wait runs out.
-void group_on_ask(uint64_t from, const GroupAskMsg& m) {
+void group_on_ask(uint64_t from, const GroupAskMore& more) {
     if (g_role != Role::Host || g_step != Step::Hosting) return;
+    const GroupAskMsg& m = more.ask;
     char v[sizeof(m.version) + 1] = {};
     std::memcpy(v, m.version, sizeof(m.version));
     PeerVersion them;
     them.protocol = m.protocol;
     them.mod = v;
+    them.remastered = more.game == kGameRemastered;  // its edition, as a hello says (test builds held it to our 9)
     const int count = std::max(1, std::min<int>(m.count, kGroupMax));
     GroupAnswerMsg a{};
     fill_header(&a, kGroupAnswer);
     a.status = kOk;
     // A world whose own group is searching takes invaders and groups too: the places a yes holds call its own search
     // off (group_refusal), so the group coming in finds it there.
+    const uint32_t editions = group_editions(more);
     if (!same_version(them) || compare_versions(them.mod, kGroupVersion) < 0) {
         a.status = kVersion;
+    } else if (editions != kOk) {
+        a.status = editions;
     } else if (!invaders_allowed()) {
         a.status = kRefused;
     } else if (now() < g_invade_open_at) {
@@ -7320,10 +7363,13 @@ void group_on_ask(uint64_t from, const GroupAskMsg& m) {
         g_group_holds.push_back(hold);
     }
     send_to(from, a);
-    LOG_INFO("[coop] %s asked for %d invader place(s) for their group: %s (%d co-op player(s), %d invader(s) here, %d "
-             "place(s) held, limit %d, %d of room %d in use)",
-             steam::persona(from).c_str(), count, a.status == kOk ? "held" : "refused", 1 + coop_guest_count(), invaders,
-             held, limit, in_session, room);
+    int from_remastered = 0;
+    for (int i = 0; i < count; ++i) from_remastered += (more.remastered >> i) & 1;
+    LOG_INFO("[coop] %s asked for %d invader place(s) for their group (%s, %d from Remastered): %s, answer %u (%d "
+             "co-op player(s), %d invader(s) here, %d place(s) held, limit %d, %d of room %d in use)",
+             steam::persona(from).c_str(), count, more.game == kGameRemastered ? "Remastered" : "PTDE", from_remastered,
+             a.status == kOk ? "held" : "refused", a.status, 1 + coop_guest_count(), invaders, held, limit, in_session,
+             room);
 }
 
 // A co-op guest: our host's group invades another world (kGroupGo). Only a guest who stands in the world goes along.
@@ -9696,8 +9742,11 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         // Group invasions (1.6.0).
         case kGroupAsk: {
-            GroupAskMsg m{};
-            if (!as(&m)) return;
+            // From 2.9.0 GroupAskMore; an older ask is from a PTDE game older than 2.9.0, as a hello without `arrival`.
+            GroupAskMore m{};
+            if (size < sizeof(m.ask)) return;
+            std::memcpy(&m, data, size < sizeof(m) ? size : sizeof(m));
+            if (size < sizeof(m)) m.apart = 0xFF;
             group_on_ask(from, m);
             break;
         }

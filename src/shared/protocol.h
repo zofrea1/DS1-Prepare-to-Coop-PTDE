@@ -739,6 +739,17 @@ struct WelcomeMore2 {
                           // guest of a PTDE host the PTDE game lobby used as the synthetic lobby id (session-design
                           // 13.6; Welcome.invitation stays PTDE's blob for PTDE guests)
 };
+// kGroupAsk from 2.9.0, behind GroupAskMsg (an older host reads the part it knows): the group's editions, so the asked
+// host answers as host_answer would each of its players' hellos (group_on_ask). `ask.protocol` is the one the asked
+// host speaks with the asker, as in Hello: a PTDE asker says kProtocolCrossPlay to a Remastered host. An ask without
+// it comes from a game older than 2.9.0, as a hello without `arrival` does.
+struct GroupAskMore {
+    GroupAskMsg ask;
+    uint8_t game;        // the asker's Game
+    uint8_t remastered;  // bit i: ask.ids[i] plays Dark Souls Remastered
+    uint8_t apart;       // bit i: ask.ids[i] never shares a world with the other edition: its CrossPlay is off, or it
+                         // is a PTDE game older than 2.9.0 (a host's g_cross_off, PTDE's g_pre_cross)
+};
 #pragma pack(pop)
 
 // ---------------------------------------------------------------- sizes (the wire must never change by accident)
@@ -747,6 +758,7 @@ static_assert(sizeof(Hello) == 97, "Hello");
 static_assert(kHelloV1Size == 81, "Hello 1.0.0");
 static_assert(sizeof(HelloMore) == 101, "HelloMore");
 static_assert(sizeof(HelloMore2) == 105, "HelloMore2");
+static_assert(sizeof(GroupAskMore) == 94, "GroupAskMore");
 static_assert(sizeof(Welcome) == 553, "Welcome");
 static_assert(sizeof(WelcomeMore) == 557, "WelcomeMore");
 static_assert(sizeof(WelcomeMore2) == 573, "WelcomeMore2");

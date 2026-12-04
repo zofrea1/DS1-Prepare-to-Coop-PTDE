@@ -120,6 +120,17 @@ int can_use(int32_t id) {
     switch (id) {
         case items::kInvade:  // 1.6.0: also while hosting, with no invader in the world (the party invades together)
             return (!in_session || session::group_invade_open()) && area_allows(id) ? 1 : 0;
+        // The Red Eye Orb, the Cracked Red Eye Orb and the Dragon Eye invade as the Chaos Eye Orb does (CovenantItems,
+        // 2.8.0), so while hosting with no invader in the world they start the group invasion as it does (use_item).
+        // Their rows are not for multiplayer (EquipParamGoods enable_multi 0), and the game's own rule holds such an
+        // item while the session holds another player or an NPC summon (items.cpp, multi_row). There they get the
+        // game's rule without that one test (answer 4): the rest of it stands, the covenant each needs (the Red Eye Orb
+        // the Darkwraiths', the Dragon Eye the Path of the Dragon), the forms that may use it (the Red Eye Orbs human
+        // only), the play region and floor. In a session otherwise: not usable, as the Chaos Eye Orb. Out of a
+        // session: the game's rule, as always.
+        case 102: case 111: case 114:
+            if (!g_cfg.covenant_items || !in_session) return -1;
+            return session::group_invade_open() && area_allows(id) ? 4 : 0;
         case items::kHost:
         case items::kJoin:
             return !in_session && area_allows(id) ? 1 : 0;

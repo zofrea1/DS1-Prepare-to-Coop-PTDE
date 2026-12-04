@@ -2,6 +2,7 @@
 // Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
 #include "items.h"
 
+#include "covenant.h"
 #include "game.h"
 #include "hook.h"
 #include "knell.h"
@@ -192,12 +193,29 @@ void* __stdcall our_row(int32_t id) {
     return g_rows[id - kFirst];
 }
 
+// The game's rule without its multiplayer test (the co-op rules' answer 4). The item check (kCanUse) holds an item
+// whose goods row lacks enable_multi (+0x44 bit 4, at 0xEADE0F) while the party counts another member of the session
+// or an NPC summon (+0x14 at 2 or more), or the summon census (0xDB56D0) counts an arena or Nito summon (+0x9F). For
+// an item Prepare to Co-op gives a use in a session, the check reads a copy of the row with that bit set, so every
+// other rule of the row stands: its covenant, the forms that may use it, the play region and floor, the hand. No
+// other reader sees the copy. Remastered does the same (items.cpp, answer 4). The check runs on the game thread.
+constexpr uint8_t kEnableMulti = 0x10;  // +0x44 bit 4
+int32_t g_multi_ok = 0;                 // the goods whose check runs with the bit set (0: none)
+uint8_t g_multi_row[kRowSize];
+
+void __stdcall multi_row(uint32_t* out) {
+    if (!g_multi_ok || !out || static_cast<int32_t>(out[0]) != g_multi_ok || out[1] < 0x10000) return;
+    std::memcpy(g_multi_row, reinterpret_cast<const void*>(out[1]), kRowSize);
+    g_multi_row[0x44] = static_cast<uint8_t>(g_multi_row[0x44] | kEnableMulti);
+    out[1] = reinterpret_cast<uint32_t>(g_multi_row);
+}
+
 __declspec(naked) void hk_goods_row() {
     __asm {
         cmp edi, 389000
-        jl orig
+        jl theirs
         cmp edi, 389011  // kLast
-        jg orig
+        jg theirs
         push edi
         call our_row
         test eax, eax
@@ -205,6 +223,19 @@ __declspec(naked) void hk_goods_row() {
         mov ecx, [esp + 4]
         mov [ecx], edi
         mov [ecx + 4], eax
+        ret 4
+    theirs:
+        cmp g_multi_ok, 0  // no answer 4 under way: the game's getter, untouched
+        je orig
+        cmp edi, g_multi_ok
+        jne orig
+        // Answer 4's goods: the game's getter, then its row seen with enable_multi (multi_row).
+        push dword ptr [esp + 4]  // out
+        call g_goods_orig         // ret 4
+        push eax
+        push dword ptr [esp + 8]  // out
+        call multi_row            // stdcall, ret 4
+        pop eax
         ret 4
     orig:
         jmp g_goods_orig
@@ -232,6 +263,65 @@ const wchar_t* dialog_text(uint32_t id) {
 // answers it for its own items and a few vanilla ones by the session state; the rest is the game's rule.
 using CanUseFn = char(__cdecl*)(int32_t, uint32_t, uint32_t, int, int, char);
 
+// An answer-4 item the game's rule still holds for our character, as Remastered's log_refused: once per item and play
+// region, and once when it is usable again, with what the rule read: the covenant, the form (the check's chr type:
+// 1 white, 2 black, 8 gray, else live) and the floor (chr+0x200 bit 5, 0xEADF03). The check runs every frame for the
+// quick bar and the menu, and the menu's opening holds an item for a moment (Remastered, xplay21f), so a state is
+// logged only once it has held for kRefusedHold.
+constexpr ULONGLONG kRefusedHold = 1500;  // ms
+void log_refused(int32_t goods, uint32_t chr, int type, bool ok) {
+    struct Seen {
+        int32_t goods;
+        int region;
+        bool ok;
+        bool told;        // this hold is in the log
+        ULONGLONG since;  // when it began
+    };
+    static Seen seen[4] = {};
+    static int lines = 0;
+    const int region = game::play_region();
+    Seen* s = nullptr;
+    for (Seen& e : seen) {
+        if (e.goods == goods) s = &e;
+    }
+    if (!s) {
+        if (ok) return;  // never held: nothing to say
+        for (Seen& e : seen) {
+            if (e.goods == 0) {
+                s = &e;
+                break;
+            }
+        }
+        if (!s) return;
+        *s = Seen{goods, -3, true, false, 0};
+    }
+    const ULONGLONG t = GetTickCount64();
+    if (ok) {
+        if (s->ok) return;
+        s->ok = true;
+        if (!s->told) return;  // a moment's state, never logged
+        s->told = false;
+        if (++lines <= 40) {
+            LOG_INFO("[coop] Item %d: usable again by the game's own rule (play region %d)", goods, region);
+        }
+        return;
+    }
+    if (s->ok || s->region != region) {
+        s->ok = false;
+        s->region = region;
+        s->told = false;
+        s->since = t;
+    }
+    if (s->told || t - s->since < kRefusedHold) return;
+    s->told = true;
+    if (++lines > 40) return;
+    uint8_t flags = 0;
+    read8(chr + 0x200, &flags);
+    LOG_INFO("[coop] Item %d: held by the game's own rule without its multiplayer test, for %.1f s now (play "
+             "region %d, the floor %s multiplayer items, covenant %d, form %d)",
+             goods, (t - s->since) / 1000.0, region, (flags & 0x20) ? "allows" : "refuses", covenant::vow(), type);
+}
+
 char __cdecl hk_can_use(int32_t goods, uint32_t chr, uint32_t p3, int type, int weapon, char flag) {
     const auto orig = reinterpret_cast<CanUseFn>(g_can_use_orig);
     const uint32_t me = game::player();
@@ -239,6 +329,13 @@ char __cdecl hk_can_use(int32_t goods, uint32_t chr, uint32_t p3, int type, int 
         const int decision = g_can_use_fn(goods);
         if (decision == 0 || decision == 1) return static_cast<char>(decision);
         if (decision == 2) return orig(goods, chr, p3, type, weapon, flag);
+        if (decision == 4 && goods > 0) {  // the game's rule without its multiplayer test (multi_row)
+            g_multi_ok = goods;
+            const char ok = orig(goods, chr, p3, type, weapon, flag);
+            g_multi_ok = 0;
+            if (chr) log_refused(goods, chr, type, ok != 0);
+            return ok;
+        }
     }
     if (goods >= kFirst && goods <= kLast) return 0;  // never through the game's rule (refId -100..)
     return orig(goods, chr, p3, type, weapon, flag);

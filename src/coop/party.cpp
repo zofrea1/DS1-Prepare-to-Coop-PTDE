@@ -3,6 +3,7 @@
 #include "party.h"
 
 #include "game.h"
+#include "crossplay.h"
 #include "partylist.h"
 #include "hook.h"
 #include "log.h"
@@ -319,6 +320,17 @@ Stuck g_stuck[kSlots];
 constexpr double kStuckFor = 15.0;
 constexpr double kAskEvery = 4.0;
 constexpr int kMaxAsks = 15;
+// A member of the other edition is made in our game's session later than one of ours: PTDE makes a Remastered
+// player one when PTC hears it is in our session (crossplay.cpp manage_members), Remastered a PTDE player when its
+// first game frame comes. Arriving in a world after it, our game asked the members it had at the end of its load
+// (packet 8, 0xD2DED0) before this one was among them, and its own game asks only after its own loads: its data came
+// only with the 15 s request, in both directions (xplay21m, 2026-12-03: every arrival of a PTDE invader beside a
+// Remastered one, and back). While we are in the host's world as a guest or an invader, such a member is asked 1 s
+// after its record is seen incomplete and every 2 s after; its game answers once it stands in the world itself (a
+// newcomer still loading does not), for up to a minute. A member of our own edition keeps the 15 s wait.
+constexpr double kCrossAskAfter = 1.0;
+constexpr double kCrossAskEvery = 2.0;
+constexpr int kMaxCrossAsks = 30;
 
 std::string missing_parts(uint8_t st) {
     std::string s;
@@ -334,7 +346,7 @@ std::string missing_parts(uint8_t st) {
     return s;
 }
 
-void ask_stuck(const std::vector<Node>& nodes) {
+void ask_stuck(const std::vector<Node>& nodes, bool joined) {
     const uint32_t gdm = game::game_data_man();
     uint32_t state = 0;
     if (!gdm || !read32(gdm + kRemoteState, &state) || !state) return;
@@ -355,16 +367,27 @@ void ask_stuck(const std::vector<Node>& nodes) {
         }
         const double t = now();
         if (s.since == 0) s.since = t;
-        if (t - s.since < kStuckFor || t - s.asked < kAskEvery || s.asks >= kMaxAsks || !ask_data(n.member)) continue;
+        const bool cross = joined && crossplay::is_remastered_peer(member_steam_id(n.member));
+        const double wait = cross ? kCrossAskAfter : kStuckFor;
+        const double every = cross ? kCrossAskEvery : kAskEvery;
+        const int most = cross ? kMaxCrossAsks : kMaxAsks;
+        if (t - s.since < wait || t - s.asked < every || s.asks >= most || !ask_data(n.member)) continue;
         s.asked = t;
         ++s.asks;
-        if (!s.told) {
+        if (!s.told && cross) {
+            s.told = true;
+            LOG_INFO("[coop] Player slot %d (Steam id %016llX, Remastered): their character data is incomplete %.1f s "
+                     "after it began (state %02X: packet(s) %s missing); a member of the other edition, made after our "
+                     "load, so asked their game at once",
+                     n.slot, static_cast<unsigned long long>(member_steam_id(n.member)), t - s.since, st,
+                     missing_parts(st).c_str());
+        } else if (!s.told) {
             s.told = true;
             LOG_INFO("[coop] Player slot %d (Steam id %016llX): their character data is incomplete %.1f s after it began "
                      "(state %02X: packet(s) %s missing), so their character cannot be made here: asked their game again",
                      n.slot, static_cast<unsigned long long>(member_steam_id(n.member)), t - s.since, st,
                      missing_parts(st).c_str());
-        } else if (s.asks == kMaxAsks) {
+        } else if (s.asks == most) {
             LOG_INFO("[coop] Player slot %d: their character data is still incomplete after %d requests (state %02X): "
                      "their game does not send the rest (its own player number is 0: a build without keep_number)",
                      n.slot, s.asks, st);
@@ -496,7 +519,7 @@ void tick(bool active, PeerState (*peer)(uint32_t chr, const std::wstring& name,
     if (!(state == 3 || (state == 6 && game::join_step() == 4))) return;
 
     const std::vector<Node> nodes = slot_nodes();
-    ask_stuck(nodes);
+    ask_stuck(nodes, state == 6);
     const std::vector<Remote> list = remotes();
     // A slot with no player record (its player left) starts over: the same player back with another character can get
     // the same address, and the old record's death counts then made it a dead copy to rebuild. On 2026-11-30 damn_vix

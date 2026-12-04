@@ -21,6 +21,11 @@ namespace coop::text {
 namespace {
 
 constexpr uint32_t kFmgLookup = 0x00D175E0;   // edx = id, [esp+4] = FMG; returns wchar_t* or 0 (cdecl)
+// The hook sits after the lookup's first two instructions (push ebx ; mov ebx,[esp+8], 5 bytes), at push ebp ; push esi
+// ; mov esi,[ebx+0Ch]. DSfix 3.0's BonfireCovenants puts a 5-byte jmp over those first two (after a memcmp of them)
+// and its stub runs them and jumps to 0xD175E5 for every id it does not answer: so both run, in either order. Up to
+// RC3 ours took 7 bytes from 0xD175E0, and with DSfix first every co-op item read ?GoodsName? / ?GoodsInfo?.
+constexpr uint32_t kFmgHookAt = 0x00D175E5;
 constexpr uint32_t kMsgRepoVar = 0x013785DC;  // MsgRepository: FMG of category N at +4 + 4*N, patch FMGs above
 constexpr uint32_t kMenuManVar = 0x013786D0;
 
@@ -128,18 +133,20 @@ const wchar_t* __stdcall custom_text(uint32_t id, uint32_t fmg) {
     return g_dialog_text ? g_dialog_text(id) : nullptr;
 }
 
-// Only ids from 300000 up are ours to answer (items 389000+, dialogs 93129700).
+// Only ids from 300000 up are ours to answer (items 389000+, dialogs 93129700). At 0xD175E5 ebx is pushed at [esp]
+// and holds the FMG; an answer pops it and returns as the lookup does.
 __declspec(naked) void hk_fmg() {
     __asm {
         cmp edx, 300000
         jb orig
         push edx
-        push dword ptr [esp + 8]
+        push ebx
         push edx
         call custom_text
         pop edx
         test eax, eax
         jz orig
+        pop ebx
         ret
     orig:
         jmp g_fmg_orig
@@ -330,12 +337,20 @@ void __stdcall box_rotate(uint32_t box, int repeats) {
 bool install() {
     int failed = 0;
     {
-        // push ebx ; mov ebx,[esp+8] ; push ebp ; push esi
-        static const uint8_t k[7] = {0x53, 0x8B, 0x5C, 0x24, 0x08, 0x55, 0x56};
-        g_fmg_orig = detour(kFmgLookup, k, sizeof(k), reinterpret_cast<void*>(&hk_fmg));
+        // The lookup's head: push ebx ; mov ebx,[esp+8], or another mod's jmp over it (DSfix 3.0's, see kFmgHookAt).
+        static const uint8_t head[5] = {0x53, 0x8B, 0x5C, 0x24, 0x08};
+        const bool own_head = bytes_match(kFmgLookup, head, sizeof(head));
+        static const uint8_t jmp[1] = {0xE9};
+        const bool jumped = !own_head && bytes_match(kFmgLookup, jmp, sizeof(jmp));
+        // push ebp ; push esi ; mov esi,[ebx+0Ch]
+        static const uint8_t k[5] = {0x55, 0x56, 0x8B, 0x73, 0x0C};
+        g_fmg_orig = own_head || jumped ? detour(kFmgHookAt, k, sizeof(k), reinterpret_cast<void*>(&hk_fmg)) : nullptr;
         if (!g_fmg_orig) {
             LOG_ERROR("[coop] FMG lookup at %08X does not match this build; co-op texts are unavailable", kFmgLookup);
             ++failed;
+        } else if (jumped) {
+            LOG_INFO("[coop] FMG lookup: another mod's jump is on its first bytes (DSfix's BonfireCovenants); ours is "
+                     "after them, and both answer");
         }
     }
     {

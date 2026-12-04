@@ -302,6 +302,12 @@ void test_type47() {
     check(r.to_dsr(ev(50, 3), d2) == Verdict::Drop, "type 47 event 50 dropped (no map id)");
     check(r.to_ptde(ev(11005029, 3), d3) == Verdict::Drop, "type 47 Remastered-only event dropped");
     check(r.to_dsr(ev(11000000, 4), p1) == Verdict::Ok && u16(p1.frames[0], 0x18) == 4, "type 47 same event passes");
+    // Young Sif's runs in the Chasm (m12_01): Remastered's 2003[46] stands where PTDE has 2003[18], same PCs.
+    Out s1, s2, s3;
+    check(r.to_ptde(ev(11210340, 9), s1) == Verdict::Ok && u16(s1.frames[0], 0x18) == 9 &&
+              r.to_dsr(ev(11210345, 6), s2) == Verdict::Ok && u16(s2.frames[0], 0x18) == 6 &&
+              r.to_ptde(ev(11210341, 13), s3) == Verdict::Ok && u16(s3.frames[0], 0x18) == 13,
+          "type 47 of 11210340/341/345 (2003[46] for 2003[18]): PCs kept both ways, the end too");
 }
 
 void test_type15() {

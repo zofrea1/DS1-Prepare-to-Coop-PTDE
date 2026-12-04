@@ -8651,12 +8651,26 @@ void carry_ghosts() {
                    g.size());
         ++n;
     }
+    // A line for each of the first 20, then their count every 5 minutes (the game makes one every 25 s): up to
+    // 2026-12-03 nothing followed the 20th line and the sends looked stopped (PTDE's twin, xplay21i).
     static int lines = 0;
+    static size_t more = 0, more_sends = 0;
+    static double told = 0;
+    uint32_t map = 0;
+    std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
     if (n && ++lines <= 20) {
-        uint32_t map = 0;
-        std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
         LOG_INFO("[coop] Online extras: our wandering ghost in m%02u_%02u went to %zu linked game(s) (%zu bytes with "
                  "its replay)", map >> 24, (map >> 16) & 0xFF, n, g.size());
+        told = now();
+    } else if (n) {
+        ++more;
+        more_sends += n;
+    }
+    if (more && now() - told >= 300.0) {
+        LOG_INFO("[coop] Online extras: our wandering ghosts: %zu more went to linked games in the last %.0f s (%zu "
+                 "sends), the newest in m%02u_%02u", more, now() - told, more_sends, map >> 24, (map >> 16) & 0xFF);
+        told = now();
+        more = more_sends = 0;
     }
 }
 

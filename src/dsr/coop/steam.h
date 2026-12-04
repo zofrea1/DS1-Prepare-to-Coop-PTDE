@@ -97,6 +97,11 @@ void accept(uint64_t peer);  // let `peer` open a P2P session with us
 // Asked for a session request from a player not accepted yet: true lets them in at once (a lobby member whose entry
 // Steam has not told us of yet).
 void set_accept_check(std::function<bool(uint64_t peer)> fn);
+// Told of each session request left waiting (not let in when it came).
+void on_request_waits(std::function<void(uint64_t peer)> fn);
+// The session requests left waiting in the last 30 s, checked again (set_accept_check): those it lets in now are
+// accepted (a game linked with ours for the online extras that a newer link search found).
+void accept_waiting();
 void close(uint64_t peer);
 void on_p2p_failed(std::function<void(uint64_t peer, int error)> fn);
 

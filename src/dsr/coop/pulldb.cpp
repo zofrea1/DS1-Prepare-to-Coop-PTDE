@@ -491,27 +491,28 @@ uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* dat
     }
 }
 
-// One list round for the bloodstains, as deliver() for the messages: for each map with stains kept, the map we are in
-// first, as many as the game's request asks for an area (fewer when the map already holds some), at most its total.
+// One list round for the bloodstains: for each map with stains kept, the map we are in first, as many as the game's
+// request asks for an area (0x7A0A30: param +0x60, else 8, for each area; the placed counts 0x79EE00 makes beside
+// them are not read there), at most its total (+0x5C, else 0x20). Those already in the game's list are left out (the
+// add would merge them: 0x79ECD0, the same author and id); the game's update drops others' oldest above its own cap
+// (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held stains, as a message area does
+// (0x79B220), so a map holding the count took no new stain while those stayed placed (a placed stain's time does not
+// run, 0x7A1860; our own does not either).
 int deliver_stains(uintptr_t db) {
     if (g_stains.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
-    std::map<uint32_t, uint32_t> count;
     each_value(db + kStainItemsHead, [&](uintptr_t item) {
         uint8_t author[16];
         uint64_t id = 0;
-        uint32_t map = 0;
-        uint8_t dropped = 0;
-        if (!read(item + kStainAuthor, author, sizeof(author)) || !read(item + kStainId, &id) ||
-            !read(item + kStainMap, &map) || !read8(item + kStainDropped, &dropped)) {
-            return;
-        }
+        if (!read(item + kStainAuthor, author, sizeof(author)) || !read(item + kStainId, &id)) return;
         have.insert({pullitems::author_id(author), id});
-        if (!dropped) ++count[map];
     });
     std::map<uint32_t, std::vector<const KeptStain*>> by_map;
+    std::map<const KeptStain*, std::pair<uint64_t, uint64_t>> keys;
     for (const auto& k : g_stains) {
-        if (!have.count(k.first)) by_map[k.second.map].push_back(&k.second);
+        if (have.count(k.first)) continue;
+        by_map[k.second.map].push_back(&k.second);
+        keys[&k.second] = k.first;
     }
     const uintptr_t row = network_param();
     const uint32_t per_area = static_cast<uint32_t>(param_int(row, kParamStainArea, 8));
@@ -525,19 +526,28 @@ int deliver_stains(uintptr_t db) {
         if (m.first != here) maps.push_back(m.first);
     }
     static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() * 7));
+    static std::set<std::pair<uint64_t, uint64_t>> refused;  // the stains whose refusal was logged
     int added = 0;
     std::string where;
     for (uint32_t map : maps) {
         if (added >= total) break;
-        const uint32_t holds = count[map];
-        uint32_t n = per_area > holds ? per_area - holds : 0;
-        n = (std::min)(n, static_cast<uint32_t>(total - added));
+        const uint32_t n = (std::min)(per_area, static_cast<uint32_t>(total - added));
         auto& list = by_map[map];
         std::shuffle(list.begin(), list.end(), rng);
         uint32_t in = 0;
         for (const KeptStain* k : list) {
             if (in >= n) break;
-            if (add_stain_record(db, k->record.data())) ++in;
+            if (add_stain_record(db, k->record.data())) {
+                ++in;
+                continue;
+            }
+            const auto key = keys[k];
+            if (refused.size() < 64 && refused.insert(key).second) {
+                LOG_INFO("[coop] Online extras: a bloodstain of %s (%016llx) for m%02u_%02u was turned down by our "
+                         "game's add (its check 0x7A1BE0: the place within 5000 on each axis, the facing within 2 pi)",
+                         steam::persona(key.first).c_str(), static_cast<unsigned long long>(key.first), map >> 24,
+                         (map >> 16) & 0xFF);
+            }
         }
         if (!in) continue;
         added += static_cast<int>(in);

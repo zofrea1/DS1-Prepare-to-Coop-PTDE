@@ -127,12 +127,20 @@ hostent* WSAAPI hk_gethostbyname(const char* name) {
     return g_gethostbyname(name);
 }
 
+// A function ws2_32.dll does not export cannot be called by anything in the process (an import of it would have kept
+// the game from starting, and GetProcAddress finds nothing), so there is nothing to refuse there: it is noted and
+// skipped. Wine/Proton's ws2_32.dll (the Steam Deck) has no GetAddrInfoExA, and this kept Prepare to Co-op off there.
+// A function that exists and cannot be hooked still keeps Prepare to Co-op off.
+char g_absent[160] = {};
+int g_hooked = 0;
+
 template <typename Fn>
 bool hook_export(HMODULE dll, const char* name, void* hook, Fn* original) {
     const auto at = reinterpret_cast<uintptr_t>(GetProcAddress(dll, name));
     if (!at) {
-        g_why = "a name lookup function of ws2_32.dll was not found";
-        return false;
+        if (g_absent[0]) strncat_s(g_absent, ", ", _TRUNCATE);
+        strncat_s(g_absent, name, _TRUNCATE);
+        return true;
     }
     // System code: its bytes differ between Windows builds, so none are expected; SafetyHook decodes the instructions
     // it moves and refuses what it cannot move.
@@ -144,6 +152,7 @@ bool hook_export(HMODULE dll, const char* name, void* hook, Fn* original) {
         return false;
     }
     *original = reinterpret_cast<Fn>(trampoline);
+    ++g_hooked;
     return true;
 }
 
@@ -358,8 +367,17 @@ bool install_before_neuter(uint32_t app_id) {
         !hook_export(ws2, "gethostbyname", reinterpret_cast<void*>(&hk_gethostbyname), &g_gethostbyname)) {
         return false;
     }
+    if (g_hooked == 0) {
+        g_why = "no name lookup function of ws2_32.dll was found";
+        return false;
+    }
     startlog::info("[coop] FromSoftware server cut-off: name lookups of FromSoftware's hosts are refused "
                    "(getaddrinfo, GetAddrInfoW, GetAddrInfoExA, GetAddrInfoExW, gethostbyname)");
+    if (g_absent[0]) {
+        startlog::info("[coop] FromSoftware server cut-off: this ws2_32.dll has no %s (as under Wine/Proton): nothing "
+                       "can call it, so there is nothing to refuse there",
+                       g_absent);
+    }
     // 3. The game's login code, read only (Arxan is still on).
     if (!login_code_matches()) {
         g_why = "the game's login code (0x7F67C0) is not the expected one: this is not the 1.03.1 executable";

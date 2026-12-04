@@ -896,8 +896,13 @@ bool remote(const char* line, char* reply, size_t size) {
         return true;
     }
     if (std::strcmp(cmd, "coopjoin") == 0) {
+        // coopjoin [HOST]: a join (our password) of the world whose host's Steam name holds HOST and of no other;
+        // without HOST, of the hosts `testhosts` named (none named: no search, session::test_search_held).
+        char host[64] = "";
+        sscanf_s(line, "%*s %63s", host, static_cast<unsigned>(sizeof(host)));
+        strncpy_s(g_cov_text, host, _TRUNCATE);
         InterlockedExchange(&g_cov_req, 5);
-        std::snprintf(reply, size, "%s", cmd);
+        std::snprintf(reply, size, "coopjoin %s", host[0] ? host : "(the test hosts)");
         return true;
     }
     if (std::strcmp(cmd, "deed") == 0) {
@@ -1149,7 +1154,7 @@ void tick() {
         } else if (c == 18) {
             session::test_eye_hosts(g_cov_text);
         } else if (c == 5) {
-            session::join();
+            session::test_join(g_cov_text);
         } else if (c == 6) {
             session::test_invade(g_cov_text);
         } else if (c == 11) {

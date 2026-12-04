@@ -40,8 +40,8 @@ void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n);
 // none. The game's inflate runs once for each of our stains.
 std::vector<uint8_t> own_stain();
 
-// Game thread: a linked game's bloodstain (pullitems::stain_ok passed, `size` bytes), its replay in Remastered's form,
-// kept for our game's next list.
+// Game thread: a linked game's bloodstain (pullitems::stain_ok passed, `size` bytes, its area behind it if one came),
+// its replay in Remastered's form, kept for our game's next list.
 void stain_received(const uint8_t* data, size_t size);
 
 // Game thread: our own newest wandering ghost (the game adds ours to its list every 25 s) in PTDE's layout, with our
@@ -49,20 +49,25 @@ void stain_received(const uint8_t* data, size_t size);
 // game's inflate runs once for each of our ghosts.
 std::vector<uint8_t> own_ghost();
 
-// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes) into the game's list at
-// once, as a list reply's entry, its replay in Remastered's form. False if the game turned it down.
-bool ghost_received(const uint8_t* data, size_t size);
+// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes). One with no area goes into
+// the game's list at once, as a list reply's entry, its replay in Remastered's form; one with an area waits for the
+// game's ghost list round while we stand in that area (the game asks for its own area's only), and while the game
+// asks for no lists (an arena quick match, or a floor of no area: 0x7F7A30) every one waits. The newest of each
+// writer waits, at most the seconds it lasts.
+enum class GhostFate { kIn, kTurnedDown, kWaits };
+GhostFate ghost_received(const uint8_t* data, size_t size);
 
 // Game thread: our own curse statues (the statue database's own list) in PTDE's layout, with our Steam id as their
 // author.
 std::vector<std::vector<uint8_t>> own_statues();
 
-// Game thread: a linked game's curse statue (pullitems::statue_ok passed), kept for the game's next list rounds (the
-// newest 64).
-void statue_received(const uint8_t* data);
+// Game thread: a linked game's curse statue (pullitems::statue_ok passed, `size` bytes, its area behind it if one
+// came), kept for the game's next list rounds (the newest 64).
+void statue_received(const uint8_t* data, size_t size);
 
-// Game thread, every frame: the messages, bloodstains and curse statues kept go into the game's lists at their own
-// list intervals and counts.
+// Game thread, every frame: the messages, bloodstains, curse statues and waiting wandering ghosts kept go into the
+// game's lists at their own list intervals and counts, while the game would ask for lists (0x7F7A30: no arena quick
+// match, a floor with an area); while it would not, the intervals wait.
 void tick();
 
 }  // namespace coop::pulldb

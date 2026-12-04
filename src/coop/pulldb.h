@@ -22,8 +22,9 @@ namespace coop::pulldb {
 // of ours).
 std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
 
-// Game thread, every second also with no Remastered game linked: the areas of our own items noted as they first show
-// in our game's own lists (the floor we stand on then), so that one made before a link still goes with its area.
+// Game thread, every second also with no Remastered game linked: the areas of our own messages, bloodstain, newest
+// wandering ghost and curse statues noted as they first show in our game's own lists (the floor we stand on then),
+// so that one made before a link still goes with its area (pullitems.h).
 void note_own_areas();
 
 // Game thread: a Remastered game's message (pullitems::message_ok passed; `seq` its NetExtra seq, `via` the linked

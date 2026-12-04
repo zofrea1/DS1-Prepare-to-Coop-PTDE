@@ -8105,8 +8105,9 @@ void log_session_keys() {
 //    do, with the replay in PTDE's form (pullitems.h); a linked game's, checked whole (pullitems::stain_ok), is kept
 //    for the game's next list (pulldb::stain_received) and passed on.
 //  * wandering ghosts: our newest (the game adds one every 25 s, pulldb::own_ghost) goes as a bloodstain does; a
-//    linked game's, checked whole (pullitems::ghost_ok), goes into the game's list at once (pulldb::ghost_received:
-//    a ghost lasts 40 s) and is passed on.
+//    linked game's, checked whole (pullitems::ghost_ok), goes into the game's list at once when it has no area (a
+//    ghost lasts 40 s), else at the game's ghost list round while we stand in its area (pulldb::ghost_received), and
+//    is passed on.
 //  * curse statues: ours (pulldb::own_statues) go as our messages do; a linked game's, checked (pullitems::statue_ok),
 //    is kept for the game's list rounds (pulldb::statue_received) and passed on.
 constexpr uintptr_t kRelayQueue = 0x0FF550;   // (queue, request*)
@@ -8973,7 +8974,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
         }
     } else if (m.db == kDbSpiritualStatue) {
-        pulldb::statue_received(body);
+        pulldb::statue_received(body, m.size);
         static int lines = 0;
         if (++lines <= 40) {
             uint32_t map = 0;
@@ -8989,15 +8990,18 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         // place range, the seconds and the same author and id, and nothing turns away a co-op partner's. (On
         // 2026-12-04, 589a767 refused those for a while: it took [[0x1C8B038] +0x20] +0xD0 for a session's state. That
         // is QuickMatchManager's, the arena's quick match: 0 IDLE, 1 MATCHING, 2 STARTED, 3 CANCEL_IN_PROGRESS.)
-        const bool in = pulldb::ghost_received(body, m.size);
+        const pulldb::GhostFate fate = pulldb::ghost_received(body, m.size);
         ghost_look_line("a wandering ghost from " + extra_from(m.origin, from, m.game), m.origin, body, m.size);
         static int lines = 0;
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[coop] Online extras: a wandering ghost from %s for m%02u_%02u: %s",
-                     extra_from(m.origin, from, m.game).c_str(), map >> 24, (map >> 16) & 0xFF,
-                     in ? "in our game's list" : "turned down by our game");
+            const int32_t area = static_cast<int32_t>(pullitems::stain_area(body, m.size));
+            LOG_INFO("[coop] Online extras: a wandering ghost from %s for m%02u_%02u (area %d): %s",
+                     extra_from(m.origin, from, m.game).c_str(), map >> 24, (map >> 16) & 0xFF, area,
+                     fate == pulldb::GhostFate::kIn       ? "in our game's list"
+                     : fate == pulldb::GhostFate::kWaits ? "waits for our game's ghost list round"
+                                                         : "turned down by our game");
         }
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);

@@ -1075,6 +1075,22 @@ void test_stains() {
     check(s.size() == 0x34 + 0x9E + 3 * 0x10 + 11 && pullitems::stain_ok(s.data(), s.size(), me), "bloodstain made");
     check(!pullitems::stain_ok(s.data(), s.size(), me + 1), "bloodstain of another author refused");
     check(!pullitems::stain_ok(s.data(), s.size() - 1, me), "bloodstain cut short refused");
+    std::vector<uint8_t> sa = s;
+    check(pullitems::stain_area(sa.data(), sa.size()) == 0, "bloodstain with no area behind it: none");
+    pullitems::put_area(sa, 101010);
+    uint8_t ra[pullitems::kReplayMax] = {};
+    check(sa.size() == s.size() + 4 && pullitems::stain_ok(sa.data(), sa.size(), me) &&
+              pullitems::stain_area(sa.data(), sa.size()) == 101010 &&
+              pullitems::stain_body(sa.data(), sa.size()) == s.size() &&
+              pullitems::stain_replay(sa.data(), sa.size(), ra) == 3,
+          "bloodstain with its area behind it (2026-12-04): checked, its replay read, the body without it");
+    sa.push_back(0);
+    check(!pullitems::stain_ok(sa.data(), sa.size(), me), "bloodstain with five bytes behind its replay refused");
+    std::vector<uint8_t> wrap(s.begin(), s.begin() + pullitems::kStainHead + 3);
+    const uint32_t huge = 0xFFFFFFFFu;  // 0x34 + it wraps to 0x33 in a 32-bit size_t, 4 short of these 0x37 bytes
+    std::memcpy(wrap.data() + pullitems::kStainSizeAt, &huge, 4);
+    check(pullitems::stain_body(wrap.data(), wrap.size()) == 0 && !pullitems::stain_ok(wrap.data(), wrap.size(), me),
+          "bloodstain whose compressed size runs past its end refused");
     const std::vector<uint8_t> big = ptde_replay(pullitems::kReplayFramesMax);
     std::vector<uint8_t> sb(pullitems::kStainHead + big.size() + 11);
     sb.resize(pullitems::make_stain(head, big.data(), big.size(), sb.data()));
@@ -1191,9 +1207,14 @@ void test_statues() {
     check(pullitems::kAngleAt == 0x28 && pullitems::kStatueSize == 0x30, "statue's facing at +0x28, 0x30 bytes");
     check(!pullitems::statue_ok(s, sizeof(s), me + 1), "statue of another author refused");
     check(!pullitems::statue_ok(s, sizeof(s) - 1, me), "statue cut short refused");
+    check(pullitems::statue_area(s, sizeof(s)) == 0, "statue with no area behind it: none");
     uint8_t longer[pullitems::kStatueSize + 4] = {};
     std::memcpy(longer, s, sizeof(s));
-    check(!pullitems::statue_ok(longer, sizeof(longer), me), "statue of the wrong size refused");
+    const int32_t area = 131000;
+    std::memcpy(longer + pullitems::kStatueSize, &area, 4);
+    check(pullitems::statue_ok(longer, sizeof(longer), me) && pullitems::statue_area(longer, sizeof(longer)) == 131000,
+          "statue with its area behind it (2026-12-04)");
+    check(!pullitems::statue_ok(longer, sizeof(longer) - 2, me), "statue of the wrong size refused");
     uint8_t bad[pullitems::kStatueSize];
     std::memcpy(bad, s, sizeof(s));
     const float nan = std::numeric_limits<float>::quiet_NaN();

@@ -7405,7 +7405,8 @@ void group_tick() {
     if (g_group.phase == GroupPhase::None) return;
     const double in_phase = now() - g_group.since;
     // Home and standing. The rise at the bonfire after the trip home (6950) is no reason to wait: a join leaves from
-    // wherever we stand in our own world, and the load replaces the character.
+    // wherever we stand in our own world, and the load replaces the character. The rise's end resets the summon type
+    // when we have no party (AliveMotion_End); a join begun before then keeps its type (rules.cpp, ResetSummonParam).
     const bool home = g_role == Role::None && game::in_game() && !game::loading() && game::own_world() &&
                       game::player() && !world::local_dead();
     if (!home) {

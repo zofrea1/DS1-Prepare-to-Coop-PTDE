@@ -2859,6 +2859,39 @@ bool __cdecl hk_have_party_member() {
     return g_have_party_orig();
 }
 
+// ---------------------------------------------------------------- a join keeps its summon type through the rise
+// The event script's ResetSummonParam (Lua native 0xD5EB80) clears the summon type (GameMan+0xBE4) and the temporary
+// one (Lua events +0x1D8). The summon type picks the join's arrival script at join step 2 (0xD2D170 -> 0xD780C0:
+// OnBeJoinStart_White, _Black, ...; any other type runs none), and that script asks for the reload into the host's
+// world (SummonReloadStart -> SummonedMapReload, step 3). AliveMotion_End calls the reset when the rise after a load
+// (animation 6950) ends without a party: the arrival of that load is over. In vanilla no join can begin before the
+// rise has ended (a sign or an orb needs the character), so the reset never meets a join's type. A group's guest
+// knocks 0.4 s after its trip home, before its rise has even begun (2026-12-04 17:43, the Deck): the invaded world's
+// welcome wrote type -2 at 17:43:29.831, the rise ended a moment later and its reset took the type, step 2 then ran
+// no arrival script, and the join stood at step 2 (at home, a member of that world's session; the other players'
+// games never made its character) until the player quit two minutes later. The reset belongs to the arrival that
+// ended: a join that has not run its arrival script yet (session joining or joined, step below 2) keeps its type,
+// and the temporary one is cleared as the game does.
+constexpr uint32_t kResetSummonParam = 0x00D5EB80;
+constexpr uint32_t kLuaEventsTempSummon = 0x1D8;
+VoidFn g_reset_summon_orig = nullptr;
+
+void __cdecl hk_reset_summon_param() {
+    const int state = game::session_state();
+    const int step = game::join_step();
+    const uint32_t gm = game::game_man();
+    const int type = gm ? *ptr<int>(gm + game::kGmJoinType) : 0;
+    if ((state == 4 || state == 6) && step < 2 && type != 0) {
+        uint32_t events = 0;
+        if (read32(game::kLuaEventsVar, &events) && events) *ptr<int>(events + kLuaEventsTempSummon) = 0;
+        LOG_INFO("[coop] The rise after our last load ended as this join began (session state %d, join step %d): the "
+                 "join keeps its summon type %d for its arrival",
+                 state, step, type);
+        return;
+    }
+    g_reset_summon_orig();
+}
+
 // ---------------------------------------------------------------- no multiplayer walls
 // OnEvent_4034 (OnSessionJustIn: a session starts) raises the white walls that keep phantoms in the host's area
 // (Lua_MultiWall: collision, drawing and the wall's SFX on), once per wall GetMultiWallNum (0xD5DC40) counts for
@@ -8722,6 +8755,12 @@ int install() {
         g_have_party_orig = reinterpret_cast<BoolFn>(
             detour(kHavePartyMember, k, sizeof(k), reinterpret_cast<void*>(&hk_have_party_member)));
         failed += install_one("HavePartyMember (deaths)", g_have_party_orig != nullptr);
+    }
+    {
+        static const uint8_t k[6] = {0x8B, 0x0D, 0x90, 0xD7, 0x37, 0x01};  // mov ecx,[0137D790h]
+        g_reset_summon_orig = reinterpret_cast<VoidFn>(
+            detour(kResetSummonParam, k, sizeof(k), reinterpret_cast<void*>(&hk_reset_summon_param)));
+        failed += install_one("a join keeps its summon type through the rise", g_reset_summon_orig != nullptr);
     }
     failed += install_one("talk party check", redirect_call(0x00D4ABFB, kHasParty, reinterpret_cast<void*>(&hk_has_party)));
     failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);

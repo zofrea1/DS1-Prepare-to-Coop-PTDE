@@ -3150,6 +3150,47 @@ bool install_have_party_member() {
     return hooked(g_have_party_orig != nullptr, kHavePartyMember);
 }
 
+// ---------------------------------------------------------------- a join keeps its summon type through the rise
+// PTDE's rules.cpp has the full account (2026-12-04, a PTDE guest's group invasion stood at join step 2 for two
+// minutes). The event script's ResetSummonParam (0x48FC00; PTDE 0xD5EB80) clears the temporary summon type (Lua events
+// +0x318; PTDE +0x1D8) and the summon type (GameMan+0xCC0 through its setter 0x2CAD10), which picks the join's arrival
+// script when the join moves to step 3 (0x50E8F0 -> 0x4869A0; PTDE step 2). AliveMotion_End calls it as the rise after
+// a load (6950) ends without a party; a group's guest knocks right after its trip home, before that rise has begun, so
+// the reset could take the type of a join already under way and leave it with no arrival script. A join that has not
+// run its arrival script yet (session joining or joined, step below 3) keeps its type; the temporary one is cleared as
+// the game does.
+namespace {
+constexpr uintptr_t kResetSummonParam = 0x48FC00;  // PTDE 0x00D5EB80 (rcx = Lua events)
+constexpr uintptr_t kLuaEventsTempSummon = 0x318;  // PTDE 0x1D8
+constexpr int kStepArrivalScript = 3;              // PTDE 2
+using ResetSummonFn = void (*)(uintptr_t events);
+ResetSummonFn g_reset_summon_orig = nullptr;
+
+void hk_reset_summon_param(uintptr_t events) {
+    const int state = game::session_state();
+    const int step = game::join_step();
+    const uintptr_t gm = game::game_man();
+    const int type = gm ? *ptr<int>(gm + game::kGmJoinType) : 0;
+    if ((state == 4 || state == 6) && step < kStepArrivalScript && type != 0) {
+        if (events) *ptr<int>(events + kLuaEventsTempSummon) = 0;
+        LOG_INFO("[coop] The rise after our last load ended as this join began (session state %d, join step %d): the "
+                 "join keeps its summon type %d for its arrival",
+                 state, step, type);
+        return;
+    }
+    g_reset_summon_orig(events);
+}
+}  // namespace
+
+bool install_reset_summon_param() {
+    // mov dword ptr [rcx+318h],0 ; xor ecx,ecx ; jmp 0x2CAD10 (the summon type's setter)
+    static const uint8_t k[17] = {0xC7, 0x81, 0x18, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                  0x00, 0x33, 0xC9, 0xE9, 0xFF, 0xB0, 0xE3, 0xFF};
+    g_reset_summon_orig = reinterpret_cast<ResetSummonFn>(
+        detour(kResetSummonParam, k, sizeof(k), reinterpret_cast<void*>(&hk_reset_summon_param)));
+    return hooked(g_reset_summon_orig != nullptr, kResetSummonParam);
+}
+
 // ---------------------------------------------------------------- no multiplayer walls
 // OnEvent_4034 (OnSessionJustIn: a session starts) raises the white walls that keep phantoms in the host's area
 // (Lua_MultiWall: collision, drawing and the wall's SFX on), once per wall GetMultiWallNum (0x4B1460 -> 0x481740;
@@ -4755,6 +4796,7 @@ int install_first_half() {
     failed += install_one("bonfire foes check", install_bonfire_foes());
     failed += install_one("lock-on (friendly fire)", install_lock_on() == 0);
     failed += install_one("HavePartyMember (deaths)", install_have_party_member());
+    failed += install_one("a join keeps its summon type through the rise", install_reset_summon_param());
     failed += install_one("talk party check", install_has_party_talk());
     failed += install_one("NPCs are people for a co-op guest", install_wander_ghost() == 0);
     failed += install_one("a guest's kills give full souls", install_kill_souls_client());

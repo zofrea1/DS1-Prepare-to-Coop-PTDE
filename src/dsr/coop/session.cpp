@@ -11768,7 +11768,7 @@ void configure(const Config& cfg) {
     g_key = password_key(g_cfg.password);
     if (cfg.test_protocol > 0) g_protocol = static_cast<uint32_t>(cfg.test_protocol);
     if (!cfg.test_version.empty()) g_version = cfg.test_version;
-    if (g_protocol != kProtocol || g_version != PREPARE_TO_COOP_VERSION) {
+    if (g_protocol != kProtocolCrossPlay || g_version != PREPARE_TO_COOP_VERSION) {
         LOG_INFO("[coop] TEST: speaking protocol %u as Prepare to Co-op %s (TestProtocol / TestVersion)", g_protocol,
                  g_version.c_str());
     }

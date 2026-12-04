@@ -7826,6 +7826,24 @@ std::map<uint64_t, ULONGLONG> g_remastered_seen;  // under g_link_lock: Remaster
 double g_link_picked = -1e9;
 int g_link_gen = 0;
 size_t g_vagrant_next = 0;
+// The runs of our links: a game's run is new (a number not given before) each time it comes into our targets
+// (pump_extras) and each time a link search finds its lobby other than the one before (pick_links: its game
+// restarted, or its world's lobby opened or closed). Our own items go to a game again in each new run (own_due): a
+// game that restarted has none of them, and one that was out of our targets dropped those that came while it did not
+// know the link (on_extra). A game that has an item drops the copy (extra_seen). Up to 2026-12-04 each item went to a
+// game once for good (xplay22i: Warpage's game sent its six messages once to the Remastered game at 03:54:41, 15 s
+// before that link failed; the Remastered game, restarted at 04:04, never got them).
+std::map<uint64_t, uint32_t> g_link_runs;     // under g_link_lock: by game
+std::map<uint64_t, uint64_t> g_link_lobbies;  // under g_link_lock: owner -> its lobby, last search
+uint32_t g_link_run_next = 0;                 // under g_link_lock
+
+uint32_t link_run(uint64_t peer) {
+    AcquireSRWLockShared(&g_link_lock);
+    const auto it = g_link_runs.find(peer);
+    const uint32_t run = it == g_link_runs.end() ? 0 : it->second;
+    ReleaseSRWLockShared(&g_link_lock);
+    return run;
+}
 
 void __cdecl capture_event(int id) {
     AcquireSRWLockExclusive(&g_extra_lock);
@@ -7885,6 +7903,11 @@ bool is_extra_target(uint64_t peer) {
     return ok;
 }
 
+void publish_links();  // below
+
+// Steam lost the session (its P2P failure). One we chose leaves our lobby's links at once: up to 2026-12-04 our lobby
+// named it until our next pick, so its game took our link as known (knows_us) while we dropped what it sent
+// (xplay22a: the 6700k's link with damn_vix failed at 02:51:55; damn_vix's extras of 02:52:07 "came before we knew").
 void drop_link(uint64_t peer) {
     AcquireSRWLockExclusive(&g_link_lock);
     const auto it = std::find(g_links_out.begin(), g_links_out.end(), peer);
@@ -7895,6 +7918,7 @@ void drop_link(uint64_t peer) {
     if (out || in) {
         LOG_INFO("[coop] Online extras: the link with %s (Remastered) is gone", steam::persona(peer).c_str());
     }
+    if (out) publish_links();
 }
 
 bool lobby_member(uint64_t id) {
@@ -7914,7 +7938,10 @@ constexpr int kExtrasRoom = 2;  // its owner and a free place (Steam's lobby sea
 uint64_t g_extras_lobby = 0;
 bool g_extras_making = false;
 double g_extras_retry = 0;
-double g_extras_away = 0;  // since when we have had no character, 0 while we have one
+// Since when we have had no character, 0 while we have one; -1: none since the game started (the title screen). Up to
+// 2026-12-04 a lobby was made at the start-up title screen and closed kAwayHide s later, which ended the links it had
+// just made (xplay22i: the 6700k's, 03:54:59 to 03:55:08).
+double g_extras_away = -1;
 
 // Why we keep no extras-only lobby now; nullptr: we keep one.
 const char* extras_off() {
@@ -7924,7 +7951,9 @@ const char* extras_off() {
         return "we go into another world";
     }
     if (!game::own_world()) return "we are in another world";
-    if (g_extras_away > 0 && now() - g_extras_away >= kAwayHide) return "no character: the title screen";
+    if (g_extras_away < 0 || (g_extras_away > 0 && now() - g_extras_away >= kAwayHide)) {
+        return "no character: the title screen";
+    }
     if (!steam::online()) return "Steam is offline";
     return nullptr;
 }
@@ -8017,6 +8046,34 @@ void publish_links() {
     }
 }
 
+// A game we do not know as linked asked for a session, or sent an online extra (game thread). It may have chosen ours
+// after our last link search, up to kLinkPick s before, and Steam gives its sends up about 15 s after its first
+// request unless we accept it (xplay22a: the 6700k chose damn_vix at 02:51:39 and its "P2P with ... failed (4)" came
+// at 02:51:55; damn_vix chose it back at 02:52:02 and got "not accepted yet"). So our links are looked for again
+// soon (pick_links), kLinkLookGap s after the last search at the soonest, while such a game is within kLinkLookFor s
+// of its first request since it was quiet for kLinkPick s (a stranger's game, of other players of app 480, can ask
+// every 20 s for hours), and its waiting request is accepted once a search finds its lobby naming ours
+// (steam::accept_waiting, link_accepts).
+constexpr double kLinkLookGap = 4.0, kLinkLookFor = 12.0;
+struct LinkAsker {
+    double first = 0, last = -1e9;
+};
+std::map<uint64_t, LinkAsker> g_link_askers;  // game thread
+bool g_link_look = false;                     // game thread
+
+void link_look(uint64_t peer) {
+    if (!g_cfg.cross_play || !link_lobby()) return;
+    LinkAsker& a = g_link_askers[peer];
+    if (now() - a.last >= kLinkPick) a.first = now();
+    a.last = now();
+    if (now() - a.first < kLinkLookFor) g_link_look = true;
+    if (g_link_askers.size() > 256) {
+        for (auto it = g_link_askers.begin(); it != g_link_askers.end();) {
+            it = now() - it->second.last >= kLinkPick ? g_link_askers.erase(it) : std::next(it);
+        }
+    }
+}
+
 // Game thread, every frame: while a lobby of ours carries links (CrossPlay on), our Remastered links are chosen again
 // every kLinkPick s, and at once in a new lobby (our world opens: the links go on in its lobby). While a lobby of ours
 // is on its way (our world's, or the extras-only one we keep) the links wait for it.
@@ -8040,7 +8097,9 @@ void pick_links() {
         picked_for = lobby;
         g_link_picked = -1e9;
     }
-    if (now() - g_link_picked < kLinkPick) return;
+    const bool look = g_link_look && now() - g_link_picked >= kLinkLookGap;  // link_look
+    if (now() - g_link_picked < kLinkPick && !look) return;
+    g_link_look = false;
     if (g_link_picked < 0) publish_links();  // our lobby says it takes links from the start
     g_link_picked = now();
     const int gen = ++g_link_gen;
@@ -8049,6 +8108,7 @@ void pick_links() {
         if (gen != g_link_gen || !link_lobby()) return;
         const uint64_t me = steam::self();
         std::map<uint64_t, std::string> names;
+        std::map<uint64_t, uint64_t> lobbies;
         std::vector<uint64_t> candidates;
         for (uint64_t l : found) {
             // Whose lobby by its "ptdesc_host" (a world's and an extras-only one carry it): Steam gives a lobby's
@@ -8058,6 +8118,7 @@ void pick_links() {
             const std::string links = steam::lobby_data(l, kLobbyKeyLinks);
             if (links.empty()) continue;  // a build that takes no links
             names[owner] = links;
+            lobbies[owner] = l;
             if (!admitted(owner) && !g_cross_peers.count(owner)) candidates.push_back(owner);
         }
         static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() ^ me));
@@ -8078,6 +8139,13 @@ void pick_links() {
             it = n != names.end() && names_us(n->second) ? std::next(it) : g_links_in.erase(it);
         }
         g_link_names = std::move(names);
+        for (const auto& [owner, l] : lobbies) {  // a new lobby: a new run (g_link_runs)
+            const auto was = g_link_lobbies.find(owner);
+            if (was != g_link_lobbies.end() && was->second != l && g_link_runs.count(owner)) {
+                g_link_runs[owner] = ++g_link_run_next;
+            }
+        }
+        g_link_lobbies = std::move(lobbies);
         const size_t in = g_links_in.size();
         ReleaseSRWLockExclusive(&g_link_lock);
         if (changed) {
@@ -8085,6 +8153,7 @@ void pick_links() {
             LOG_INFO("[coop] Online extras: linked with %u Remastered world(s) we chose, %u that chose us (%u found)",
                      static_cast<unsigned>(out.size()), static_cast<unsigned>(in), static_cast<unsigned>(found.size()));
         }
+        steam::accept_waiting();  // a game whose lobby names ours now (link_look)
     });
 }
 
@@ -8151,6 +8220,7 @@ std::string extra_from(uint64_t origin, uint64_t from, uint8_t game) {
 
 // An online extra from a game we do not know as linked with ours: dropped, with one line for each such game.
 void dropped_before_link(uint64_t from) {
+    link_look(from);
     static std::set<uint64_t> told;
     if (told.size() >= 64 || !told.insert(from).second) return;
     LOG_INFO("[net] An online extra from %s (%016llx) came before we knew its game linked with ours: dropped (a "
@@ -8362,10 +8432,11 @@ bool knows_us(uint64_t to) {
 // and one we chose knows it only from its next link search: until it is known to have linked back (knows_us), an item
 // goes to it again 30, 90 and 180 s after the first send. Up to 2026-12-03 an item went once, and one that came before
 // the game knew was lost (49ca870's run: two of Warpage's messages at 21:15:11, dropped by Chimpkusha's Remastered
-// game).
+// game). All of it begins again in each new run of the link (link_run).
 struct OwnSend {
     int sends = 0;
     double at = 0;
+    uint32_t run = 0;  // the link's run it went in
 };
 struct OwnItem {
     uint32_t seq = 0;
@@ -8376,6 +8447,8 @@ constexpr double kOwnAgain[3] = {30.0, 60.0, 90.0};  // the waits before the sen
 // 1: the item's first send to `to`; 2: a send again; 0: none now.
 int own_due(OwnItem& o, uint64_t to) {
     OwnSend& s = o.sent[to];
+    const uint32_t run = link_run(to);
+    if (s.run != run) s = OwnSend{0, 0, run};
     if (!s.sends) {
         s.sends = 1;
         s.at = now();
@@ -8432,6 +8505,11 @@ void send_own_list(const std::set<uint64_t>& targets, const std::set<uint64_t>& 
     }
 }
 
+// Our own items wait while we have no character (a load): one that shows in its list then (a fall's bloodstain, made
+// as the death's reload begins) gets its area when the load is over (pulldb's own areas) and goes with it. Up to
+// 2026-12-04 it went at once with none (xplay22i, Remastered: three stains of falls, 04:12 to 04:13).
+bool own_items_wait() { return !game::in_game() || game::loading(); }
+
 // Our own messages, once a second: each to every Remastered target (own_due). A message gone from the game's list (a
 // seventh written, or erased) goes no more.
 std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
@@ -8441,7 +8519,7 @@ void carry_messages(const std::set<uint64_t>& targets) {
     if (now() - last < 1.0) return;
     last = now();
     pulldb::note_own_areas();
-    if (targets.empty()) return;  // PTDE players only: the node network carries them
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries them
     bool listed = false;
     const std::vector<std::vector<uint8_t>> own = pulldb::own_messages(&listed);
     std::set<uint64_t> ids;
@@ -8484,7 +8562,7 @@ void carry_stains(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
-    if (targets.empty()) return;  // PTDE players only: the node network carries it
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries it
     const std::vector<uint8_t> s = pulldb::own_stain();
     if (s.empty()) return;
     uint64_t id = 0;
@@ -8514,8 +8592,8 @@ void carry_stains(const std::set<uint64_t>& targets) {
     }
 }
 
-// Our newest wandering ghost, once a second: to every Remastered target it has not gone to yet, once (the next one,
-// 25 s on, replaces it).
+// Our newest wandering ghost, once a second: to every Remastered target it has not gone to yet in the link's run
+// (link_run), once (the next one, 25 s on, replaces it).
 OwnItem g_own_ghost;
 uint64_t g_own_ghost_id = 0;
 
@@ -8523,7 +8601,7 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
-    if (targets.empty()) return;  // PTDE players only: the node network carries it
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries it
     const std::vector<uint8_t> g = pulldb::own_ghost();
     if (g.empty()) return;
     uint64_t id = 0;
@@ -8537,7 +8615,10 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
     const uint64_t me = steam::self();
     size_t n = 0;
     for (uint64_t to : targets) {
-        if (!g_own_ghost.sent.emplace(to, OwnSend{1, now()}).second) continue;
+        OwnSend& s = g_own_ghost.sent[to];
+        const uint32_t run = link_run(to);
+        if (s.sends && s.run == run) continue;
+        s = OwnSend{1, now(), run};
         send_extra(to, kDbWanderingGhost, pullitems::kGhostKind, me, kGamePtde, g_own_ghost.seq, 2, g.data(),
                    g.size());
         ++n;
@@ -8578,7 +8659,7 @@ void carry_statues(const std::set<uint64_t>& targets) {
         pulldb::statues_again();
         pulldb::messages_again(targets);
     }
-    if (targets.empty()) return;  // PTDE players only: the node network carries them
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries them
     const uint64_t me = steam::self();
     for (const std::vector<uint8_t>& s : pulldb::own_statues()) {
         uint64_t id = 0;
@@ -8624,6 +8705,14 @@ void pump_extras() {
     for (uint64_t id : g_links_out) targets.insert(id);
     for (uint64_t id : g_links_in) targets.insert(id);
     targets.erase(steam::self());
+    for (uint64_t id : targets) {
+        if (!g_extra_targets.count(id)) g_link_runs[id] = ++g_link_run_next;  // a new run (g_link_runs)
+    }
+    if (g_link_runs.size() > 256) {
+        for (auto it = g_link_runs.begin(); it != g_link_runs.end();) {
+            it = targets.count(it->first) ? std::next(it) : g_link_runs.erase(it);
+        }
+    }
     g_extra_targets = targets;
     const ULONGLONG t = GetTickCount64();
     for (uint64_t id : targets) g_remastered_seen[id] = t;
@@ -11006,6 +11095,7 @@ void set_callbacks() {
         const std::vector<uint64_t> members = steam::lobby_members(g_lobby);
         return std::find(members.begin(), members.end(), peer) != members.end();
     });
+    steam::on_request_waits([](uint64_t peer) { link_look(peer); });
     steam::on_p2p_failed([](uint64_t peer_id, int error) {
         LOG_INFO("[coop] P2P with %016llx failed (%d)", static_cast<unsigned long long>(peer_id), error);
         drop_link(peer_id);

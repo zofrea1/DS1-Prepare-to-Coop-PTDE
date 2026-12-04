@@ -353,28 +353,70 @@ uint32_t shown_area(uint32_t area, uint32_t here_area) {
 // The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's
 // own list holds it while we play, with the area of the floor we stand on then when the item is in the map we are in:
 // made then, it was made beside us (a message at the place found, a bloodstain or curse statue where we died, a ghost
-// of our last seconds). What the list held when we came into the game came from the save: its area is not known (0).
+// of our last seconds). One that first shows at the list's first read after a load that came while we played (a
+// death's reload, a warp) was made as the load began, and goes with the area of the last floor with one that we stood
+// on before the load, when it is in that floor's map: a fall's bloodstain shows only after the death's reload began
+// (xplay22i, Remastered: three stains of falls went with no area up to 2026-12-04). What the list held when we came
+// into the game came from the save: its area is not known (0).
 enum OwnKind { kOwnMessage, kOwnStain, kOwnGhost, kOwnStatue, kOwnKinds };
 struct OwnAreas {
     std::map<uint64_t, uint32_t> by_id;
-    bool listed = false;  // its own list was read whole while we played, since we came into the game
+    bool listed = false;      // its own list was read whole while we played, since we came into the game
+    bool after_load = false;  // its next whole read is the first after a load that came while we played
 };
 OwnAreas g_own_areas[kOwnKinds];
 
+// The last floor with an area we stood on, and its map.
+struct LastArea {
+    uint32_t area = 0;
+    int map = -1;
+};
+LastArea g_last_area;        // while we play
+LastArea g_load_area;        // as the load we are in, or came out of, began
+ULONGLONG g_away_since = 0;  // since when we have had no character (GetTickCount64), 0 while we have one
+// No character for this long is the title screen (as session.cpp's kAwayHide): what the own lists hold next comes from
+// a save. A death's reload or a warp takes less (xplay22i: 2 s for a fall's death in Remastered).
+constexpr ULONGLONG kTitleAfter = 10000;
+
+// Game thread, at each own list read and every frame (tick): the loads, and the floor we stand on.
+void watch_play() {
+    if (!game::in_game() || game::loading()) {
+        if (!g_away_since) {
+            g_away_since = GetTickCount64();
+            g_load_area = g_last_area;
+        }
+        if (GetTickCount64() - g_away_since >= kTitleAfter) {
+            for (OwnAreas& o : g_own_areas) o.listed = o.after_load = false;
+            g_last_area = g_load_area = LastArea{};
+        }
+        return;
+    }
+    if (g_away_since) {  // a load is over
+        g_away_since = 0;
+        for (OwnAreas& o : g_own_areas) o.after_load = o.listed;
+    }
+    if (const uint32_t a = pullitems::area_value(floor_area())) g_last_area = LastArea{a, game::map_id()};
+}
+
 uint32_t own_area(OwnKind kind, uint64_t id, uint32_t map) {
+    watch_play();
     OwnAreas& o = g_own_areas[kind];
     const auto it = o.by_id.find(id);
     if (it != o.by_id.end()) return it->second;
     if (!game::in_game() || game::loading()) return 0;
-    const bool here = o.listed && game::map_id() == static_cast<int>(map);
-    const uint32_t a = here ? pullitems::area_value(floor_area()) : 0;
+    const bool loaded = o.listed && o.after_load && g_load_area.map == static_cast<int>(map);
+    const bool here = o.listed && !o.after_load && game::map_id() == static_cast<int>(map);
+    const uint32_t a = loaded ? g_load_area.area : here ? pullitems::area_value(floor_area()) : 0;
     if (o.by_id.size() < 256) o.by_id[id] = a;
     static const char* const kNames[kOwnKinds] = {"message", "bloodstain", "wandering ghost", "curse statue"};
     static int lines[kOwnKinds] = {};
     if (lines[kind] < 12) {
         ++lines[kind];
-        char area[48] = "no area (from a save, or made elsewhere)";
-        if (a) {
+        char area[64] = "no area (from a save, or made elsewhere)";
+        if (loaded) {
+            std::snprintf(area, sizeof(area), "area %d, the last floor we stood on before the load",
+                          static_cast<int32_t>(a));
+        } else if (a) {
             std::snprintf(area, sizeof(area), "area %d, the floor we stand on", static_cast<int32_t>(a));
         } else if (here) {
             std::snprintf(area, sizeof(area), "no area (the floor we stand on has none)");
@@ -393,10 +435,12 @@ uint32_t own_area_noted(OwnKind kind, uint64_t id) {
 
 // After a whole read of a kind's own list, `ids` what it holds: the others are forgotten.
 void own_list_read(OwnKind kind, const std::set<uint64_t>& ids) {
+    watch_play();
     if (!game::in_game() || game::loading()) return;
     OwnAreas& o = g_own_areas[kind];
     for (auto it = o.by_id.begin(); it != o.by_id.end();) it = ids.count(it->first) ? std::next(it) : o.by_id.erase(it);
     o.listed = true;
+    o.after_load = false;
 }
 
 // 0x7F7A30, the test before every list request (messages 0x796E80, bloodstains 0x79E440, ghosts 0x791840, statues
@@ -1385,11 +1429,8 @@ void tick() {
     static double next = 0, next_stains = 0, next_statues = 0, next_ghosts = 0;
     static double shut_at = 0;  // when the game's gate (lists_open) shut; 0 while it is open
     static int gate_lines = 0;
-    if (!g_installed) return;
-    if (!game::in_game()) {
-        for (OwnAreas& o : g_own_areas) o.listed = false;  // what the own lists hold next comes from a save
-        return;
-    }
+    watch_play();
+    if (!g_installed || !game::in_game()) return;
     log_net_state();
     watch_patches();
     trace_write();

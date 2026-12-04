@@ -8262,7 +8262,8 @@ bool knows_us(uint64_t to) {
 // before) drops another copy (extra_seen). A game takes extras only from games it knows are linked with it (on_extra),
 // and one we chose knows it only from its next link search: until it is known to have linked back (knows_us), an item
 // goes to it again 30, 90 and 180 s after the first send. Up to 2026-12-03 an item went once, and one that came before
-// the game knew was lost (xplay21k: two of Warpage's messages at 21:15:11, dropped by Chimpkusha's Remastered game).
+// the game knew was lost (49ca870's run: two of Warpage's messages at 21:15:11, dropped by Chimpkusha's Remastered
+// game).
 struct OwnSend {
     int sends = 0;
     double at = 0;

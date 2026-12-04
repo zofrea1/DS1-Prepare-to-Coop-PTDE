@@ -1040,6 +1040,16 @@ struct BonfireStandIn {
     int32_t dsr, ptde;
 };
 constexpr BonfireStandIn kDsrOnlyBonfire[] = {{1302962, 1302960}};
+// The bonfires' kindling and lights name a bonfire by its object entity (the warp id - 1000; world.cpp's table, the
+// game's Util_RequestLevelUpFirst / Util_RequestLevelUp): kBonfireLit and kBonfireKindle (BonfireMsg), and kBonfires,
+// the host's table as BonfirePoints records, the object first. Remastered's own bonfire is object 1301962. Toward
+// PTDE it is left out (2026-12-04): a PTDE guest's game made a table entry for every bonfire of the host's table it
+// lacked (world.cpp mirror_host_bonfires, 0xBD8AA0), an entry no bonfire of its maps ever reads, and it stayed in
+// the table (its points set back to none at home); a light or a Kindle of it matched no bonfire there (each
+// bonfire's update compares the request with its own id). The stand-in above is a place to stand, not a bonfire's
+// points.
+constexpr size_t kLitBonfire = offsetof(protocol::BonfireMsg, bonfire);
+static_assert(protocol::kBonfirePointsBytes == 12, "kBonfires: i32 object, i16 a, i16 b, u8 level, u8 pad[3]");
 
 // A floor {map, place among the map's collisions} at `at`: the other game's place, or none (-1, -1) when it lacks
 // that collision.
@@ -1074,6 +1084,9 @@ bool Translator::ptc_remaps(uint8_t type) {
     case protocol::kHomeward:
     case protocol::kTravel:
     case protocol::kCutFollow:
+    case protocol::kBonfireLit:
+    case protocol::kBonfireKindle:
+    case protocol::kBonfires:
         return true;
     default:
         return false;
@@ -1231,6 +1244,24 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
         }
         break;
     }
+    case protocol::kBonfireLit:
+    case protocol::kBonfireKindle:
+        if (!to_dsr && m.size() >= kLitBonfire + 4 && !entity_in_ptde(static_cast<int32_t>(rd32(m, kLitBonfire)))) {
+            return drop(why, "a bonfire PTDE lacks");
+        }
+        break;
+    case protocol::kBonfires:
+        // Whole records after the header; a record of a bonfire PTDE lacks is taken out (the rest move up).
+        for (size_t at = kPtcHead; !to_dsr && at + protocol::kBonfirePointsBytes <= m.size();) {
+            if (entity_in_ptde(static_cast<int32_t>(rd32(m, at)))) {
+                at += protocol::kBonfirePointsBytes;
+                continue;
+            }
+            const auto from = m.begin() + static_cast<std::ptrdiff_t>(at);
+            m.erase(from, from + static_cast<std::ptrdiff_t>(protocol::kBonfirePointsBytes));
+            if (left_out) ++*left_out;
+        }
+        break;
     case protocol::kSign:
         if (m.size() >= sizeof(protocol::SignFloorMsg) && rd32(m, kSignTag) == protocol::kSignFloorTag) {
             floor_remap(m, kSignFloor, to_dsr);

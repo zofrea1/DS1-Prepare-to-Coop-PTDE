@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+namespace coop::crossplay {
+struct StandIn;
+}
+
 namespace coop::session {
 
 // The most players a session can hold (MaxPlayers): the game's own is 4 (players.cpp makes room for more).
@@ -267,7 +271,10 @@ void remember_rest_point();
 void note_guest_rest(int object_id);
 // The same, with an id that is already a respawn bonfire (the host's, on join or when following a Homeward Bone).
 void note_guest_respawn(int bonfire);
+// The respawn bonfire as our game knows it (-1 unless a co-op guest): for Remastered's own bonfire, its stand-in.
 int guest_respawn_bonfire();
+// The respawn is Remastered's own bonfire (crossplay::stand_in): true, and where we stand for it.
+bool guest_respawn_stand_in(crossplay::StandIn* out);
 // The game is taking an invader out of the session (its own leave, rules.cpp): the way home is aimed at where we stood
 // when the invasion was accepted (1.9.0). Only once we are in the invaded world.
 void invader_leaving();

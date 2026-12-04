@@ -542,7 +542,9 @@ bool take_stand(Stand* s, const char* what);
 void arm_home_stand(const char* why);
 // Guest bookkeeping.
 int g_home_bonfire = -1;
-int g_guest_bonfire = -1;  // respawn id while we are a guest (-1 none)
+// Respawn id while we are a guest (-1 none). Remastered's own bonfire stays as its id here: our game is given its
+// stand-in (crossplay::own_bonfire) and the placement stands us at its spot (rules.cpp respawn_stand_in).
+int g_guest_bonfire = -1;
 bool g_home_warp_sent = true;  // GoingHome: the warp home was requested (or the game makes its own)
 int g_home_map = -1;
 int g_host_map = -1;
@@ -5186,7 +5188,9 @@ void guest_arrived() {
     // Our respawn in the host's world: the host's bonfire (or our own rest there), in the game's last bonfire from here
     // on; until now it held our own world's (guest_on_welcome). Our saves here keep our own (hk_save_world).
     if (!g_invade && g_guest_bonfire >= 0) {
-        if (const uint32_t gm = game::game_man()) *ptr<int>(gm + game::kGmLastBonfire) = g_guest_bonfire;
+        if (const uint32_t gm = game::game_man()) {
+            *ptr<int>(gm + game::kGmLastBonfire) = crossplay::own_bonfire(g_guest_bonfire);
+        }
     }
     if (!g_invade) {
         g_keys_arrival = items::key_items();
@@ -5558,7 +5562,7 @@ void guest_tick() {
                 const int bonfire = g_follow_bonfire;
                 g_follow_bonfire = -1;
                 g_guest_bonfire = bonfire;
-                *ptr<int>(game::game_man() + game::kGmLastBonfire) = bonfire;
+                *ptr<int>(game::game_man() + game::kGmLastBonfire) = crossplay::own_bonfire(bonfire);
                 rules::arm_trip_reload();
                 world::warp_now(game::bonfire_map(bonfire), -1);
             }
@@ -10893,7 +10897,7 @@ bool cutscene_warp(int map, int bonfire, const char* why) {
     if (bonfire < 0 || game::bonfire_map(bonfire) != map) return false;
     LOG_INFO("[coop] %s: to bonfire %d (map %08X)", why, bonfire, map);
     if (g_role == Role::Guest) note_guest_respawn(bonfire);
-    *ptr<int>(game::game_man() + game::kGmLastBonfire) = bonfire;
+    *ptr<int>(game::game_man() + game::kGmLastBonfire) = crossplay::own_bonfire(bonfire);
     world::warp_now(map, -1);
     return true;
 }
@@ -12791,7 +12795,7 @@ void remember_rest_point() {
 void note_guest_respawn(int bonfire) {
     if (g_role != Role::Guest || g_invade || bonfire < 0) return;
     g_guest_bonfire = bonfire;
-    if (const uint32_t gm = game::game_man()) *ptr<int>(gm + game::kGmLastBonfire) = bonfire;
+    if (const uint32_t gm = game::game_man()) *ptr<int>(gm + game::kGmLastBonfire) = crossplay::own_bonfire(bonfire);
 }
 
 void note_guest_rest(int object_id) {
@@ -12812,7 +12816,13 @@ void note_guest_rest(int object_id) {
     LOG_INFO("[coop] Guest respawn bonfire is now %d (rested at object %d)", object_id + 1000, object_id);
 }
 
-int guest_respawn_bonfire() { return (g_role == Role::Guest && !g_invade) ? g_guest_bonfire : -1; }
+int guest_respawn_bonfire() {
+    return (g_role == Role::Guest && !g_invade) ? crossplay::own_bonfire(g_guest_bonfire) : -1;
+}
+
+bool guest_respawn_stand_in(crossplay::StandIn* out) {
+    return g_role == Role::Guest && !g_invade && crossplay::stand_in(g_guest_bonfire, out);
+}
 
 void invader_leaving() {
     // Not the leaves of the join itself: the join's load into the host's world must keep its invasion point.

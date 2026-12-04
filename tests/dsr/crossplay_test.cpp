@@ -302,6 +302,12 @@ void test_type47() {
     check(r.to_dsr(ev(50, 3), d2) == Verdict::Drop, "type 47 event 50 dropped (no map id)");
     check(r.to_ptde(ev(11005029, 3), d3) == Verdict::Drop, "type 47 Remastered-only event dropped");
     check(r.to_dsr(ev(11000000, 4), p1) == Verdict::Ok && u16(p1.frames[0], 0x18) == 4, "type 47 same event passes");
+    // Young Sif's runs in the Chasm (m12_01): Remastered's 2003[46] stands where PTDE has 2003[18], same PCs.
+    Out s1, s2, s3;
+    check(r.to_ptde(ev(11210340, 9), s1) == Verdict::Ok && u16(s1.frames[0], 0x18) == 9 &&
+              r.to_dsr(ev(11210345, 6), s2) == Verdict::Ok && u16(s2.frames[0], 0x18) == 6 &&
+              r.to_ptde(ev(11210341, 13), s3) == Verdict::Ok && u16(s3.frames[0], 0x18) == 13,
+          "type 47 of 11210340/341/345 (2003[46] for 2003[18]): PCs kept both ways, the end too");
 }
 
 void test_type15() {
@@ -994,8 +1000,9 @@ void test_ptc_messages() {
 
 // The design's other rows of section 8: Remastered-only entities and bullets dropped toward PTDE, floor items' floors
 // (type 42 entries and kItemDrop) remapped, animation ids passed as they are.
-// Remastered's own Catacombs bonfire 1302962 is named as 1302960 toward PTDE in every PTC message naming a bonfire;
-// other bonfires, and the way in, are left alone.
+// Remastered's own Catacombs bonfire (warp id 1302962, warp point 1300982) passes to PTDE as it is where a player
+// stands or respawns (the PTDE build stands its player at its spot), and is named as 1302960 in kState; kHostWorld's
+// warp bits lose its entry (bit 20) toward PTDE. Other bonfires, and the way in, are left alone.
 void test_bonfires() {
     Run r;
     auto bonfire_at = [](const std::vector<uint8_t>& m, size_t at) { return static_cast<int32_t>(at32(m, at)); };
@@ -1010,9 +1017,8 @@ void test_bonfires() {
     w.arrival = protocol::kArrivalBonfire;
     std::vector<uint8_t> wm(reinterpret_cast<const uint8_t*>(&w), reinterpret_cast<const uint8_t*>(&w) + sizeof(w));
     std::vector<uint8_t> w1 = wm;
-    check(Translator::ptc_remaps(protocol::kWelcome) && r.t.ptc_message(w1, false, nullptr) == Verdict::Ok &&
-              bonfire_at(w1, offsetof(protocol::Welcome, bonfire)) == 1302960 && w1.size() == wm.size(),
-          "kWelcome to PTDE: the host's bonfire 1302962 -> 1302960");
+    check(!Translator::ptc_remaps(protocol::kWelcome) && r.t.ptc_message(w1, false, nullptr) == Verdict::Ok && w1 == wm,
+          "kWelcome to PTDE: the host's bonfire 1302962 as it is (the PTDE build stands its player there)");
     std::vector<uint8_t> w2 = wm;
     check(r.t.ptc_message(w2, true, nullptr) == Verdict::Ok && w2 == wm, "kWelcome from PTDE: unchanged");
     protocol::HomewardMsg h{};
@@ -1021,9 +1027,10 @@ void test_bonfires() {
     h.bonfire = 1302962;
     h.bone = 1;
     std::vector<uint8_t> hm(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
-    check(r.t.ptc_message(hm, false, nullptr) == Verdict::Ok &&
-              bonfire_at(hm, offsetof(protocol::HomewardMsg, bonfire)) == 1302960 && hm.back() == 1,
-          "kHomeward to PTDE: 1302962 -> 1302960, the trip's cost kept");
+    const std::vector<uint8_t> hm0 = hm;
+    check(!Translator::ptc_remaps(protocol::kHomeward) && !Translator::ptc_remaps(protocol::kCutFollow) &&
+              r.t.ptc_message(hm, false, nullptr) == Verdict::Ok && hm == hm0,
+          "kHomeward (and kCutFollow) to PTDE: 1302962 as it is, the trip's cost kept");
     protocol::StateMsg st{};
     st.h.magic = protocol::kMagic;
     st.h.type = protocol::kState;
@@ -1032,13 +1039,37 @@ void test_bonfires() {
     std::vector<uint8_t> s1 = sm;
     check(r.t.ptc_message(s1, false, nullptr) == Verdict::Ok && s1 == sm,
           "kState to PTDE with Firelink's bonfire: unchanged");
+    st.bonfire = 1302962;
+    std::vector<uint8_t> s2(reinterpret_cast<const uint8_t*>(&st), reinterpret_cast<const uint8_t*>(&st) + sizeof(st));
+    std::vector<uint8_t> s3 = s2;
+    check(Translator::ptc_remaps(protocol::kState) && r.t.ptc_message(s2, false, nullptr) == Verdict::Ok &&
+              bonfire_at(s2, offsetof(protocol::StateMsg, bonfire)) == 1302960 && s2.size() == sizeof(st) &&
+              r.t.ptc_message(s3, true, nullptr) == Verdict::Ok &&
+              bonfire_at(s3, offsetof(protocol::StateMsg, bonfire)) == 1302962,
+          "kState to PTDE: the host's last bonfire 1302962 -> 1302960; from PTDE unchanged");
     for (uint8_t t : {protocol::kBonfireWarp, protocol::kTravel}) {
         std::vector<uint8_t> b = ptc_head(t);
-        add32(b, 1302962);
+        add32(b, 1300982);
         b.push_back(0);
-        check(r.t.ptc_message(b, false, nullptr) == Verdict::Ok && bonfire_at(b, sizeof(protocol::Header)) == 1302960,
-              "kBonfireWarp / kTravel to PTDE: 1302962 -> 1302960");
+        const std::vector<uint8_t> b0 = b;
+        check(!Translator::ptc_remaps(t) && r.t.ptc_message(b, false, nullptr) == Verdict::Ok && b == b0,
+              "kBonfireWarp / kTravel to PTDE: the warp point 1300982 as it is");
     }
+    protocol::HostWorldMsg hw{};
+    hw.h.magic = protocol::kMagic;
+    hw.h.type = protocol::kHostWorld;
+    hw.lordvessel = 1;
+    hw.warps = 0x1FFFFF;
+    hw.keys = 1;
+    hw.key[0] = 2001;
+    std::vector<uint8_t> hwm(reinterpret_cast<const uint8_t*>(&hw), reinterpret_cast<const uint8_t*>(&hw) + sizeof(hw));
+    std::vector<uint8_t> hw1 = hwm, hw2 = hwm;
+    check(Translator::ptc_remaps(protocol::kHostWorld) && r.t.ptc_message(hw1, false, nullptr) == Verdict::Ok &&
+              at32(hw1, offsetof(protocol::HostWorldMsg, warps)) == 0xFFFFFu && hw1.size() == hwm.size() &&
+              hw1[offsetof(protocol::HostWorldMsg, lordvessel)] == 1 &&
+              at32(hw1, offsetof(protocol::HostWorldMsg, key)) == 2001u &&
+              r.t.ptc_message(hw2, true, nullptr) == Verdict::Ok && hw2 == hwm,
+          "kHostWorld to PTDE: warp bit 20 (Remastered's own bonfire) cleared, the rest kept; from PTDE unchanged");
     // Lights, Kindles and the host's kindling name the bonfire's object: Remastered's own (1301962) is left out.
     for (uint8_t t : {protocol::kBonfireLit, protocol::kBonfireKindle}) {
         std::vector<uint8_t> b = ptc_head(t);

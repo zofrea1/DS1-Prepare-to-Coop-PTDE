@@ -121,7 +121,8 @@ void set_host_world(bool known, bool lordvessel, uint32_t warps);
 void set_bonfire_lit_listener(void (*fn)(int bonfire));
 // A co-op guest kindled a bonfire in the host's world (Util_RequestLevelUp): `fn(bonfire)` tells the host.
 void set_bonfire_kindle_listener(void (*fn)(int bonfire));
-// The same, on behalf of another player (does not report back).
+// The same, on behalf of another player (does not report back). Remastered's own bonfire's warp point (a Remastered
+// host's warp, crossplay::stand_in): our game travels to its stand-in point and the load stands us at its spot.
 void remote_bonfire_warp(int bonfire);
 void remote_bonfire_lit(int bonfire);
 // The local player used a Black Separation Crystal in a seamless session (game thread, inside the player's
@@ -142,6 +143,7 @@ void place_next_load_at(int map, float x, float y, float z, float angle);
 void place_next_load_home(int map, float x, float y, float z, float angle);
 // The join's load (a co-op guest's, session.cpp): stands the player where the game stands a player at `bonfire` (the
 // host's last bonfire) when it loads that bonfire's map in the host's world; -1 lets the game use the join point.
+// Remastered's own bonfire (crossplay::stand_in): at its spot, with its stand-in as the game's bonfire.
 void arm_join_bonfire(int bonfire);
 // Loads that reached their placement step (the player is put in the loaded map) since the game started.
 int placements();

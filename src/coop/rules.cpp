@@ -20,6 +20,7 @@
 #include "text.h"
 #include "world.h"
 #include "bells.h"
+#include "crossplay.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -597,6 +598,32 @@ const char* g_knell_what = "Death Knell";  // whose placement is armed (the log'
 int g_knell_map = -1;
 __declspec(align(16)) float g_knell_place[8] = {};
 
+// kPlaceAtPosition's position and facing, in the placement's layout (above).
+void set_place(float x, float y, float z, float angle) {
+    g_knell_place[0] = x;
+    g_knell_place[1] = y;
+    g_knell_place[2] = z;
+    g_knell_place[3] = 1.0f;
+    g_knell_place[4] = 0.0f;
+    g_knell_place[5] = angle;
+    g_knell_place[6] = 0.0f;
+    g_knell_place[7] = 0.0f;
+}
+
+// Remastered's own bonfire (crossplay::stand_in) as a guest's respawn: our game holds its stand-in bonfire, and a
+// placement at that bonfire (`kind`, for `bonfire`) stands us at the Remastered bonfire's spot instead (a death's
+// respawn, a lost fight's reload, the host's Homeward Bone, a cutscene's arrival). Any other: `kind`.
+int respawn_stand_in(int kind, int bonfire) {
+    crossplay::StandIn s;
+    if (bonfire < 0 || bonfire != session::guest_respawn_bonfire() || !session::guest_respawn_stand_in(&s)) {
+        return kind;
+    }
+    set_place(s.x, s.y, s.z, s.angle);
+    LOG_INFO("[coop] Our respawn is Remastered's own bonfire (stand-in %d here): placed at its spot (%.2f, %.2f, "
+             "%.2f)", bonfire, s.x, s.y, s.z);
+    return kPlaceAtPosition;
+}
+
 // The regen switch checks GameMan+0xB04 before it will call the bonfire case. A guest's rest writes that
 // field, and a load clears it again, so it is put back here. The sign-warp byte would make the case reload
 // the join map instead of the bonfire; it is cleared so the bonfire is the one that streams.
@@ -795,7 +822,7 @@ int place_at_destination(uint32_t step) {
         *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
         *ptr<uint8_t>(gm + 0xB00) = 0;
         LOG_INFO("[coop] Guest placed at bonfire %d", bonfire);
-        return kPlaceOnBonfire;
+        return respawn_stand_in(kPlaceOnBonfire, bonfire);
     }
     LOG_INFO("[coop] Load into map %08X has no warp point and our bonfire %d is elsewhere: placed at the join point",
              map, bonfire);
@@ -813,10 +840,14 @@ int place_at_destination(uint32_t step) {
 // The bonfire goes in as the one-time point that placement reads before the last bonfire (GameMan+0xB08, put back to
 // -1 as it is read): an invader's own last bonfire stays theirs (a co-op guest's is the host's already,
 // guest_on_welcome).
+// Remastered's own bonfire (a Remastered host's, crossplay::stand_in) is not ours: its stand-in goes in as that
+// one-time point, and the player stands at its spot (kPlaceAtPosition), a co-op guest, an invader or a blade alike.
 int g_join_bonfire = -1;  // armed for the join's load (-1 none)
 int place_join_at_bonfire(uint32_t step) {
     if (g_join_bonfire < 0) return kPlaceAsGame;
-    const int bonfire = g_join_bonfire;
+    crossplay::StandIn stand;
+    const bool remastered = crossplay::stand_in(g_join_bonfire, &stand);
+    const int bonfire = remastered ? stand.own : g_join_bonfire;
     g_join_bonfire = -1;
     const uint32_t gm = game::game_man();
     uint32_t map = 0;
@@ -830,6 +861,12 @@ int place_join_at_bonfire(uint32_t step) {
     *ptr<int>(gm + 0xB08) = bonfire;
     *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
     *ptr<uint8_t>(gm + 0xB00) = 0;
+    if (remastered) {
+        set_place(stand.x, stand.y, stand.z, stand.angle);
+        LOG_INFO("[coop] Joined: the host's bonfire is Remastered's own (stand-in %d here): placed at its spot (%.2f, "
+                 "%.2f, %.2f) in map %08X", bonfire, stand.x, stand.y, stand.z, map);
+        return kPlaceAtPosition;
+    }
     LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "
              "welcome's point", bonfire, map);
     return kPlaceJoinOnBonfire;
@@ -853,7 +890,7 @@ int __stdcall place_choice(uint32_t step) {
                  read ? map : 0, g_place_bonfire ? ", a respawn" : "", static_cast<uint32_t>(g_knell_map));
     }
     if (const int join = place_join_at_bonfire(step)) return join;
-    if (place_at_bonfire()) return kPlaceOnBonfire;
+    if (place_at_bonfire()) return respawn_stand_in(kPlaceOnBonfire, session::guest_respawn_bonfire());
     if (g_place_warp) return place_at_destination(step);
     return kPlaceAsGame;
 }
@@ -933,14 +970,7 @@ __declspec(naked) void hk_place_choice() {
 void arm_knell_place(int map, float x, float y, float z, float angle) {
     g_knell_what = "Death Knell";
     g_knell_map = map;
-    g_knell_place[0] = x;
-    g_knell_place[1] = y;
-    g_knell_place[2] = z;
-    g_knell_place[3] = 1.0f;
-    g_knell_place[4] = 0.0f;
-    g_knell_place[5] = angle;
-    g_knell_place[6] = 0.0f;
-    g_knell_place[7] = 0.0f;
+    set_place(x, y, z, angle);
     g_knell_armed = true;
     // An invader's: this load stays in the invasion (invader_knell_load).
     g_invader_knell_load = g_state.active && g_state.invader && !g_state.leaving;
@@ -5911,6 +5941,17 @@ void set_host_world(bool known, bool lordvessel, uint32_t warps) {
 
 void remote_bonfire_warp(int bonfire) {
     if (!g_bonfire_warp_orig || bonfire < 0) return;
+    crossplay::StandIn s;
+    if (crossplay::stand_in(bonfire, &s)) {
+        // A Remastered host's warp to its own bonfire: our game travels to the map's start, and that load stands us at
+        // the bonfire's spot (as the way home does). Our respawn stays where it was, as with any warp followed.
+        arm_knell_place(s.map, s.x, s.y, s.z, s.angle);
+        g_knell_what = "Remastered's own bonfire";
+        g_invader_knell_load = false;
+        LOG_INFO("[coop] Following the host to Remastered's own bonfire (warp point %d): to our point %d, then its "
+                 "spot", bonfire, s.own);
+        bonfire = s.own;
+    }
     g_remote_call = true;
     world::bypass_limbo(true);
     g_bonfire_warp_orig(bonfire);

@@ -22,13 +22,13 @@ namespace coop::pulldb {
 bool install();
 
 // Game thread: our own messages (the game's list of those we wrote, at most its 6), each in PTDE's layout
-// (pullitems.h) with our Steam id as its author. `listed`, when given, is set when the game's list was read (then an
-// empty result means it holds none of ours).
+// (pullitems.h) with our Steam id as its author and the area it was written in behind it when that is known.
+// `listed`, when given, is set when the game's list was read (then an empty result means it holds none of ours).
 std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
 
-// Game thread: a linked game's message (pullitems::message_ok passed; `seq` its NetExtra seq), kept for our game's
-// next list.
-void message_received(const uint8_t* data, uint32_t seq);
+// Game thread: a linked game's message (pullitems::message_ok passed, `size` bytes with the area behind it if one
+// came; `seq` its NetExtra seq), kept for our game's next list.
+void message_received(const uint8_t* data, size_t size, uint32_t seq);
 
 // Game thread: a writer's list of its own messages (pullitems::own_list_read passed, `n` ids; `seq` its NetExtra seq):
 // the messages of that writer kept for our game's lists that it does not name, and that came before it, are kept no
@@ -40,8 +40,8 @@ void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n);
 // none. The game's inflate runs once for each of our stains.
 std::vector<uint8_t> own_stain();
 
-// Game thread: a linked game's bloodstain (pullitems::stain_ok passed, `size` bytes), its replay in Remastered's form,
-// kept for our game's next list.
+// Game thread: a linked game's bloodstain (pullitems::stain_ok passed, `size` bytes, its area behind it if one came),
+// its replay in Remastered's form, kept for our game's next list.
 void stain_received(const uint8_t* data, size_t size);
 
 // Game thread: our own newest wandering ghost (the game adds ours to its list every 25 s) in PTDE's layout, with our
@@ -49,20 +49,26 @@ void stain_received(const uint8_t* data, size_t size);
 // game's inflate runs once for each of our ghosts.
 std::vector<uint8_t> own_ghost();
 
-// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes) into the game's list at
-// once, as a list reply's entry, its replay in Remastered's form. False if the game turned it down.
-bool ghost_received(const uint8_t* data, size_t size);
+// Game thread: a linked game's wandering ghost (pullitems::ghost_ok passed, `size` bytes). One with no area (or one
+// below 0 that is not ours: a PTDE floor's id Remastered may give another) goes into the game's list at once, as a
+// list reply's entry, its replay in Remastered's form; one with an area waits for the game's ghost list round while
+// we stand in that area (the game asks for its own area's only), and while the game asks for no lists (an arena quick
+// match, or a floor of no area: 0x7F7A30) every one waits. The newest of each writer waits, at most the seconds it
+// lasts.
+enum class GhostFate { kIn, kTurnedDown, kWaits };
+GhostFate ghost_received(const uint8_t* data, size_t size);
 
 // Game thread: our own curse statues (the statue database's own list) in PTDE's layout, with our Steam id as their
 // author.
 std::vector<std::vector<uint8_t>> own_statues();
 
-// Game thread: a linked game's curse statue (pullitems::statue_ok passed), kept for the game's next list rounds (the
-// newest 64).
-void statue_received(const uint8_t* data);
+// Game thread: a linked game's curse statue (pullitems::statue_ok passed, `size` bytes, its area behind it if one
+// came), kept for the game's next list rounds (the newest 64).
+void statue_received(const uint8_t* data, size_t size);
 
-// Game thread, every frame: the messages, bloodstains and curse statues kept go into the game's lists at their own
-// list intervals and counts.
+// Game thread, every frame: the messages, bloodstains, curse statues and waiting wandering ghosts kept go into the
+// game's lists at their own list intervals and counts, while the game would ask for lists (0x7F7A30: no arena quick
+// match, a floor with an area); while it would not, the intervals wait.
 void tick();
 
 }  // namespace coop::pulldb

@@ -37,8 +37,9 @@
 //  * Rating: reading a message keeps it for the rating menu (0x799960) and a rating goes to the server by the item's
 //    server id (0x799C70, 0x79A830); both only while connected, so ratings stay off here (not carried).
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
-// with the game's counts for each map they are in, the map we are in first; a writer's list of its own ends the
-// keeping of one it erased (messages_listed), as its erase (0x798040 -> 0x79D760) took it off the server.
+// with the game's counts for each area they were written in (the area behind each, pullitems.h), the one we stand in
+// first; a writer's list of its own ends the keeping of one it erased (messages_listed), as its erase (0x798040 ->
+// 0x79D760) took it off the server.
 // FrpgNetBloodStainDb (FrpgNetManImp + 0xB60, ctor 0x79DF20; PTDE [0x137E204] + 0xB44):
 //  * Our own: at a death 0x79EF80 makes the item (0x79F040 -> 0x79F220: 0x7A1540, its replay compressed by
 //    0x7A18A0), adds it to the items (0x79F340 -> 0x79ECD0) and keeps it in the own list (+0x40; the one before moves
@@ -54,12 +55,14 @@
 //    with its replay is read (0x7A22F0: inflated into 0x400 bytes by 0x79FD70 -> 0x7A1A00, played), one without
 //    asks the server for it (GetDeadingGhost, 0x7A25D0, detoured to build none).
 // Ours go out with the replay inflated by the game (0x7A1A00) and turned into PTDE's form; the linked games' come in
-// as records at the list interval, with the game's counts, their replay in Remastered's form (pullitems.h).
+// as records at the list interval, with the game's counts for the area we stand in, their replay in Remastered's form
+// (pullitems.h).
 // FrpgNetWanderingGhostDb (FrpgNetManImp + 0xB50, ctor 0x7915C0; PTDE [0x137E204] + 0xB3C):
-//  * Our own: every +0x50 s (25) the ghost manager's update (0x420060) has the replay recorder's last seconds made into
-//    a replay (as a bloodstain's: 0x367D80, the look 0x761F70, the name) and hands it (0x791E40) to 0x792190, which
-//    makes the item (0x793760: author FrpgNetManImp +0xA08, all zero offline; id 0x77E7C0; the map and place we are at;
-//    +0x40 the seconds it lasts, the database's +0x38, 40; +0x44 its plays, +0x3C, 8), compresses the replay (0x7939E0,
+//  * Our own: every +0x50 s (25) the ghost manager's update (0x420060), while no quick match runs (0x7F7A60: the
+//    QuickMatchManager's state, as in lists_open), has the replay recorder's last seconds made into a replay (as a
+//    bloodstain's: 0x367D80, the look 0x761F70, the name) and hands it (0x791E40) to 0x792190, which makes the item
+//    (0x793760: author FrpgNetManImp +0xA08, all zero offline; id 0x77E7C0; the map and place we are at; +0x40 the
+//    seconds it lasts, the database's +0x38, 40; +0x44 its plays, +0x3C, 8), compresses the replay (0x7939E0,
 //    deflate), marks it taken (+0x54) and adds it (0x791BE0), then has its upload built (the call of 0x794070 at
 //    0x7922C6: GhostBroker's RequestCreateGhostData). That call goes to a builder of no job.
 //  * Others': while connected (0x7F7A30) the update (0x791840 -> 0x792910) asks for a list (RequestGetGhostDataList)
@@ -69,8 +72,11 @@
 //    author and id merged). Every 6 to 18 s (+0x78, +0x7C) the ghost manager plays (0x791D40 -> 0x791F00) an untaken
 //    one near us in our map, the one with the fewest seconds left (inflated by 0x793B30, then taken), with no
 //    connection test. The update drops an item once its seconds or plays are spent.
+//  * The list request (0x792A30 -> 0x792F00, every +0x80 s: param +0x80, 0x792490) has one entry: the area we stand
+//    in ([0x1C8B038] +0x154), param +0x6C of them, +0x68 in all.
 // Ours go out with the replay inflated by the game and turned into PTDE's form; the linked games' go into the list
-// as they come (a ghost lasts 40 s), their replay in Remastered's form.
+// as they come (a ghost lasts 40 s) when they have no area, else at the list interval while we stand in their area,
+// their replay in Remastered's form.
 // FrpgNetSpiritualStatueDb (FrpgNetManImp + 0xB70, ctor 0x7A5B30; PTDE [0x137E204] + 0xB4C), the curse statues:
 //  * Our own: a death by the curse (0x48A5A0: the death's curse byte set) has 0x7A8480 -> 0x7A6F40 make a record
 //    (0x7A70F0, 0x50 bytes: the node packet's 0x30, pullitems.h, author FrpgNetManImp +0xA08, all zero offline; +0x30
@@ -85,7 +91,9 @@
 //    author and id merged away). The update drops a linked game's statue when its seconds are spent and keeps at most
 //    +0x38.
 // Here the linked games' statues are kept (as the server kept them) and handed over as the reply's entries at the
-// game's interval, 8 a round, the map we are in first.
+// game's interval, 8 a round, those of the area we stand in (one with no area: of any map, the map we are in first).
+// All four list requests wait while the game's gate (0x7F7A30) is shut: no quick match, an area we stand in
+// (lists_open).
 #include "pulldb.h"
 
 #include "game.h"
@@ -101,6 +109,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <random>
 #include <set>
@@ -123,15 +132,23 @@ constexpr uintptr_t kMsgItemsHead = 0x28;  // the items (FrpgNetBloodMessageDbIt
 constexpr uintptr_t kMsgItemsCap = 0x38;   // u32: the items kept (0x80)
 constexpr uintptr_t kMsgOwnHead = 0x48;    // our write requests (0x50 bytes; 0x797BC0)
 constexpr uintptr_t kMsgListEvery = 0xD0;  // float: seconds between list requests
-// An item: +0x08 author (16), +0x18 id, +0x20 map, +0x4C flags (2 ours, 4 dropped).
-constexpr uintptr_t kItemAuthor = 0x08, kItemId = 0x18, kItemMap = 0x20, kItemFlags = 0x4C;
+// An item: +0x08 author (16), +0x18 id, +0x20 map, +0x44 its area (0x79CCF0, 0x79CDC0), +0x4C flags (2 ours, 4
+// dropped).
+constexpr uintptr_t kItemAuthor = 0x08, kItemId = 0x18, kItemMap = 0x20, kItemArea = 0x44, kItemFlags = 0x4C;
 constexpr uint32_t kItemOurs = 2;
 // A write request: +0x00 author (FrpgNetManImp +0xA08, all zero offline), +0x10 id (0x77E7C0), +0x18 map, +0x1C u32,
-// +0x20 place, +0x2C facing, +0x30 template, +0x32 word, +0x34 / +0x36 ratings.
+// +0x20 place, +0x2C facing, +0x30 template, +0x32 word, +0x34 / +0x36 ratings, +0x3C the area we stood in
+// (0x797BC0: [0x1C8B038] +0x154, 0 offline).
 using pullitems::kRequestRead;
+constexpr uintptr_t kRequestArea = 0x3C;
 // The server's record of a message (0x7984E0, 0x79CDC0): PTDE's 0x34 bytes, then +0x34 u32 its server id (item
-// +0x40) and +0x38 u32 its server area (item +0x44, which the list request counts by; 0 here, as it is offline).
+// +0x40) and +0x38 u32 its server area (item +0x44, which the list request counts by): here the area that came behind
+// it (pullitems.h), 0 for none.
 constexpr size_t kRecordSize = 0x3C;
+constexpr size_t kRecordAreaAt = 0x38;
+// The area of the floor we stand on, where 0x7F6510 copies [0x1C8B038] +0x154 from while online: PlayerIns +0x358
+// (SetFloor 0x326B50: the floor collision's hit +0x1C; PTDE has none, its +0x284 is +0x354's twin).
+constexpr uintptr_t kPlayerFloorArea = 0x358;
 
 // The write's connection tests (rcx = FrpgNetManImp): cmp byte [rcx+8], 0 ; jz 0x797968 (refused) ; cmp byte
 // [rcx+9EBh], 1 ; jz 0x797968 ; cmp byte [rcx+9E9h], 1 ; jz 0x797968. The first becomes jmp 0x797926 (the write).
@@ -174,6 +191,10 @@ constexpr uintptr_t kNetworkParam = 0x23;
 constexpr uintptr_t kParamListBest = 0xB8, kParamListMore = 0xBC, kParamAreaCap = 0xC0;  // floats: 3, 2, 10
 constexpr uintptr_t kParamListTotal = 0x50;                                               // int: 40
 
+// The object 0x7F6510 keeps ([0x1C8B038]): +0x20 QuickMatchManager (the arena's quick match; PTDE has none), whose
+// +0xD0 is its state: 0 IDLE, 1 MATCHING, 2 STARTED, 3 CANCEL_IN_PROGRESS (the names at 0x141A26150).
+constexpr uintptr_t kNetMgrVar = 0x1C8B038;
+constexpr uintptr_t kQuickMatchAt = 0x20, kQuickMatchState = 0xD0;
 constexpr double kEmptyRetry = 10.0;  // a list with nothing kept for it waits for the links this long, not a round
 bool g_ghosts_off = false;            // the ghost upload's call did not match this build: no ghosts carried
 bool g_statues_off = false;           // the statue register's call did not match this build: no statues carried
@@ -230,6 +251,8 @@ static const uint8_t kStatueRegisterCallCode[5] = {0xE8, 0x53, 0x3C, 0x00, 0x00}
 constexpr uintptr_t kGhostDbAt = 0xB50;  // FrpgNetWanderingGhostDb (PTDE +0xB3C)
 constexpr uintptr_t kGhostItemsHead = 0x28;
 constexpr uintptr_t kGhostListOff = 0x49;  // while set, the list reply (0x792FD0) adds nothing
+constexpr uintptr_t kGhostListEvery = 0x80;  // float: seconds between list requests (param 0x23 +0x80, 0x792490)
+constexpr uintptr_t kParamGhostArea = 0x6C, kParamGhostTotal = 0x68;  // ints: the request's one entry, its total
 // An item (FrpgNetWanderingGhostDbItem, 0x60 bytes): +0x08 author (16), +0x18 id, +0x20 map, +0x24 place, +0x30 the
 // replay's size, +0x34 its compressed size, +0x38 the compressed replay, +0x40 the seconds left (float), +0x44 the
 // plays left, +0x54 taken (ours, or played). A list entry's header (0x793820): +0x00 author, +0x10 id, +0x18 map,
@@ -285,7 +308,8 @@ using MessageAddFn = void (*)(uintptr_t db, const uint8_t* record, uintptr_t, ui
 struct Kept {
     uint8_t data[kMessageSize];
     double arrived;
-    uint32_t seq;  // its NetExtra seq: its writer's counter
+    uint32_t seq;   // its NetExtra seq: its writer's counter
+    uint32_t area;  // the area it was written in (pullitems::message_area), 0 none
 };
 // The linked games' messages, by (author, id): the server's part. Game thread.
 std::map<std::pair<uint64_t, uint64_t>, Kept> g_kept;
@@ -309,6 +333,86 @@ void each_value(uintptr_t head_at, F f) {
         if (!read_ptr(node, &node)) return;
     }
 }
+
+// The area of the floor we stand on (kPlayerFloorArea); 0 without a player.
+uint32_t floor_area() {
+    const uintptr_t p = game::player();
+    uint32_t a = 0;
+    return p && read(p + kPlayerFloorArea, &a) ? a : 0;
+}
+
+// The area a linked game's bloodstain, ghost or curse statue goes with here: its own, or none (its whole map) when
+// that is below 0 and not the one we stand in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and
+// Remastered gives some floors of a negative id an area of their own (0x3E56F0, by the map and the collision: m10_00's
+// -12 collisions 0x31 to 0x38 become 100010), so such a PTDE item would never be in the area of a Remastered player
+// standing beside it.
+uint32_t shown_area(uint32_t area, uint32_t here_area) {
+    return static_cast<int32_t>(area) < 0 && area != here_area ? 0 : area;
+}
+
+// The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's
+// own list holds it while we play, with the area of the floor we stand on then when the item is in the map we are in:
+// made then, it was made beside us (a message at the place found, a bloodstain or curse statue where we died, a ghost
+// of our last seconds). What the list held when we came into the game came from the save: its area is not known (0).
+enum OwnKind { kOwnMessage, kOwnStain, kOwnGhost, kOwnStatue, kOwnKinds };
+struct OwnAreas {
+    std::map<uint64_t, uint32_t> by_id;
+    bool listed = false;  // its own list was read whole while we played, since we came into the game
+};
+OwnAreas g_own_areas[kOwnKinds];
+
+uint32_t own_area(OwnKind kind, uint64_t id, uint32_t map) {
+    OwnAreas& o = g_own_areas[kind];
+    const auto it = o.by_id.find(id);
+    if (it != o.by_id.end()) return it->second;
+    if (!game::in_game() || game::loading()) return 0;
+    const bool here = o.listed && game::map_id() == static_cast<int>(map);
+    const uint32_t a = here ? pullitems::area_value(floor_area()) : 0;
+    if (o.by_id.size() < 256) o.by_id[id] = a;
+    static const char* const kNames[kOwnKinds] = {"message", "bloodstain", "wandering ghost", "curse statue"};
+    static int lines[kOwnKinds] = {};
+    if (lines[kind] < 12) {
+        ++lines[kind];
+        char area[48] = "no area (from a save, or made elsewhere)";
+        if (a) {
+            std::snprintf(area, sizeof(area), "area %d, the floor we stand on", static_cast<int32_t>(a));
+        } else if (here) {
+            std::snprintf(area, sizeof(area), "no area (the floor we stand on has none)");
+        }
+        LOG_INFO("[coop] Online extras: our %s %016llx in m%02u_%02u goes with %s", kNames[kind],
+                 static_cast<unsigned long long>(id), map >> 24, (map >> 16) & 0xFF, area);
+    }
+    return a;
+}
+
+// The area noted for one of our items, 0 if none is.
+uint32_t own_area_noted(OwnKind kind, uint64_t id) {
+    const auto it = g_own_areas[kind].by_id.find(id);
+    return it == g_own_areas[kind].by_id.end() ? 0 : it->second;
+}
+
+// After a whole read of a kind's own list, `ids` what it holds: the others are forgotten.
+void own_list_read(OwnKind kind, const std::set<uint64_t>& ids) {
+    if (!game::in_game() || game::loading()) return;
+    OwnAreas& o = g_own_areas[kind];
+    for (auto it = o.by_id.begin(); it != o.by_id.end();) it = ids.count(it->first) ? std::next(it) : o.by_id.erase(it);
+    o.listed = true;
+}
+
+// 0x7F7A30, the test before every list request (messages 0x796E80, bloodstains 0x79E440, ghosts 0x791840, statues
+// 0x7A6190): online ([0x1C8B038] +0x148), no quick match (QuickMatchManager's state 0) and an area we stand in (+0x154
+// below 0xFFFFFFFE). Online is ours here (the links); the area is read where 0x7F6510 copies it from (floor_area).
+// The game's list timers count only while it passes (0x79A450 runs only past it), so our rounds wait as long.
+uint32_t quick_match_state() {
+    uintptr_t mgr = 0, quick = 0;
+    uint32_t state = 0;
+    return read_ptr(va(kNetMgrVar), &mgr) && mgr && read_ptr(mgr + kQuickMatchAt, &quick) && quick &&
+                   read(quick + kQuickMatchState, &state)
+               ? state
+               : 0;
+}
+
+bool lists_open() { return quick_match_state() == 0 && floor_area() < 0xFFFFFFFEu; }
 
 uintptr_t* hk_register(uintptr_t, uintptr_t* job) {
     if (job) *job = 0;  // no job: 0x1410DF4B0 queues none, and the caller has nothing to release
@@ -349,6 +453,7 @@ bool add_record(uintptr_t db, const uint8_t* record) {
 struct KeptStain {
     std::vector<uint8_t> record;  // kStainRecordHead bytes and the stored replay in Remastered's form
     uint32_t map;
+    uint32_t area;  // the area it was made in (pullitems::stain_area), 0 none
     double arrived;
 };
 std::map<std::pair<uint64_t, uint64_t>, KeptStain> g_stains;  // game thread: by (author, id)
@@ -399,6 +504,7 @@ uintptr_t statue_db() {
 struct KeptStatue {
     std::vector<uint8_t> header;  // kStatueHeaderSize bytes: the node packet's and no server words
     uint32_t map;
+    uint32_t area;  // the area it was made in (pullitems::statue_area), 0 none
     double arrived;
 };
 std::map<std::pair<uint64_t, uint64_t>, KeptStatue> g_statues;  // game thread: by (author, id)
@@ -422,8 +528,10 @@ bool add_statue_header(uintptr_t db, const uint8_t* header) {
     }
 }
 
-// One list round for the statues: those kept and not in the game's list, the map we are in first, 8 at most.
-// Returns how many went in; -1 if none is kept.
+// One list round for the statues: those kept and not in the game's list, 8 at most (0x7A9C50 asks for one entry,
+// the area we stand in, 8). One with an area comes only while we stand in it; one with none (from a save, or from a
+// build before 2026-12-04; or below 0 and not ours, shown_area) comes from any map as all did before, those of the
+// map we are in first. Returns how many went in; -1 if none is kept.
 int deliver_statues(uintptr_t db) {
     if (g_statues.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -437,24 +545,34 @@ int deliver_statues(uintptr_t db) {
     uintptr_t dbs = 0;
     uint32_t here = 0xFFFFFFFF;
     if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
-    std::vector<const KeptStatue*> ours, others;
+    const uint32_t here_area = pullitems::area_value(floor_area());
+    std::vector<const KeptStatue*> area, ours, others;
     for (const auto& k : g_statues) {
-        if (!have.count(k.first)) (k.second.map == here ? ours : others).push_back(&k.second);
+        if (have.count(k.first)) continue;
+        if (const uint32_t a = shown_area(k.second.area, here_area)) {
+            if (a == here_area) area.push_back(&k.second);
+        } else {
+            (k.second.map == here ? ours : others).push_back(&k.second);
+        }
     }
     static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() * 11));
+    std::shuffle(area.begin(), area.end(), rng);
     std::shuffle(ours.begin(), ours.end(), rng);
     std::shuffle(others.begin(), others.end(), rng);
-    ours.insert(ours.end(), others.begin(), others.end());
-    int added = 0, here_added = 0;
-    for (const KeptStatue* k : ours) {
+    area.insert(area.end(), ours.begin(), ours.end());
+    area.insert(area.end(), others.begin(), others.end());
+    int added = 0, here_added = 0, area_added = 0;
+    for (const KeptStatue* k : area) {
         if (added >= static_cast<int>(kStatuesPerList)) break;
         if (!add_statue_header(db, k->header.data())) continue;
         ++added;
         if (k->map == here) ++here_added;
+        if (k->area && k->area == here_area) ++area_added;
     }
     if (added) {
         LOG_INFO("[coop] Online extras: %d curse statue(s) of other Prepare to Co-op players went into our game's list "
-                 "(%d in the map we are in; %zu kept)", added, here_added, g_statues.size());
+                 "(%d in the map we are in, %d of them of our area %d; %zu kept)", added, here_added, area_added,
+                 static_cast<int32_t>(here_area), g_statues.size());
     }
     return added;
 }
@@ -493,13 +611,16 @@ uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* dat
     }
 }
 
-// One list round for the bloodstains: for each map with stains kept, the map we are in first, as many as the game's
-// request asks for an area (0x7A0A30: param +0x60, else 8, for each area; the placed counts 0x79EE00 makes beside
-// them are not read there), at most its total (+0x5C, else 0x20). Those already in the game's list are left out (the
-// add would merge them: 0x79ECD0, the same author and id); the game's update drops others' oldest above its own cap
-// (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held stains, as a message area does
-// (0x79B220), so a map holding the count took no new stain while those stayed placed (a placed stain's time does not
-// run, 0x7A1860; our own does not either).
+// One list round for the bloodstains: as many as the game's request asks for an area (0x7A0A30: param +0x60, else 8,
+// for each area; the placed counts 0x79EE00 makes beside them are not read there), at most its total (+0x5C, else
+// 0x20). The game asks for the area we stand in and the server's list of others near it, which 0x7F1070 fills only
+// online: here that list is empty, so a stain with an area comes only while we stand in its area (an online player
+// also got those of the areas near). A stain with no area (from a save, or from a build before 2026-12-04; or below 0
+// and not ours, shown_area) comes as all did before: that count for each map, the map we are in first. Those already
+// in the game's list are left out (the add would merge them: 0x79ECD0, the same author and id); the game's update
+// drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held
+// stains, as a message area does (0x79B220), so a map holding the count took no new stain while those stayed placed
+// (a placed stain's time does not run, 0x7A1860; our own does not either).
 int deliver_stains(uintptr_t db) {
     if (g_stains.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -509,11 +630,13 @@ int deliver_stains(uintptr_t db) {
         if (!read(item + kStainAuthor, author, sizeof(author)) || !read(item + kStainId, &id)) return;
         have.insert({pullitems::author_id(author), id});
     });
-    std::map<uint32_t, std::vector<const KeptStain*>> by_map;
+    const uint32_t here_area = pullitems::area_value(floor_area());
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<const KeptStain*>> groups;  // by map and area (0: none)
     std::map<const KeptStain*, std::pair<uint64_t, uint64_t>> keys;
     for (const auto& k : g_stains) {
-        if (have.count(k.first)) continue;
-        by_map[k.second.map].push_back(&k.second);
+        const uint32_t a = shown_area(k.second.area, here_area);
+        if (have.count(k.first) || (a && a != here_area)) continue;
+        groups[{k.second.map, a}].push_back(&k.second);
         keys[&k.second] = k.first;
     }
     const uintptr_t row = network_param();
@@ -522,19 +645,20 @@ int deliver_stains(uintptr_t db) {
     uintptr_t dbs = 0;
     uint32_t here = 0xFFFFFFFF;
     if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
-    std::vector<uint32_t> maps;
-    if (by_map.count(here)) maps.push_back(here);
-    for (const auto& m : by_map) {
-        if (m.first != here) maps.push_back(m.first);
-    }
+    // Our area's, then those with none of the map we are in, then those with none of the other maps.
+    const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) { return g.second ? 0 : (g.first == here ? 1 : 2); };
+    std::vector<std::pair<uint32_t, uint32_t>> order;
+    for (const auto& g : groups) order.push_back(g.first);
+    std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
     static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64() * 7));
     static std::set<std::pair<uint64_t, uint64_t>> refused;  // the stains whose refusal was logged
     int added = 0;
     std::string where;
-    for (uint32_t map : maps) {
+    for (const auto& g : order) {
         if (added >= total) break;
+        const uint32_t map = g.first;
         const uint32_t n = (std::min)(per_area, static_cast<uint32_t>(total - added));
-        auto& list = by_map[map];
+        auto& list = groups[g];
         std::shuffle(list.begin(), list.end(), rng);
         uint32_t in = 0;
         for (const KeptStain* k : list) {
@@ -553,8 +677,14 @@ int deliver_stains(uintptr_t db) {
         }
         if (!in) continue;
         added += static_cast<int>(in);
-        char b[40];
-        std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u", where.empty() ? "" : ", ", in, map >> 24, (map >> 16) & 0xFF);
+        char b[64];
+        if (g.second) {
+            std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u area %d", where.empty() ? "" : ", ", in, map >> 24,
+                          (map >> 16) & 0xFF, static_cast<int32_t>(g.second));
+        } else {
+            std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u (no area)", where.empty() ? "" : ", ", in, map >> 24,
+                          (map >> 16) & 0xFF);
+        }
         where += b;
     }
     if (added) {
@@ -564,34 +694,43 @@ int deliver_stains(uintptr_t db) {
     return added;
 }
 
-// One list round: for each map with messages kept, the map we are in first, as many as the game's request would ask
-// for there (its "best" and "more" counts, fewer when the map already holds messages, to its cap), at most the
-// reply's total in all. Returns how many went in; -1 if nothing was kept for any map. The map stands in for the
-// game's area: a carried message has none (the node packet carries none, and offline every area is 0). Every item of
-// others counts, as in the game's count; our own do not, as each counts in the game only for the area it was written
-// in and a map holds several. Up to 2026-12-04 ours counted for the whole map: from 00:55 in found's xplay21 round on
-// 324725d Chimpkusha's own messages in m10_01 held back every one of Warpage's there.
+// One list round: as many kept messages as the game's request would ask for (its "best" and "more" counts for an
+// area, fewer when the area already holds messages, to its cap), at most the reply's total in all. Returns how many
+// went in; -1 if nothing was kept. The game asks for the area we stand in and the others of the server's list near it
+// ([[0x1C8B038] +0x28] +0x398, at most 8, which 0x7F1070 fills only online: here it is empty); every area with
+// messages kept stands in for those here: the one we stand in first, then the rest of our map, then the other maps.
+// An area's count is the game's (0x7977A0): every item whose +0x44 is that area, dropped ones too, our own in the
+// area we wrote them in (+0x44 holds it online; here own_area noted it). A message with no area (from a save, or
+// from a build before 2026-12-04) counts against every item of others in its map, as all did up to 2026-12-04: at
+// most 10 of others in a map of seven areas (m10_01), and from 00:55 in found's xplay21 round on 324725d, while our
+// own counted too, Chimpkusha's own messages in m10_01 held back every one of Warpage's there.
 int deliver(uintptr_t db) {
-    std::map<uint32_t, std::vector<const Kept*>> by_map;
     std::set<std::pair<uint64_t, uint64_t>> have;
-    std::map<uint32_t, uint32_t> count;
+    std::map<uint32_t, uint32_t> in_area, in_map;  // the game's items by area (ours too), and others' by map
     each_value(db + kMsgItemsHead, [&](uintptr_t item) {
         uint8_t author[16];
         uint64_t id = 0;
-        uint32_t map = 0, flags = 0;
+        uint32_t map = 0, flags = 0, area = 0;
         if (!read(item + kItemAuthor, author, sizeof(author)) || !read(item + kItemId, &id) ||
-            !read(item + kItemMap, &map) || !read(item + kItemFlags, &flags)) {
+            !read(item + kItemMap, &map) || !read(item + kItemFlags, &flags) || !read(item + kItemArea, &area)) {
             return;
         }
         have.insert({pullitems::author_id(author), id});
-        if (!(flags & kItemOurs)) ++count[map];
+        area = pullitems::area_value(area);
+        if (flags & kItemOurs) {
+            if (!area) area = own_area_noted(kOwnMessage, id);
+        } else {
+            ++in_map[map];
+        }
+        if (area) ++in_area[area];
     });
     if (g_kept.empty()) return -1;
+    std::map<std::pair<uint32_t, uint32_t>, std::vector<const Kept*>> groups;  // by map and area (0: none)
     for (const auto& k : g_kept) {
         if (have.count(k.first)) continue;
         uint32_t map = 0;
         std::memcpy(&map, k.second.data + pullitems::kMapAt, sizeof(map));
-        by_map[map].push_back(&k.second);
+        groups[{map, k.second.area}].push_back(&k.second);
     }
     const uintptr_t row = network_param();
     const uint32_t best = param_count(row, kParamListBest, 3), more = param_count(row, kParamListMore, 2);
@@ -601,33 +740,47 @@ int deliver(uintptr_t db) {
     uintptr_t dbs = 0;
     uint32_t here = 0xFFFFFFFF;
     if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
-    std::vector<uint32_t> maps;
-    if (by_map.count(here)) maps.push_back(here);
-    for (const auto& m : by_map) {
-        if (m.first != here) maps.push_back(m.first);
-    }
+    const uint32_t here_area = pullitems::area_value(floor_area());
+    // Our area, our map's other areas, our map's messages with none; then each other map's, those with none last.
+    const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) {
+        if (g.first != here) return g.second ? 3 : 4;
+        return g.second == here_area && g.second ? 0 : (g.second ? 1 : 2);
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> order;
+    for (const auto& g : groups) order.push_back(g.first);
+    std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
     static std::mt19937 rng(static_cast<uint32_t>(GetTickCount64()));
     int added = 0;
     std::string where;
-    for (uint32_t map : maps) {
+    for (const auto& g : order) {
         if (added >= total) break;
-        const uint32_t holds = count[map];
+        const uint32_t holds = g.second ? in_area[g.second] : in_map[g.first];
         const uint32_t room = cap > holds ? cap - holds : 0;
         uint32_t n = (std::min)(best + more, room);
         n = (std::min)(n, static_cast<uint32_t>(total - added));
-        auto& list = by_map[map];
+        auto& list = groups[g];
         std::shuffle(list.begin(), list.end(), rng);
         uint32_t in = 0;
         for (const Kept* k : list) {
             if (in >= n) break;
             uint8_t record[kRecordSize] = {};
             std::memcpy(record, k->data, kMessageSize);
-            if (add_record(db, record)) ++in;
+            std::memcpy(record + kRecordAreaAt, &k->area, sizeof(k->area));
+            if (!add_record(db, record)) continue;
+            ++in;
+            ++in_map[g.first];
+            if (g.second) ++in_area[g.second];
         }
         if (!in) continue;
         added += static_cast<int>(in);
-        char b[40];
-        std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u", where.empty() ? "" : ", ", in, map >> 24, (map >> 16) & 0xFF);
+        char b[64];
+        if (g.second) {
+            std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u area %d", where.empty() ? "" : ", ", in, g.first >> 24,
+                          (g.first >> 16) & 0xFF, static_cast<int32_t>(g.second));
+        } else {
+            std::snprintf(b, sizeof(b), "%s%u in m%02u_%02u (no area)", where.empty() ? "" : ", ", in, g.first >> 24,
+                          (g.first >> 16) & 0xFF);
+        }
         where += b;
     }
     if (added) {
@@ -840,11 +993,13 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
     uintptr_t head = 0;
     if (!db || !me || !read_ptr(db + kMsgOwnHead, &head) || !head) return out;
     bool whole = true;
+    std::set<uint64_t> ids;
     uint8_t mine[16], zero[16] = {};
     pullitems::put_author(mine, me);
     each_value(db + kMsgOwnHead, [&](uintptr_t req) {
         uint8_t r[kRequestRead];
-        if (!read(req, r, sizeof(r))) {
+        uint32_t area = 0;
+        if (!read(req, r, sizeof(r)) || !read(req + kRequestArea, &area)) {
             whole = false;
             return;
         }
@@ -852,6 +1007,7 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
         static std::set<uint64_t> told;
         uint64_t rid = 0;
         std::memcpy(&rid, r + 0x10, sizeof(rid));
+        ids.insert(rid);
         if (std::memcmp(r, zero, 16) != 0 && std::memcmp(r, mine, 16) != 0) {
             if (told.size() < 64 && told.insert(rid).second) {
                 LOG_INFO("[coop] Online extras: a message in our game's own list has another author; not sent");
@@ -862,6 +1018,10 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
         pullitems::message_from_request(r, m.data());
         std::memcpy(m.data(), mine, 16);
         if (pullitems::message_ok(m.data(), m.size(), me)) {
+            uint32_t map = 0;
+            std::memcpy(&map, r + 0x18, sizeof(map));
+            area = pullitems::area_value(area);  // the game's, online only
+            pullitems::put_area(m, area ? area : own_area(kOwnMessage, rid, map));
             out.push_back(std::move(m));
         } else if (told.size() < 64 && told.insert(rid).second) {
             uint32_t map = 0;
@@ -877,11 +1037,12 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
                      static_cast<unsigned long long>(rid), map, pos[0], pos[1], pos[2], angle, text, word);
         }
     });
+    if (whole) own_list_read(kOwnMessage, ids);
     if (listed) *listed = whole;
     return out;
 }
 
-void message_received(const uint8_t* data, uint32_t seq) {
+void message_received(const uint8_t* data, size_t size, uint32_t seq) {
     uint64_t id = 0;
     std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
     const auto key = std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id);
@@ -889,6 +1050,7 @@ void message_received(const uint8_t* data, uint32_t seq) {
     std::memcpy(k.data, data, kMessageSize);
     k.arrived = now();
     k.seq = seq;
+    k.area = pullitems::message_area(data, size);
     // As many as the game's own list keeps (+0x38); the oldest go first.
     uint32_t cap = 0x80;
     if (const uintptr_t db = message_db()) {
@@ -940,20 +1102,27 @@ std::vector<uint8_t> own_stain() {
     const uint64_t me = steam::self();
     uintptr_t head = 0, node = 0, holder = 0, item = 0;
     uint64_t id = 0;
-    if (!db || !me || !read_ptr(db + kStainOwnHead, &head) || !head || !read_ptr(head, &node) || !node ||
-        node == head || !read_ptr(node + 0x10, &holder) || !holder || !read_ptr(holder, &item) || !item ||
-        !read(item + kStainId, &id)) {
+    uint32_t map = 0;
+    if (!db || !me || !read_ptr(db + kStainOwnHead, &head) || !head || !read_ptr(head, &node) || !node) return {};
+    if (node == head) {
+        own_list_read(kOwnStain, {});
         return {};
     }
+    if (!read_ptr(node + 0x10, &holder) || !holder || !read_ptr(holder, &item) || !item ||
+        !read(item + kStainId, &id) || !read(item + kStainMap, &map)) {
+        return {};
+    }
+    const uint32_t area = own_area(kOwnStain, id, map);
+    own_list_read(kOwnStain, {id});
     if (item == last_item && id == last_id) return last;  // inflated once
     last_item = item;
     last_id = id;
     last.clear();
-    uint32_t map = 0, raw = 0;
+    uint32_t raw = 0;
     uint8_t place[16];  // the place and the facing, as the node packet has them
     uint8_t replay[pullitems::kReplayMax] = {};
-    if (!read(item + kStainMap, &map) || !read(item + kStainPlace, place, sizeof(place)) ||
-        !read(item + kStainRaw, &raw) || raw > sizeof(replay) || !inflate_stain(item, replay)) {
+    if (!read(item + kStainPlace, place, sizeof(place)) || !read(item + kStainRaw, &raw) || raw > sizeof(replay) ||
+        !inflate_stain(item, replay)) {
         return last;
     }
     const uint32_t frames = pullitems::replay_frames(false, replay, raw);
@@ -970,7 +1139,9 @@ std::vector<uint8_t> own_stain() {
     std::memcpy(first + pullitems::kPosAt, place, sizeof(place));
     std::vector<uint8_t> out(pullitems::kStainHead + n + 11);
     out.resize(pullitems::make_stain(first, ptde, n, out.data()));
-    if (pullitems::stain_ok(out.data(), out.size(), me)) last = std::move(out);
+    if (!pullitems::stain_ok(out.data(), out.size(), me)) return last;
+    pullitems::put_area(out, area);
+    last = std::move(out);
     return last;
 }
 
@@ -990,6 +1161,7 @@ void stain_received(const uint8_t* data, size_t size) {
     std::memcpy(k.record.data() + kStainRecordRawAt, &raw, sizeof(raw));
     std::memcpy(k.record.data() + kStainRecordSizeAt, &packed, sizeof(packed));
     std::memcpy(&k.map, data + pullitems::kMapAt, sizeof(k.map));
+    k.area = pullitems::stain_area(data, size);
     k.arrived = now();
     while (g_stains.size() > kStainsKept) {
         auto oldest = g_stains.begin();
@@ -1008,23 +1180,37 @@ std::vector<std::vector<uint8_t>> own_statues() {
     uint8_t zero[16] = {};
     uint8_t mine[16];
     pullitems::put_author(mine, me);
+    std::set<uint64_t> ids;
+    bool whole = true;
     each_value(db + kStatueOwnHead, [&](uintptr_t rec) {
         std::vector<uint8_t> s(pullitems::kStatueSize);
-        if (!read(rec, s.data(), s.size())) return;
+        if (!read(rec, s.data(), s.size())) {
+            whole = false;
+            return;
+        }
+        uint64_t id = 0;
+        uint32_t map = 0;
+        std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
+        std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
+        ids.insert(id);
         if (std::memcmp(s.data(), zero, 16) != 0 && std::memcmp(s.data(), mine, 16) != 0) return;
         std::memcpy(s.data() + pullitems::kAuthorAt, mine, sizeof(mine));
-        if (pullitems::statue_ok(s.data(), s.size(), me)) out.push_back(std::move(s));
+        if (!pullitems::statue_ok(s.data(), s.size(), me)) return;
+        pullitems::put_area(s, own_area(kOwnStatue, id, map));
+        out.push_back(std::move(s));
     });
+    if (whole) own_list_read(kOwnStatue, ids);
     return out;
 }
 
-void statue_received(const uint8_t* data) {
+void statue_received(const uint8_t* data, size_t size) {
     uint64_t id = 0;
     std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
     KeptStatue& k = g_statues[std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id)];
     k.header.assign(kStatueHeaderSize, 0);
     std::memcpy(k.header.data(), data, pullitems::kStatueSize);
     std::memcpy(&k.map, data + pullitems::kMapAt, sizeof(k.map));
+    k.area = pullitems::statue_area(data, size);
     k.arrived = now();
     while (g_statues.size() > kStatuesKept) {
         auto oldest = g_statues.begin();
@@ -1056,18 +1242,25 @@ std::vector<uint8_t> own_ghost() {
         item = it;
         id = i;
     });
-    if (!item) return {};
+    uint32_t map = 0;
+    if (!item) {
+        own_list_read(kOwnGhost, {});
+        return {};
+    }
+    if (!read(item + kGhostMap, &map)) return {};
+    const uint32_t area = own_area(kOwnGhost, id, map);
+    own_list_read(kOwnGhost, {id});
     if (item == last_item && id == last_id) return last;  // inflated once
     last_item = item;
     last_id = id;
     last.clear();
-    uint32_t map = 0, raw = 0, plays = 0;
+    uint32_t raw = 0, plays = 0;
     float seconds = 0;
     uint8_t place[12];
     uint8_t replay[pullitems::kReplayMax] = {};
-    if (!read(item + kGhostMap, &map) || !read(item + kGhostPlace, place, sizeof(place)) ||
-        !read(item + kGhostRaw, &raw) || !read(item + kGhostSeconds, &seconds) || !read(item + kGhostPlays, &plays) ||
-        raw > sizeof(replay) || !inflate_ghost(item, replay)) {
+    if (!read(item + kGhostPlace, place, sizeof(place)) || !read(item + kGhostRaw, &raw) ||
+        !read(item + kGhostSeconds, &seconds) || !read(item + kGhostPlays, &plays) || raw > sizeof(replay) ||
+        !inflate_ghost(item, replay)) {
         return last;
     }
     const uint32_t frames = pullitems::replay_frames(false, replay, raw);
@@ -1088,14 +1281,19 @@ std::vector<uint8_t> own_ghost() {
     first[pullitems::kGhostCountAt] = static_cast<uint8_t>((std::min)((std::max)(plays, 1u), 255u));
     std::vector<uint8_t> out(pullitems::kStainHead + n + 11);
     out.resize(pullitems::make_stain(first, ptde, n, out.data()));
-    if (pullitems::ghost_ok(out.data(), out.size(), me)) last = std::move(out);
+    if (!pullitems::ghost_ok(out.data(), out.size(), me)) return last;
+    pullitems::put_area(out, area);
+    last = std::move(out);
     return last;
 }
 
-bool ghost_received(const uint8_t* data, size_t size) {
-    const uintptr_t db = ghost_db();
+namespace {
+
+// A linked game's wandering ghost into the game's list as a list reply's entry goes (0x792FD0, add_ghost_item), its
+// replay in Remastered's form. False if the game turned it down, or takes none now (its +0x49).
+bool hand_ghost(uintptr_t db, const uint8_t* data, size_t size) {
     uint8_t list_off = 0;
-    if (!db || g_ghosts_off || (read8(db + kGhostListOff, &list_off) && list_off)) return false;
+    if (read8(db + kGhostListOff, &list_off) && list_off) return false;
     uint8_t ptde[pullitems::kReplayMax];
     const uint32_t frames = pullitems::stain_replay(data, size, ptde);
     if (!frames) return false;
@@ -1115,13 +1313,107 @@ bool ghost_received(const uint8_t* data, size_t size) {
     return add_ghost_item(db, header, packed.data()) != 0;
 }
 
+// The linked games' wandering ghosts that wait for our game's list (game thread), the newest of each writer: one with
+// an area waits for the game's ghost list interval and our standing in its area (deliver_ghosts), as the game asks
+// the server for the ghosts of its own area only; while the game asks for no lists (lists_open) every one waits.
+// None waits longer than the seconds it lasts (one in the game's list goes when they are spent, 0x791840).
+struct WaitingGhost {
+    std::vector<uint8_t> data;
+    uint32_t area;
+    double arrived;
+};
+std::map<uint64_t, WaitingGhost> g_ghosts_waiting;
+
+// A ghost round: the waiting ghosts of the area we stand in (with `areas`), as many as the game's request asks for
+// (one entry, param +0x6C of them, at most +0x68 in all; else 8, ours), the newest first; and every waiting one with
+// no area (those waited only while the game asked for no lists). Returns how many went in; -1 if none waits.
+int deliver_ghosts(uintptr_t db, bool areas) {
+    for (auto it = g_ghosts_waiting.begin(); it != g_ghosts_waiting.end();) {
+        const double lasts = it->second.data[pullitems::kGhostTimeAt];
+        it = now() - it->second.arrived > lasts ? g_ghosts_waiting.erase(it) : std::next(it);
+    }
+    if (g_ghosts_waiting.empty()) return -1;
+    const uintptr_t row = network_param();
+    const int32_t n = (std::min)(param_int(row, kParamGhostArea, 8), param_int(row, kParamGhostTotal, 8));
+    const uint32_t here_area = pullitems::area_value(floor_area());
+    std::vector<std::pair<double, uint64_t>> ours;  // our area's, by when they came
+    int in = 0, area_in = 0, refused = 0;
+    for (auto it = g_ghosts_waiting.begin(); it != g_ghosts_waiting.end();) {
+        const WaitingGhost& g = it->second;
+        if (g.area) {
+            if (areas && g.area == here_area) ours.emplace_back(g.arrived, it->first);
+            ++it;
+            continue;
+        }
+        ++(hand_ghost(db, g.data.data(), g.data.size()) ? in : refused);
+        it = g_ghosts_waiting.erase(it);
+    }
+    std::sort(ours.rbegin(), ours.rend());  // the newest first
+    for (const auto& [when, writer] : ours) {
+        if (area_in >= n) break;
+        const WaitingGhost& g = g_ghosts_waiting[writer];
+        ++(hand_ghost(db, g.data.data(), g.data.size()) ? area_in : refused);
+        g_ghosts_waiting.erase(writer);
+    }
+    static int lines = 0;
+    if ((in || area_in || refused) && ++lines <= 40) {
+        LOG_INFO("[coop] Online extras: %d waiting wandering ghost(s) of other Prepare to Co-op players went into our "
+                 "game's list (%d of our area %d), %d turned down; %zu wait", in + area_in, area_in,
+                 static_cast<int32_t>(here_area), refused, g_ghosts_waiting.size());
+    }
+    return in + area_in;
+}
+
+}  // namespace
+
+GhostFate ghost_received(const uint8_t* data, size_t size) {
+    const uintptr_t db = ghost_db();
+    if (!db || g_ghosts_off) return GhostFate::kTurnedDown;
+    const uint32_t area = shown_area(pullitems::stain_area(data, size), pullitems::area_value(floor_area()));
+    if (!area && lists_open()) return hand_ghost(db, data, size) ? GhostFate::kIn : GhostFate::kTurnedDown;
+    WaitingGhost& g = g_ghosts_waiting[pullitems::author_id(data + pullitems::kAuthorAt)];
+    g.data.assign(data, data + size);
+    g.area = area;
+    g.arrived = now();
+    return GhostFate::kWaits;
+}
+
 void tick() {
-    static double next = 0, next_stains = 0, next_statues = 0;
-    if (!g_installed || !game::in_game()) return;
+    static double next = 0, next_stains = 0, next_statues = 0, next_ghosts = 0;
+    static double shut_at = 0;  // when the game's gate (lists_open) shut; 0 while it is open
+    static int gate_lines = 0;
+    if (!g_installed) return;
+    if (!game::in_game()) {
+        for (OwnAreas& o : g_own_areas) o.listed = false;  // what the own lists hold next comes from a save
+        return;
+    }
     log_net_state();
     watch_patches();
     trace_write();
     if (game::loading() || game::loading_screen()) return;
+    if (!lists_open()) {
+        if (!shut_at) {
+            shut_at = now();
+            if (++gate_lines <= 40) {
+                LOG_INFO("[coop] Online extras: our game asks for no lists now (quick match state %u, our area %d): "
+                         "the list rounds wait, and the extras that come wait with them",
+                         quick_match_state(), static_cast<int32_t>(floor_area()));
+            }
+        }
+        return;
+    }
+    if (shut_at) {
+        const double waited = now() - shut_at;
+        next += waited;
+        next_stains += waited;
+        next_statues += waited;
+        next_ghosts += waited;
+        shut_at = 0;
+        if (++gate_lines <= 40) {
+            LOG_INFO("[coop] Online extras: our game asks for lists again after %.0f s; the list rounds go on", waited);
+        }
+        if (const uintptr_t db = ghost_db(); db && !g_ghosts_off) deliver_ghosts(db, false);
+    }
     if (now() >= next) {
         if (const uintptr_t db = message_db()) {
             float every = 0;
@@ -1144,6 +1436,14 @@ void tick() {
             if (!read(va(kStatueListEvery), &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
             const int added = deliver_statues(db);
             next_statues = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
+        }
+    }
+    if (now() >= next_ghosts && !g_ghosts_off) {
+        if (const uintptr_t db = ghost_db()) {
+            float every = 0;
+            if (!read(db + kGhostListEvery, &every) || !(every >= 1.0f) || every > 3600.0f) every = 120.0f;
+            const int added = deliver_ghosts(db, true);
+            next_ghosts = now() + (added < 0 ? kEmptyRetry : static_cast<double>(every));
         }
     }
 }

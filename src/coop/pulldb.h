@@ -17,9 +17,15 @@
 namespace coop::pulldb {
 
 // Game thread: our own messages (the message database's list of those we wrote, at most its 6), each in its node
-// packet's layout (pullitems.h); only those whose author is our Steam id. `listed`, when given, is set when the whole
-// list was read (then an empty result means it holds none of ours).
+// packet's layout (pullitems.h) with the area it was written in behind it when that is known; only those whose author
+// is our Steam id. `listed`, when given, is set when the whole list was read (then an empty result means it holds none
+// of ours).
 std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
+
+// Game thread, every second also with no Remastered game linked: the areas of our own messages, bloodstain, newest
+// wandering ghost and curse statues noted as they first show in our game's own lists (the floor we stand on then),
+// so that one made before a link still goes with its area (pullitems.h).
+void note_own_areas();
 
 // Game thread: a Remastered game's message (pullitems::message_ok passed; `seq` its NetExtra seq, `via` the linked
 // game it came from) into our game, as the kind-0 node packet a linked game sends, and kept (the newest 64, as the

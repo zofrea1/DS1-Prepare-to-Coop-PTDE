@@ -25,6 +25,17 @@ namespace pullitems {
 //   +0x1C its place x, y, z; +0x28 its facing; +0x2C u16 its template, +0x2E u16 its word (the Blood_writing text
 //   ids); +0x30 u16, +0x32 u16 its ratings
 constexpr size_t kMessageSize = 0x34;
+// The area an item was made in (2026-12-04), a u32 its sender puts behind it (a message's at kAreaAt), as Remastered's
+// list requests ask the server area by area. Remastered's game gives its own items the area it stands in only online:
+// [0x1C8B038] +0x154, which 0x7F6510 copies from PlayerIns +0x358, the floor's collision as SetFloor (0x326B50) set
+// it: its MSB id (type data +0x38), a negative one looked up in Remastered's own tables (0x3E1980 -> 0x3E56F0, by the
+// map and the collision's index). PTDE's items have none. So each sender puts behind an item the area of the floor
+// its player stood on when the item first showed in its game's own list: Remastered PlayerIns +0x358, PTDE +0x284 (the
+// MSB id as it is, 0xDD6720; PTDE has no such tables, so a negative id stays itself). An item with none (not known, or
+// from a build before 2026-12-04) counts for its whole map.
+constexpr size_t kAreaSize = 4;
+constexpr size_t kAreaAt = kMessageSize;
+constexpr size_t kMessageWithArea = kMessageSize + kAreaSize;
 constexpr uint8_t kMessageKind = 0;  // FrpgNetDbPacket +4 on PTDE: a message (slot 1 0xBDDF30 takes kind 0 only)
 constexpr size_t kAuthorAt = 0x00, kIdAt = 0x10, kMapAt = 0x18, kPosAt = 0x1C, kAngleAt = 0x28, kTemplateAt = 0x2C,
                  kWordAt = 0x2E;
@@ -106,6 +117,27 @@ inline bool message_ok(const uint8_t* m, size_t size, uint64_t origin) {
     return id && map_ok(map) && place_ok(m + kPosAt, m + kAngleAt) && message_text_ok(text, word);
 }
 
+// An area as items carry it, 0 for none. -1 and -2 are none too: on one the game asks for no list at all (0x7F7A30
+// takes +0x154 below 0xFFFFFFFE).
+inline uint32_t area_value(uint32_t a) { return a >= 0xFFFFFFFEu ? 0 : a; }
+
+// `area` behind an item (a byte vector) when there is one.
+template <typename Bytes>
+inline void put_area(Bytes& item, uint32_t area) {
+    area = area_value(area);
+    if (!area) return;
+    const size_t at = item.size();
+    item.resize(at + kAreaSize);
+    std::memcpy(item.data() + at, &area, kAreaSize);
+}
+
+// The area behind a message (message_ok passed, `size` bytes); 0 if none came.
+inline uint32_t message_area(const uint8_t* m, size_t size) {
+    uint32_t a = 0;
+    if (size >= kMessageWithArea) std::memcpy(&a, m + kAreaAt, sizeof(a));
+    return area_value(a);
+}
+
 // A writer's own messages (NetExtra db 3, kind kOwnListKind, which is no game's packet kind and goes to no game): the
 // ids of those its game's list of its own holds, sent when they change and every kOwnListEvery seconds while it plays.
 // A message erased leaves that list (PTDE 0xC78F00 -> 0xBDCCD0; Remastered 0x798040, which also asks the server to
@@ -145,6 +177,8 @@ inline int own_list_read(const uint8_t* d, size_t size, uint64_t* ids) {
 // A bloodstain: PTDE's FrpgNetBloodStainDb node packet, kind 0, its data (0x34 bytes and the replay):
 //   +0x00 its author, +0x10 u64 its id, +0x18 u32 its map, +0x1C its place, +0x28 its facing (as a message's)
 //   +0x2C u32 the replay's size, +0x30 u32 its compressed size, +0x34 the compressed replay (a zlib stream)
+//   then, from 2026-12-04, the area it was made in when that is known (kAreaSize bytes; stain_area). A build before
+//   that refuses a stain with one (its size must be the replay's end).
 // Remastered's server record keeps the first 0x2C bytes, then two server ids, the two sizes and the replay (+0x3C).
 // The games compress their own replays (deflate, level 9); Prepare to Co-op carries a replay as one stored block
 // (zlib_store) of its PTDE form, which either game's inflate reads. Each sender inflates its own game's replay (its
@@ -270,14 +304,33 @@ inline size_t zlib_unstore(const uint8_t* z, size_t n, uint8_t* out, size_t cap)
     return got;
 }
 
+// A bloodstain's or wandering ghost's bytes up to its replay's end (the area, if one is behind it, left out); 0 if
+// `size` is neither that nor that and an area. The compressed size is the sender's: one past `size` is refused before
+// the sum, which a 32-bit size_t (PTDE) would wrap.
+inline size_t stain_body(const uint8_t* s, size_t size) {
+    if (!s || size <= kStainHead) return 0;
+    uint32_t packed = 0;
+    std::memcpy(&packed, s + kStainSizeAt, sizeof(packed));
+    if (packed > size - kStainHead) return 0;
+    const size_t body = kStainHead + static_cast<size_t>(packed);
+    return size == body || size == body + kAreaSize ? body : 0;
+}
+
+// The area behind a bloodstain or wandering ghost (`size` bytes); 0 if none came.
+inline uint32_t stain_area(const uint8_t* s, size_t size) {
+    const size_t body = stain_body(s, size);
+    uint32_t a = 0;
+    if (body && size == body + kAreaSize) std::memcpy(&a, s + body, sizeof(a));
+    return area_value(a);
+}
+
 // A carried bloodstain's replay (`size` bytes of the stain): its stored stream unstored into `out` (kReplayMax bytes),
 // as many bytes as the stain's replay size, a PTDE replay. Its frame count, 0 if it is not one.
 inline uint32_t stain_replay(const uint8_t* s, size_t size, uint8_t* out) {
-    if (!s || size <= kStainHead) return 0;
+    if (!stain_body(s, size)) return 0;
     uint32_t raw = 0, packed = 0;
     std::memcpy(&raw, s + kStainRawAt, sizeof(raw));
     std::memcpy(&packed, s + kStainSizeAt, sizeof(packed));
-    if (packed != size - kStainHead) return 0;
     const size_t got = zlib_unstore(s + kStainHead, packed, out, kReplayMax);
     return got && got == raw ? replay_frames(true, out, got) : 0;
 }
@@ -313,7 +366,8 @@ inline size_t make_stain(const uint8_t* head, const uint8_t* replay, size_t raw,
 // facing: +0x00 author, +0x10 id, +0x18 map, +0x1C place, +0x28 u8 the seconds it lasts (PTDE item +0x38, Remastered
 // +0x40, both floats; each game takes at most its database's own, 40), +0x29 u8 how often it may be played (PTDE item
 // +0x3C, Remastered +0x44; a game's own is 8; PTDE adds them up when the same ghost comes again), +0x2C the replay's
-// size, +0x30 its compressed size, +0x34 the replay (as a bloodstain's, stain_replay and make_stain).
+// size, +0x30 its compressed size, +0x34 the replay (as a bloodstain's, stain_replay and make_stain), then the area as
+// a bloodstain's.
 constexpr uint8_t kGhostKind = 1;  // FrpgNetDbPacket +4 on PTDE (slot 1 0xBE1080 takes kind 1 only)
 constexpr size_t kGhostTimeAt = 0x28, kGhostCountAt = 0x29;
 
@@ -337,18 +391,28 @@ inline bool ghost_ok(const uint8_t* g, size_t size, uint64_t origin) {
 // -> 0xBD7350, Remastered 0x48A5A0 -> 0x7A8480), keeps it as its own, and the others' games show it for 300 s at a
 // time. It is carried as PTDE's kind-0 node packet of the statue database (0xBD7020 -> 0xBD4B30), 0x30 bytes: +0x00
 // author, +0x10 id, +0x18 map, +0x1C place, +0x28 facing, +0x2C and +0x2E two u16 (Remastered takes +0x2C below 2,
-// 0x7A7670; a death makes both 0).
+// 0x7A7670; a death makes both 0); then, from 2026-12-04, the area it was made in when that is known (kAreaSize
+// bytes; statue_area), which a build before that refuses.
 constexpr size_t kStatueSize = 0x30;
 constexpr uint8_t kStatueKind = 0;  // FrpgNetDbPacket +4 on PTDE (slot 1 0xBD7020 takes kind 0 only)
 
-// A curse statue from a linked game: its size, a place and facing, and its author is `origin`.
+// A curse statue from a linked game: its size (an area behind it or none), a place and facing, and its author is
+// `origin`.
 inline bool statue_ok(const uint8_t* s, size_t size, uint64_t origin) {
-    if (!s || size != kStatueSize || !origin || author_id(s + kAuthorAt) != origin) return false;
+    if (!s || (size != kStatueSize && size != kStatueSize + kAreaSize) || !origin) return false;
+    if (author_id(s + kAuthorAt) != origin) return false;
     uint64_t id = 0;
     uint32_t map = 0;
     std::memcpy(&id, s + kIdAt, sizeof(id));
     std::memcpy(&map, s + kMapAt, sizeof(map));
     return id && map_ok(map) && place_ok(s + kPosAt, s + kAngleAt);
+}
+
+// The area behind a curse statue (`size` bytes); 0 if none came.
+inline uint32_t statue_area(const uint8_t* s, size_t size) {
+    uint32_t a = 0;
+    if (size == kStatueSize + kAreaSize) std::memcpy(&a, s + kStatueSize, sizeof(a));
+    return area_value(a);
 }
 
 // A carried bloodstain's or wandering ghost's replay (stain_replay passed) for a log line: the replay's second and

@@ -12,7 +12,9 @@
 //    read 4 bytes off and no own message passed the check (xplay21h: Warpage's never reached Remastered).
 //    0xE50930 -> 0xBDE240 -> 0xBDE150 is the only write; a request is in the list at once, also with no link
 //    (xplay21k: Warpage's "Here!", 1 -> 2 nodes), and the save's come back into it (vfunc 7, 0xBDE290). Each
-//    request's item (request +0x38, its flags +0x40 | 2) is the one the map places.
+//    request's item (request +0x38, its flags +0x40 | 2) is the one the map places. The request has no area (no
+//    server takes it), so the area a Remastered game counts it by (pullitems.h) is noted when it first shows in the
+//    list (own_area): the floor we stand on then.
 //  * A linked game's message: slot 1 (0xBDDF30, thiscall(db, from, packet), ret 8) takes a FrpgNetDbPacket of kind 0
 //    (+4) and hands its data (+8) to 0xBDDE70: the item (0xBDBB60), its add with the same-author-and-id merge
 //    (0xBDD720, db + 0x24, at most +0x2C = 0x80), its placement when its map is loaded. `from` is not read. Called at
@@ -61,6 +63,7 @@
 //    and sends its list (but a game's own statues to that game) to the linked games (0xBD6090).
 #include "pulldb.h"
 
+#include "game.h"
 #include "hook.h"
 #include "log.h"
 #include "steam.h"
@@ -71,6 +74,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -109,6 +113,10 @@ constexpr uint32_t kStatueOwnHead = 0x3C;         // the own records' list: its 
 constexpr uint32_t kStatueReceive = 0x00BD7020;   // slot 1: kind 0 -> 0xBD6FD0
 constexpr size_t kStatuesKept = 0x40;             // the database's +0x2C: the most it keeps
 constexpr uint32_t kPacketVtable = 0x011D6FE0;    // FrpgNetDbPacket
+// The floor we stand on: PlayerIns +0x284, its collision's MSB id as SetFloor (0xE6E580) takes it (0xDD6720: type
+// data +0x38). Remastered's twin is +0x354; its +0x358, which Remastered's items take, is the same id with negative
+// ones looked up in tables PTDE does not have (pullitems.h).
+constexpr uint32_t kPlayerFloorArea = 0x284;
 
 struct Packet {
     uint32_t vtable;
@@ -226,6 +234,118 @@ bool put_message(uint32_t db, const uint8_t* data) {
     return receive(kMessageReceive, db, &p);
 }
 
+// The area of the floor we stand on (kPlayerFloorArea); 0 without a player.
+uint32_t floor_area() {
+    const uint32_t p = game::player();
+    uint32_t a = 0;
+    return p && read32(p + kPlayerFloorArea, &a) ? a : 0;
+}
+
+// The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's
+// own list holds it while we play, with the area of the floor we stand on then when the item is in the map we are in:
+// made then, it was made beside us (a message at the place found, a bloodstain or curse statue where we died, a ghost
+// of our last seconds). What the list held when we came into the game came from the save: its area is not known (0).
+enum OwnKind { kOwnMessage, kOwnStain, kOwnGhost, kOwnStatue, kOwnKinds };
+struct OwnAreas {
+    std::map<uint64_t, uint32_t> by_id;
+    bool listed = false;  // its own list was read whole while we played, since we came into the game
+};
+OwnAreas g_own_areas[kOwnKinds];
+
+uint32_t own_area(OwnKind kind, uint64_t id, uint32_t map) {
+    OwnAreas& o = g_own_areas[kind];
+    const auto it = o.by_id.find(id);
+    if (it != o.by_id.end()) return it->second;
+    if (!game::in_game() || game::loading()) return 0;
+    const bool here = o.listed && game::map_id() == static_cast<int>(map);
+    const uint32_t a = here ? pullitems::area_value(floor_area()) : 0;
+    if (o.by_id.size() < 256) o.by_id[id] = a;
+    static const char* const kNames[kOwnKinds] = {"message", "bloodstain", "wandering ghost", "curse statue"};
+    static int lines[kOwnKinds] = {};
+    if (lines[kind] < 12) {
+        ++lines[kind];
+        char area[48] = "no area (from a save, or made elsewhere)";
+        if (a) {
+            std::snprintf(area, sizeof(area), "area %d, the floor we stand on", static_cast<int32_t>(a));
+        } else if (here) {
+            std::snprintf(area, sizeof(area), "no area (the floor we stand on has none)");
+        }
+        LOG_INFO("[net] our %s %016llx in m%02u_%02u goes with %s", kNames[kind],
+                 static_cast<unsigned long long>(id), map >> 24, (map >> 16) & 0xFF, area);
+    }
+    return a;
+}
+
+// After a whole read of a kind's own list, `ids` what it holds: the others are forgotten.
+void own_list_read(OwnKind kind, const std::set<uint64_t>& ids) {
+    if (!game::in_game() || game::loading()) return;
+    OwnAreas& o = g_own_areas[kind];
+    for (auto it = o.by_id.begin(); it != o.by_id.end();) it = ids.count(it->first) ? std::next(it) : o.by_id.erase(it);
+    o.listed = true;
+}
+
+// Our own bloodstain's item (the own list's first holder's), 0 if the list holds none; false if it was not read.
+bool own_stain_item(uint32_t* item) {
+    *item = 0;
+    const uint32_t db = stain_db();
+    uint32_t head = 0, node = 0, holder = 0;
+    if (!db || !read32(db + kStainOwnHead, &head) || !head || !read32(head, &node)) return false;
+    return node == head || (read32(node + 8, &holder) && holder && read32(holder, item) && *item);
+}
+
+// Our newest wandering ghost's item (taken, our Steam id its author; ours are added last), 0 if there is none.
+uint32_t own_ghost_item(uint64_t me) {
+    const uint32_t db = ghost_db();
+    uint32_t head = 0, node = 0, item = 0;
+    if (!db || !me || !read32(db + kGhostItemsHead, &head) || !head || !read32(head, &node)) return 0;
+    uint8_t mine[16];
+    pullitems::put_author(mine, me);
+    for (int i = 0; node && node != head && i < 4096; ++i) {
+        uint32_t it = 0;
+        uint8_t author[16] = {}, taken = 0;
+        if (read32(node + 8, &it) && it && read_bytes(it + kGhostItemTaken, &taken, 1) && taken &&
+            read_bytes(it + kGhostItemHead, author, sizeof(author)) && std::memcmp(author, mine, 16) == 0) {
+            item = it;
+        }
+        if (!read32(node, &node)) break;
+    }
+    return item;
+}
+
+// The area of our item whose node packet head (author, id, map) is at `head`, noted; 0 for `head`: its own list
+// holds none of ours.
+void note_item(OwnKind kind, uint32_t head) {
+    uint64_t id = 0;
+    uint32_t map = 0;
+    if (!head) {
+        own_list_read(kind, {});
+        return;
+    }
+    if (!read_bytes(head + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id)) ||
+        !read32(head + pullitems::kMapAt, &map)) {
+        return;
+    }
+    own_area(kind, id, map);
+    own_list_read(kind, {id});
+}
+
+// Our own messages' ids and maps (the message database's own list); false if it was not read whole.
+bool own_message_ids(std::vector<std::pair<uint64_t, uint32_t>>* out) {
+    const uint32_t db = message_db();
+    uint32_t head = 0, node = 0;
+    if (!db || !read32(db + kMsgOwnHead, &head) || !head || !read32(head, &node)) return false;
+    for (int i = 0; node && node != head && i < 64; ++i) {
+        uint32_t req = 0, map = 0;
+        uint64_t id = 0;
+        if (!read32(node + 8, &req) || !req || !read_bytes(req + 0x10, reinterpret_cast<uint8_t*>(&id), sizeof(id)) ||
+            !read32(req + 0x18, &map) || !read32(node, &node)) {
+            return false;
+        }
+        out->emplace_back(id, map);
+    }
+    return node == head;
+}
+
 bool put_statue(uint32_t db, const uint8_t* data) {
     uint8_t buf[pullitems::kStatueSize];
     std::memcpy(buf, data, sizeof(buf));
@@ -248,6 +368,7 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
     static std::set<uint64_t> told;  // the requests whose reason not to send them was logged (game thread)
     int n = 0;
     bool whole = true;
+    std::set<uint64_t> ids;
     for (int i = 0; node && node != head && i < 64; ++i) {
         uint32_t req = 0;
         uint8_t r[kRequestRead];
@@ -257,10 +378,14 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
             ++n;
             uint64_t rid = 0;
             std::memcpy(&rid, r + 0x10, sizeof(rid));
+            ids.insert(rid);
             std::vector<uint8_t> m(kMessageSize);
             pullitems::message_from_request(r, m.data());
             const uint64_t author = pullitems::author_id(r);
             if (pullitems::message_ok(m.data(), m.size(), me)) {
+                uint32_t map = 0;
+                std::memcpy(&map, r + 0x18, sizeof(map));
+                pullitems::put_area(m, own_area(kOwnMessage, rid, map));
                 out.push_back(std::move(m));
             } else if (told.size() < 64 && told.insert(rid).second) {
                 // A save from the Games for Windows LIVE years keeps requests a gamertag wrote: not a Steam id.
@@ -289,6 +414,7 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
             break;
         }
     }
+    if (whole && node == head) own_list_read(kOwnMessage, ids);
     if (listed) *listed = whole && node == head;
     static int was = -1;  // the list's count at the last line
     if (n != was) {
@@ -297,6 +423,45 @@ std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
         was = n;
     }
     return out;
+}
+
+void note_own_areas() {
+    if (!game::in_game()) {
+        for (OwnAreas& o : g_own_areas) o.listed = false;  // what the own lists hold next comes from a save
+        return;
+    }
+    std::vector<std::pair<uint64_t, uint32_t>> messages;
+    if (own_message_ids(&messages)) {
+        std::set<uint64_t> ids;
+        for (const auto& [id, map] : messages) {
+            own_area(kOwnMessage, id, map);
+            ids.insert(id);
+        }
+        own_list_read(kOwnMessage, ids);
+    }
+    uint32_t stain = 0;
+    if (own_stain_item(&stain)) note_item(kOwnStain, stain ? stain + kStainItemHead : 0);
+    if (const uint64_t me = steam::self()) {
+        const uint32_t ghost = own_ghost_item(me);
+        note_item(kOwnGhost, ghost ? ghost + kGhostItemHead : 0);
+    }
+    const uint32_t sdb = statue_db();
+    uint32_t head = 0, node = 0;
+    if (sdb && read32(sdb + kStatueOwnHead, &head) && head && read32(head, &node)) {
+        std::set<uint64_t> ids;
+        bool whole = true;
+        for (int i = 0; node && node != head && i < 64 && whole; ++i) {
+            uint32_t rec = 0, map = 0;
+            uint64_t id = 0;
+            whole = read32(node + 8, &rec) && rec &&
+                    read_bytes(rec + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id)) &&
+                    read32(rec + pullitems::kMapAt, &map) && read32(node, &node);
+            if (!whole) break;
+            own_area(kOwnStatue, id, map);
+            ids.insert(id);
+        }
+        if (whole && node == head) own_list_read(kOwnStatue, ids);
+    }
 }
 
 bool add_message(const uint8_t* data, uint32_t seq, uint64_t via) {
@@ -379,15 +544,15 @@ std::vector<uint8_t> own_stain() {
     static uint32_t last_item = 0;
     static uint64_t last_id = 0;
     static std::vector<uint8_t> last;
-    const uint32_t db = stain_db();
     const uint64_t me = steam::self();
-    uint32_t head = 0, node = 0, holder = 0, item = 0, raw = 0, size = 0, data = 0;
+    uint32_t item = 0, map = 0, raw = 0, size = 0, data = 0;
     uint64_t id = 0;
-    if (!db || !me || !read32(db + kStainOwnHead, &head) || !head || !read32(head, &node) || node == head ||
-        !read32(node + 8, &holder) || !holder || !read32(holder, &item) || !item ||
-        !read_bytes(item + kStainItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id))) {
+    if (!me || !own_stain_item(&item) || !item ||
+        !read_bytes(item + kStainItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id)) ||
+        !read32(item + kStainItemHead + pullitems::kMapAt, &map)) {
         return {};
     }
+    const uint32_t area = own_area(kOwnStain, id, map);
     if (item == last_item && id == last_id) return last;  // inflated once
     last_item = item;
     last_id = id;
@@ -402,7 +567,9 @@ std::vector<uint8_t> own_stain() {
     }
     std::vector<uint8_t> out(pullitems::kStainHead + raw + 11);
     out.resize(pullitems::make_stain(first, replay, raw, out.data()));
-    if (pullitems::stain_ok(out.data(), out.size(), me)) last = std::move(out);
+    if (!pullitems::stain_ok(out.data(), out.size(), me)) return last;
+    pullitems::put_area(out, area);
+    last = std::move(out);
     return last;
 }
 
@@ -410,26 +577,15 @@ std::vector<uint8_t> own_ghost() {
     static uint32_t last_item = 0;
     static uint64_t last_id = 0;
     static std::vector<uint8_t> last;
-    const uint32_t db = ghost_db();
     const uint64_t me = steam::self();
-    uint32_t head = 0, node = 0, item = 0;
+    const uint32_t item = own_ghost_item(me);
     uint64_t id = 0;
-    if (!db || !me || !read32(db + kGhostItemsHead, &head) || !head || !read32(head, &node)) return {};
-    uint8_t mine[16];
-    pullitems::put_author(mine, me);
-    for (int i = 0; node && node != head && i < 4096; ++i) {  // ours are added last: the last of them is the newest
-        uint32_t it = 0;
-        uint8_t author[16] = {}, taken = 0;
-        uint64_t n = 0;
-        if (read32(node + 8, &it) && it && read_bytes(it + kGhostItemTaken, &taken, 1) && taken &&
-            read_bytes(it + kGhostItemHead, author, sizeof(author)) && std::memcmp(author, mine, 16) == 0 &&
-            read_bytes(it + kGhostItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&n), sizeof(n))) {
-            item = it;
-            id = n;
-        }
-        if (!read32(node, &node)) break;
+    uint32_t map = 0;
+    if (!item || !read_bytes(item + kGhostItemHead + pullitems::kIdAt, reinterpret_cast<uint8_t*>(&id), sizeof(id)) ||
+        !read32(item + kGhostItemHead + pullitems::kMapAt, &map)) {
+        return {};
     }
-    if (!item) return {};
+    const uint32_t area = own_area(kOwnGhost, id, map);
     if (item == last_item && id == last_id) return last;  // inflated once
     last_item = item;
     last_id = id;
@@ -452,7 +608,9 @@ std::vector<uint8_t> own_ghost() {
     first[pullitems::kGhostCountAt] = (std::max)(plays, static_cast<uint8_t>(1));
     std::vector<uint8_t> out(pullitems::kStainHead + raw + 11);
     out.resize(pullitems::make_stain(first, replay, raw, out.data()));
-    if (pullitems::ghost_ok(out.data(), out.size(), me)) last = std::move(out);
+    if (!pullitems::ghost_ok(out.data(), out.size(), me)) return last;
+    pullitems::put_area(out, area);
+    last = std::move(out);
     return last;
 }
 
@@ -460,7 +618,7 @@ bool add_ghost(const uint8_t* data, size_t size) {
     const uint32_t db = ghost_db();
     uint8_t replay[pullitems::kReplayMax];
     if (!db || !pullitems::stain_replay(data, size, replay)) return false;  // whole, as PTDE's player trusts it
-    std::vector<uint8_t> buf(data, data + size);
+    std::vector<uint8_t> buf(data, data + pullitems::stain_body(data, size));  // the node packet's: no area
     Packet p{};
     p.vtable = kPacketVtable;
     p.kind = pullitems::kGhostKind;
@@ -481,6 +639,11 @@ std::vector<std::vector<uint8_t>> own_statues() {
         // A save from the Games for Windows LIVE years keeps records a gamertag wrote: not a Steam id, not sent.
         if (read32(node + 8, &rec) && rec && read_bytes(rec, s.data(), s.size()) &&
             pullitems::statue_ok(s.data(), s.size(), me)) {
+            uint64_t id = 0;
+            uint32_t map = 0;
+            std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
+            std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
+            pullitems::put_area(s, own_area(kOwnStatue, id, map));
             out.push_back(std::move(s));
         }
         if (!read32(node, &node)) break;
@@ -515,7 +678,7 @@ bool add_stain(const uint8_t* data, size_t size) {
     const uint32_t db = stain_db();
     uint8_t replay[pullitems::kReplayMax];
     if (!db || !pullitems::stain_replay(data, size, replay)) return false;  // whole, as PTDE's reader trusts it
-    std::vector<uint8_t> buf(data, data + size);
+    std::vector<uint8_t> buf(data, data + pullitems::stain_body(data, size));  // the node packet's: no area
     Packet p{};
     p.vtable = kPacketVtable;
     p.kind = pullitems::kStainKind;

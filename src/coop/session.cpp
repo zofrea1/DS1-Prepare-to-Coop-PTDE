@@ -8223,6 +8223,7 @@ void carry_messages(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
+    if (targets.empty()) return;  // PTDE players only: the node network carries them
     const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
     std::set<uint64_t> ids;
     const uint64_t me = steam::self();

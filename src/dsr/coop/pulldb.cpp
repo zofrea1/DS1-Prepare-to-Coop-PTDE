@@ -122,7 +122,7 @@ constexpr uintptr_t kItemAuthor = 0x08, kItemId = 0x18, kItemMap = 0x20, kItemFl
 constexpr uint32_t kItemDropped = 4;
 // A write request: +0x00 author (FrpgNetManImp +0xA08, all zero offline), +0x10 id (0x77E7C0), +0x18 map, +0x1C u32,
 // +0x20 place, +0x2C facing, +0x30 template, +0x32 word, +0x34 / +0x36 ratings.
-constexpr size_t kRequestRead = 0x38;
+using pullitems::kRequestRead;
 // The server's record of a message (0x7984E0, 0x79CDC0): PTDE's 0x34 bytes, then +0x34 u32 its server id (item
 // +0x40) and +0x38 u32 its server area (item +0x44, which the list request counts by; 0 here, as it is offline).
 constexpr size_t kRecordSize = 0x3C;
@@ -833,12 +833,8 @@ std::vector<std::vector<uint8_t>> own_messages() {
             return;
         }
         std::vector<uint8_t> m(kMessageSize);
+        pullitems::message_from_request(r, m.data());
         std::memcpy(m.data(), mine, 16);
-        std::memcpy(m.data() + pullitems::kIdAt, r + 0x10, 8);
-        std::memcpy(m.data() + pullitems::kMapAt, r + 0x18, 4);
-        std::memcpy(m.data() + pullitems::kPosAt, r + 0x20, 12);
-        std::memcpy(m.data() + pullitems::kAngleAt, r + 0x2C, 4);
-        std::memcpy(m.data() + pullitems::kTemplateAt, r + 0x30, 8);  // template, word, ratings
         if (pullitems::message_ok(m.data(), m.size(), me)) {
             out.push_back(std::move(m));
         } else if (told.size() < 64 && told.insert(rid).second) {

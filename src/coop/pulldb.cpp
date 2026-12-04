@@ -3,9 +3,13 @@
 //
 // PTDE: the pull databases' items with Remastered games (pulldb.h). FrpgNetBloodMessageDb ([0x137E204] + 0xB40, ctor
 // 0xBDD360; Remastered +0xB58):
-//  * Our own messages: its +0x3C std::list holds our write requests (0x40 bytes, at most +0x58 = 6), each a node
-//    packet's 0x34 bytes (pullitems.h) and four more; slot 6 (0xBDC460) sends them to the linked games as kind 0
-//    records. The list is read, not hooked.
+//  * Our own messages: its +0x3C std::list holds our write requests (0x40 bytes, at most +0x58 = 6, made by 0xBDE060:
+//    +0x00 the author, FrpgNetManImp +0xA00; +0x10 the id; +0x18 the map; +0x1C a u32 the node packet does not carry,
+//    which the item made from a node packet holds as -1, 0xBDBB60; +0x20 the place; +0x2C the facing; +0x30 the
+//    template, +0x32 the word; +0x34, +0x36 the ratings), the layout of Remastered's own requests. The list is read,
+//    not hooked, and each request is put into the node packet's layout (pullitems.h) as the item 0xBDBB60 reads it.
+//    Up to the 2026-12-03 fix the request's first 0x34 bytes went as the packet, so the place, facing and text were
+//    read 4 bytes off and no own message passed the check (xplay21h: Warpage's never reached Remastered).
 //  * A linked game's message: slot 1 (0xBDDF30, thiscall(db, from, packet), ret 8) takes a FrpgNetDbPacket of kind 0
 //    (+4) and hands its data (+8) to 0xBDDE70: the item (0xBDBB60), its add with the same-author-and-id merge
 //    (0xBDD720, db + 0x24, at most +0x2C = 0x80), its placement when its map is loaded. `from` is not read. Called at
@@ -48,6 +52,7 @@
 #include "pulldb.h"
 
 #include "hook.h"
+#include "log.h"
 #include "steam.h"
 #include "../shared/pullitems.h"
 
@@ -57,6 +62,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
 
 namespace coop::pulldb {
 namespace {
@@ -66,6 +72,7 @@ using pullitems::kMessageSize;
 constexpr uint32_t kNetManVar = 0x0137E204;
 constexpr uint32_t kMessageDbOffset = 0xB40;      // Remastered 0xB58
 constexpr uint32_t kMsgOwnHead = 0x3C;            // the own requests' list: its head node (node +8 the request)
+using pullitems::kRequestRead;
 constexpr uint32_t kMessageReceive = 0x00BDDF30;  // slot 1
 constexpr uint32_t kStainDbOffset = 0xB44;        // Remastered 0xB60
 constexpr uint32_t kStainOwnHead = 0x3C;          // the own list: its head node (node +8 a holder, holder +0 the item)
@@ -198,17 +205,40 @@ std::vector<std::vector<uint8_t>> own_messages() {
     const uint64_t me = steam::self();
     uint32_t head = 0, node = 0;
     if (!db || !me || !read32(db + kMsgOwnHead, &head) || !head || !read32(head, &node)) return out;
+    static std::set<uint64_t> told;  // the requests whose reason not to send them was logged (game thread)
     for (int i = 0; node && node != head && i < 64; ++i) {
         uint32_t req = 0;
-        std::vector<uint8_t> m(kMessageSize);
-        bool ok = read32(node + 8, &req) && req;
-        for (size_t k = 0; ok && k < kMessageSize; k += 4) {
-            uint32_t w = 0;
-            ok = read32(req + static_cast<uint32_t>(k), &w);
-            std::memcpy(m.data() + k, &w, 4);
+        uint8_t r[kRequestRead];
+        if (read32(node + 8, &req) && req && read_bytes(req, r, sizeof(r))) {
+            uint64_t rid = 0;
+            std::memcpy(&rid, r + 0x10, sizeof(rid));
+            std::vector<uint8_t> m(kMessageSize);
+            pullitems::message_from_request(r, m.data());
+            const uint64_t author = pullitems::author_id(r);
+            if (pullitems::message_ok(m.data(), m.size(), me)) {
+                out.push_back(std::move(m));
+            } else if (told.size() < 64 && told.insert(rid).second) {
+                // A save from the Games for Windows LIVE years keeps requests a gamertag wrote: not a Steam id.
+                char text[17] = {};
+                std::memcpy(text, r, 16);
+                uint32_t map = 0;
+                uint16_t tmpl = 0, word = 0;
+                float pos[3] = {}, angle = 0;
+                std::memcpy(&map, r + 0x18, 4);
+                std::memcpy(pos, r + 0x20, 12);
+                std::memcpy(&angle, r + 0x2C, 4);
+                std::memcpy(&tmpl, r + 0x30, 2);
+                std::memcpy(&word, r + 0x32, 2);
+                if (author != me) {
+                    LOG_INFO("[net] A message in our game's own list has another author (\"%.16s\", ours %016llx): "
+                             "not sent to Remastered games", text, static_cast<unsigned long long>(me));
+                } else {
+                    LOG_INFO("[net] A message in our game's own list fails our check, not sent to Remastered games: "
+                             "id %016llx, map %08X, at (%.1f, %.1f, %.1f) facing %.2f, text %u word %u",
+                             static_cast<unsigned long long>(rid), map, pos[0], pos[1], pos[2], angle, tmpl, word);
+                }
+            }
         }
-        // A save from the Games for Windows LIVE years keeps requests a gamertag wrote: not a Steam id, not sent.
-        if (ok && pullitems::message_ok(m.data(), m.size(), me)) out.push_back(std::move(m));
         if (!read32(node, &node)) break;
     }
     return out;

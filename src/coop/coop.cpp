@@ -46,6 +46,8 @@
 #include "bells.h"
 
 #include "footik.h"
+#include "overlay.h"
+#include "../title.h"  // title_set_off
 #include "settingsmenu.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -53,6 +55,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -64,6 +67,26 @@ bool g_enabled = false;
 bool g_installed = false;
 bool g_items = false;
 bool g_steam_hooked = false;
+
+// 2.9.0: the Steam app this run really is (steam::app_id(): ISteamUtils::GetAppID, once Steam is ready) against the app
+// the co-op asked for (the INI's SteamAppId, 480 by default, put in the environment before the game starts Steam). On
+// Steam they are always the same. A steam_api.dll that keeps the game on another app (support reports: "Steam ready:
+// app 211420" with 480 asked) cannot reach other players through Steam; the co-op showed as on and nothing worked.
+// It turns itself off for the run instead (app_off), on the first tick with Steam ready, before the session's tick
+// has made anything: no lobby, search, P2P, link, census or online extra (the tick's work stops), no co-op item is
+// given or can be used, the soapstones, the covenants' orbs and the Eye of Death say so, and the title screen keeps
+// the game's logo and movie (title_set_off; Steam is ready before the game makes its logo).
+// The game's own summons and invasions stay off (vanillamp), as they were put in at the start.
+// Not when the INI asks for the game's own app (211420) or none, nor when GetAppID answers 0.
+// Diagnostics: RemoteControl `fakeappid N` makes the comparison see app N (coop_fake_app_id).
+constexpr uint32_t kGameApp = 211420;  // Dark Souls: Prepare to Die Edition (Remastered: 570940)
+constexpr const wchar_t* kAppOffLine = L"Prepare to Co-op is off: this game's Steam cannot reach other players";
+std::atomic<uint32_t> g_fake_app{0};
+bool g_app_checked = false;  // the app Steam reports was compared (once)
+bool g_app_off = false;      // off for this run
+bool g_app_notice = false;   // the notice is on screen
+bool g_app_notice_in_game = false;
+ULONGLONG g_app_notice_at = 0;
 std::string g_save_report;
 
 // ---------------------------------------------------------------- the co-op save file
@@ -113,6 +136,7 @@ bool area_allows(int32_t id) {
 // Remastered Seamless Co-op's rules for when an item can be used (it replaces the game's check for these ids).
 int can_use(int32_t id) {
     using namespace coop;
+    if (g_app_off) return id >= items::kFirst && id <= items::kLast ? 0 : -1;  // off for the run (app_off)
     const bool in_session = session::in_session();
     const bool host = session::hosting();
     const bool invader = session::invader();
@@ -188,6 +212,17 @@ int can_use(int32_t id) {
 
 bool use_item(int32_t id) {
     using namespace coop;
+    if (g_app_off) {
+        // Off for the run (app_off): the soapstones, the covenants' orbs and the Eye of Death reach nobody, and are
+        // not used up (the game's UseGoods is not run); everything else is the game's own.
+        switch (id) {
+            case 100: case 101: case 102: case 109: case 111: case 113: case 114:
+                text::show(kAppOffLine);
+                return true;
+            default:
+                return false;
+        }
+    }
     if (knell::swallow_use(id)) return true;
     // The game's own summoning and invading are off (vanillamp.cpp): the soapstone or orb answers with a note and
     // keeps its effect (and a Cracked Red Eye Orb is not used up: the game's UseGoods, which takes it, is not run).
@@ -361,7 +396,7 @@ bool homeward_state() {
 // A bonfire rest: the co-op items the player lacks, the Crimson Blossoms wither, and the host remembers where
 // guests arrive.
 void before_rest() {
-    if (g_items) {
+    if (g_items && !g_app_off) {  // off for the run (app_off): no co-op item is given
         coop::items::grant_missing();
         wither_blossoms();
         coop::world::clear_death_debuff();
@@ -432,9 +467,70 @@ void tick_body() {
     }
 }
 
+// Off for the run (above): the log line, the title screen's art and the notice. The notice is the update check's kind:
+// on the title screen until a character is loaded, or 20 s when one already is.
+void app_turn_off(uint32_t asked, uint32_t seen, bool fake) {
+    g_app_off = true;
+    const uint64_t me = coop::steam::self();
+    LOG_ERROR("[coop] Prepare to Co-op is OFF for this run: this game's Steam (steam_api.dll) runs it as app %u, not "
+              "as app %u, the one Prepare to Co-op asked for (its SteamAppId setting); Steam user %016llx (%s)%s. Such "
+              "a Steam cannot reach other players: no lobbies, searches, P2P, links, census or online extras, and no "
+              "co-op items.",
+              seen, asked, static_cast<unsigned long long>(me), coop::steam::persona(me).c_str(),
+              fake ? " (RemoteControl fakeappid)" : "");
+    LOG_INFO("[coop] The game's own summons and invasions stay off (vanillamp), as at the start");
+    coop::steam::set_accept_check({});  // no P2P session is accepted
+    coop::steam::set_link_unmodded(false, &coop::netlog::link_count);  // LinkUnmoddedGames: no untagged searches
+    title_set_off();
+    coop::overlay::set_notice({L"Prepare to Co-op is off",
+                               L"This game's Steam (steam_api.dll) is not Steam, so it cannot reach other players.",
+                               L"Prepare to Co-op needs the Steam version of Dark Souls started through Steam."});
+    g_app_notice = true;
+    g_app_notice_in_game = coop::game::in_game();
+    g_app_notice_at = GetTickCount64();
+}
+
+// Before the tick's work, once Steam is ready: true while the co-op is off for the run.
+bool app_off() {
+    if (g_app_off) {
+        const bool gone = g_app_notice_in_game ? GetTickCount64() - g_app_notice_at > 20000 : coop::game::in_game();
+        if (g_app_notice && gone) {
+            coop::overlay::set_notice({});
+            g_app_notice = false;
+        }
+        return true;
+    }
+    const uint32_t fake = g_fake_app.load();
+    if (g_app_checked && !fake) return false;
+    if (!coop::steam::ready()) return false;  // the session's tick waits for Steam too
+    const uint32_t asked = static_cast<uint32_t>(g_cfg.app_id);
+    const uint32_t seen = fake ? fake : coop::steam::app_id();
+    if (!fake) g_app_checked = true;
+    if (asked == 0 || asked == kGameApp || seen == 0 || seen == asked) {
+        if (fake) {
+            g_fake_app = 0;
+            LOG_INFO("[coop] fakeappid %u: app %u was asked for (no mismatch, or no check for it): Prepare to Co-op "
+                     "stays on", fake, asked);
+        }
+        return false;
+    }
+    if (fake && !coop::session::idle()) {
+        // Only fakeappid can come in a session (the first check comes before the session's first tick with Steam).
+        g_fake_app = 0;
+        LOG_INFO("[coop] fakeappid %u: refused in a session (leave it first)", fake);
+        return false;
+    }
+    app_turn_off(asked, seen, fake != 0);
+    return true;
+}
+
 void tick() {
     if (!g_installed) return;
     __try {
+        if (app_off()) {
+            coop::stress::tick();  // diagnostics: the remote control's commands (the session's are held back)
+            return;
+        }
         tick_body();
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         static int reported = 0;
@@ -729,3 +825,5 @@ void coop_install(const CoopConfig& config) {
 }
 
 bool coop_enabled() { return g_enabled; }
+void coop_fake_app_id(uint32_t app) { g_fake_app = app; }
+bool coop_off_for_run() { return g_app_off; }

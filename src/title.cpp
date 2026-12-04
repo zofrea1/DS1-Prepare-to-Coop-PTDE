@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,7 @@ FromMemory g_from_memory = nullptr;
 std::vector<uint8_t> g_art;
 std::string g_art_from;
 LONG g_replaced = 0;
+std::atomic<bool> g_off{false};  // title_set_off: the game's own logo and movie
 
 uint32_t fnv1a(const uint8_t* p, size_t n) {
     uint32_t h = 0x811C9DC5u;
@@ -72,7 +74,7 @@ void note_replaced() {
 HRESULT WINAPI hk_from_memory_ex(IDirect3DDevice9* device, const void* data, UINT size, UINT width, UINT height,
                                  UINT mips, DWORD usage, D3DFORMAT format, D3DPOOL pool, DWORD filter, DWORD mip_filter,
                                  D3DCOLOR color_key, void* info, PALETTEENTRY* palette, IDirect3DTexture9** texture) {
-    if (!g_art.empty() && is_title(data, size)) {
+    if (!g_art.empty() && !g_off.load() && is_title(data, size)) {
         const HRESULT hr = g_from_memory_ex(device, g_art.data(), static_cast<UINT>(g_art.size()), width, height, mips,
                                             usage, format, pool, filter, mip_filter, color_key, info, palette, texture);
         if (SUCCEEDED(hr)) {
@@ -91,7 +93,7 @@ HRESULT WINAPI hk_from_memory_ex(IDirect3DDevice9* device, const void* data, UIN
 }
 
 HRESULT WINAPI hk_from_memory(IDirect3DDevice9* device, const void* data, UINT size, IDirect3DTexture9** texture) {
-    if (!g_art.empty() && is_title(data, size)) {
+    if (!g_art.empty() && !g_off.load() && is_title(data, size)) {
         const HRESULT hr = g_from_memory(device, g_art.data(), static_cast<UINT>(g_art.size()), texture);
         if (SUCCEEDED(hr)) {
             note_replaced();
@@ -214,7 +216,7 @@ bool is_title_movie_guarded(const wchar_t* path) {
 const wchar_t* __cdecl title_movie_path(const wchar_t* path) {
     if (!path || !is_title_movie_guarded(path)) return path;
     InterlockedIncrement(&g_title_entries);  // the title screen begins (session.cpp ends a session there)
-    if (g_movie_path.empty()) return path;
+    if (g_movie_path.empty() || g_off.load()) return path;
     if (GetFileAttributesW(g_movie_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         LOG_ERROR("Title: %s is gone; the game's own title movie plays", narrow(g_movie_path).c_str());
         return path;
@@ -304,6 +306,12 @@ bool prepare_movie() {
 
 unsigned title_entries() { return static_cast<unsigned>(g_title_entries); }
 bool title_watched() { return g_title_watched; }
+
+void title_set_off() {
+    if (g_off.exchange(true)) return;
+    LOG_INFO("Title: the game's own logo and title movie from here on (Prepare to Co-op is off for this run)%s",
+             g_replaced || g_movie_swaps ? "; the logo or movie it already made keeps PREPARE TO CO-OP EDITION" : "");
+}
 
 bool title_install(bool coop) {
     if (!coop) {

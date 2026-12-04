@@ -55,8 +55,8 @@
 //    with its replay is read (0x7A22F0: inflated into 0x400 bytes by 0x79FD70 -> 0x7A1A00, played), one without
 //    asks the server for it (GetDeadingGhost, 0x7A25D0, detoured to build none).
 // Ours go out with the replay inflated by the game (0x7A1A00) and turned into PTDE's form; the linked games' come in
-// as records at the list interval, with the game's counts for the area we stand in, their replay in Remastered's form
-// (pullitems.h).
+// as records at the list interval, with the game's counts for each area (the one we stand in first), their replay in
+// Remastered's form (pullitems.h).
 // FrpgNetWanderingGhostDb (FrpgNetManImp + 0xB50, ctor 0x7915C0; PTDE [0x137E204] + 0xB3C):
 //  * Our own: every +0x50 s (25) the ghost manager's update (0x420060), while no quick match runs (0x7F7A60: the
 //    QuickMatchManager's state, as in lists_open), has the replay recorder's last seconds made into a replay (as a
@@ -341,8 +341,8 @@ uint32_t floor_area() {
     return p && read(p + kPlayerFloorArea, &a) ? a : 0;
 }
 
-// The area a linked game's bloodstain, ghost or curse statue goes with here: its own, or none (its whole map) when
-// that is below 0 and not the one we stand in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and
+// The area a linked game's ghost or curse statue goes with here: its own, or none (its whole map) when that is below
+// 0 and not the one we stand in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and
 // Remastered gives some floors of a negative id an area of their own (0x3E56F0, by the map and the collision: m10_00's
 // -12 collisions 0x31 to 0x38 become 100010), so such a PTDE item would never be in the area of a Remastered player
 // standing beside it.
@@ -614,13 +614,14 @@ uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* dat
 // One list round for the bloodstains: as many as the game's request asks for an area (0x7A0A30: param +0x60, else 8,
 // for each area; the placed counts 0x79EE00 makes beside them are not read there), at most its total (+0x5C, else
 // 0x20). The game asks for the area we stand in and the server's list of others near it, which 0x7F1070 fills only
-// online: here that list is empty, so a stain with an area comes only while we stand in its area (an online player
-// also got those of the areas near). A stain with no area (from a save, or from a build before 2026-12-04; or below 0
-// and not ours, shown_area) comes as all did before: that count for each map, the map we are in first. Those already
-// in the game's list are left out (the add would merge them: 0x79ECD0, the same author and id); the game's update
-// drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map already held
-// stains, as a message area does (0x79B220), so a map holding the count took no new stain while those stayed placed
-// (a placed stain's time does not run, 0x7A1860; our own does not either).
+// online: here it is empty, and every area with stains kept stands in for those, as for messages (deliver): the one
+// we stand in first, then the rest of our map, then the other maps, each area that count. A stain with no area (from
+// a save, or from a build before 2026-12-04) takes that count for its whole map, after the areas of its map. In
+// a851a19 a stain with an area came only while we stood in it, so one just past an area's edge never showed. Those
+// already in the game's list are left out (the add would merge them: 0x79ECD0, the same author and id); the game's
+// update drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map
+// already held stains, as a message area does (0x79B220), so a map holding the count took no new stain while those
+// stayed placed (a placed stain's time does not run, 0x7A1860; our own does not either).
 int deliver_stains(uintptr_t db) {
     if (g_stains.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -634,9 +635,8 @@ int deliver_stains(uintptr_t db) {
     std::map<std::pair<uint32_t, uint32_t>, std::vector<const KeptStain*>> groups;  // by map and area (0: none)
     std::map<const KeptStain*, std::pair<uint64_t, uint64_t>> keys;
     for (const auto& k : g_stains) {
-        const uint32_t a = shown_area(k.second.area, here_area);
-        if (have.count(k.first) || (a && a != here_area)) continue;
-        groups[{k.second.map, a}].push_back(&k.second);
+        if (have.count(k.first)) continue;
+        groups[{k.second.map, k.second.area}].push_back(&k.second);
         keys[&k.second] = k.first;
     }
     const uintptr_t row = network_param();
@@ -645,8 +645,11 @@ int deliver_stains(uintptr_t db) {
     uintptr_t dbs = 0;
     uint32_t here = 0xFFFFFFFF;
     if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
-    // Our area's, then those with none of the map we are in, then those with none of the other maps.
-    const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) { return g.second ? 0 : (g.first == here ? 1 : 2); };
+    // Our area, our map's other areas, our map's stains with none; then each other map's, those with none last.
+    const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) {
+        if (g.first != here) return g.second ? 3 : 4;
+        return g.second == here_area && g.second ? 0 : (g.second ? 1 : 2);
+    };
     std::vector<std::pair<uint32_t, uint32_t>> order;
     for (const auto& g : groups) order.push_back(g.first);
     std::stable_sort(order.begin(), order.end(), [&](const auto& a, const auto& b) { return rank(a) < rank(b); });

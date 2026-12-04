@@ -192,12 +192,29 @@ void* __stdcall our_row(int32_t id) {
     return g_rows[id - kFirst];
 }
 
+// The game's rule without its multiplayer test (the co-op rules' answer 4). The item check (kCanUse) holds an item
+// whose goods row lacks enable_multi (+0x44 bit 4, at 0xEADE0F) while the party counts another member of the session
+// or an NPC summon (+0x14 at 2 or more), or the summon census (0xDB56D0) counts an arena or Nito summon (+0x9F). For
+// an item Prepare to Co-op gives a use in a session, the check reads a copy of the row with that bit set, so every
+// other rule of the row stands: its covenant, the forms that may use it, the play region and floor, the hand. No
+// other reader sees the copy. Remastered does the same (items.cpp, answer 4). The check runs on the game thread.
+constexpr uint8_t kEnableMulti = 0x10;  // +0x44 bit 4
+int32_t g_multi_ok = 0;                 // the goods whose check runs with the bit set (0: none)
+uint8_t g_multi_row[kRowSize];
+
+void __stdcall multi_row(uint32_t* out) {
+    if (!g_multi_ok || !out || static_cast<int32_t>(out[0]) != g_multi_ok || out[1] < 0x10000) return;
+    std::memcpy(g_multi_row, reinterpret_cast<const void*>(out[1]), kRowSize);
+    g_multi_row[0x44] = static_cast<uint8_t>(g_multi_row[0x44] | kEnableMulti);
+    out[1] = reinterpret_cast<uint32_t>(g_multi_row);
+}
+
 __declspec(naked) void hk_goods_row() {
     __asm {
         cmp edi, 389000
-        jl orig
+        jl theirs
         cmp edi, 389011  // kLast
-        jg orig
+        jg theirs
         push edi
         call our_row
         test eax, eax
@@ -205,6 +222,19 @@ __declspec(naked) void hk_goods_row() {
         mov ecx, [esp + 4]
         mov [ecx], edi
         mov [ecx + 4], eax
+        ret 4
+    theirs:
+        cmp g_multi_ok, 0  // no answer 4 under way: the game's getter, untouched
+        je orig
+        cmp edi, g_multi_ok
+        jne orig
+        // Answer 4's goods: the game's getter, then its row seen with enable_multi (multi_row).
+        push dword ptr [esp + 4]  // out
+        call g_goods_orig         // ret 4
+        push eax
+        push dword ptr [esp + 8]  // out
+        call multi_row            // stdcall, ret 4
+        pop eax
         ret 4
     orig:
         jmp g_goods_orig
@@ -239,6 +269,12 @@ char __cdecl hk_can_use(int32_t goods, uint32_t chr, uint32_t p3, int type, int 
         const int decision = g_can_use_fn(goods);
         if (decision == 0 || decision == 1) return static_cast<char>(decision);
         if (decision == 2) return orig(goods, chr, p3, type, weapon, flag);
+        if (decision == 4 && goods > 0) {  // the game's rule without its multiplayer test (multi_row)
+            g_multi_ok = goods;
+            const char ok = orig(goods, chr, p3, type, weapon, flag);
+            g_multi_ok = 0;
+            return ok;
+        }
     }
     if (goods >= kFirst && goods <= kLast) return 0;  // never through the game's rule (refId -100..)
     return orig(goods, chr, p3, type, weapon, flag);

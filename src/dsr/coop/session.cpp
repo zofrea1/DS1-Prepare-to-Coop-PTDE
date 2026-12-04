@@ -60,6 +60,11 @@ namespace coop::session {
 
 // The Eye of Death's knocks (below, out of this file's own namespace): an answer from a knocked world.
 bool knock_answer(uint64_t from, unsigned minutes);
+// A message from a game linked with ours only for the online extras that is ours to hear all the same (2.9.0): the
+// answer of a world we knocked on or asked (we stand in its lobby, not it in ours), a knock on ours, our group's word.
+bool heard_across(uint64_t from, uint8_t type, const uint8_t* data, uint32_t size);
+// Anything from a knocked world after its session failed: our knock goes again, once (2.9.0).
+void knock_heard(uint64_t from);
 
 namespace {
 
@@ -718,7 +723,8 @@ struct CurseKnock {
     // come after kCurseKnockWait, while Steam still connects us (xplay21f: 5.5 s, the host cursed, the eye given
     // back), so its session stays open and the eye's outcome waits for it, up to kCurseAnswerWait after the knock.
     std::vector<std::pair<uint64_t, double>> waiting;
-    bool stopped = false;  // our world closed: no more worlds are knocked on
+    bool stopped = false;          // our world closed: no more worlds are knocked on
+    std::vector<uint64_t> resent;  // the worlds knocked on again once their session came back (knock_heard)
 };
 CurseKnock g_knock;
 int g_knock_gen = 0;
@@ -9034,8 +9040,13 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         std::memcpy(out, data, sizeof(*out));
         return true;
     };
-    // A game linked with ours only for the online extras (D31) is heard only for them.
-    if (h.type != kNetExtra && is_link(from) && !in_route(from) && !lobby_member(from)) return;
+    // A game linked with ours only for the online extras (D31) is heard only for them, and for what heard_across names
+    // (up to 2.9.0's test builds the answer of a world our Eye of Death knocked on was lost here: xplay21m).
+    knock_heard(from);
+    if (h.type != kNetExtra && is_link(from) && !in_route(from) && !lobby_member(from) &&
+        !heard_across(from, h.type, data, size)) {
+        return;
+    }
     // Protocol 10: a fellow guest's game comes in its Info (InfoMore6; the host's comes with Welcome, a joiner's with
     // Hello), taken here so that this very Info is read in our numbering below. Its first Info is the first message a
     // new guest sends to everyone (every second from its join on, its load too), so nothing of its that names enemies
@@ -10214,6 +10225,18 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                     LOG_INFO("[coop] %s used an Eye of Death on this world: refused (%s)", utf8(name).c_str(),
                              member ? "one of our session" : "not hosting");
                     refuse();
+                    break;
+                }
+                // The same Gravelord Servant knocking again (2.9.0: its session failed before our answer got there,
+                // and its knock came again once the session was back): the curse it laid is the answer still, not a
+                // refusal that gives its eye back while our world stays cursed.
+                if (from == g_curse_by && g_curse_until > now()) {
+                    m.minutes = static_cast<uint8_t>(std::max(1.0, std::ceil((g_curse_until - now()) / 60.0)));
+                    m.who = from;
+                    LOG_INFO("[coop] %s's Eye of Death knocked again: our world is cursed by it, %u minute(s) still",
+                             utf8(name).c_str(), m.minutes);
+                    steam::accept(from);
+                    send_to(from, m);
                     break;
                 }
                 // One curse at a time, and none for as long again after it has passed.
@@ -12291,6 +12314,43 @@ bool knock_active() {
     return g_knock.searching || g_knock.joining || g_knock.lobby || !g_knock.worlds.empty() || g_knock.tried > 0;
 }
 
+// Tests (2.9.0): a machine whose remote control is on (test_eye_guard, from stress.cpp; never in a release build, whose
+// remote control is a stub or off) knocks only on the worlds of the hosts a test named (`eye HOST`, test_eye_hosts),
+// none while none is named: the eye's search has no password, so a test Gravelord could curse any world that takes
+// curses (the user's Deck when it hosts, a stranger's after the release). As `coopinvade HOST` keeps a test's invasion.
+namespace {
+bool g_test_eye_guard = false;
+std::string g_test_eye_hosts;  // lower case, comma-separated parts of host names
+
+bool test_eye_host(uint64_t lobby) {
+    std::string name = steam::lobby_data(lobby, "ptdesc_name");
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    size_t at = 0;
+    while (at < g_test_eye_hosts.size()) {
+        const size_t end = std::min(g_test_eye_hosts.find(',', at), g_test_eye_hosts.size());
+        const std::string part = g_test_eye_hosts.substr(at, end - at);
+        if (!part.empty() && !name.empty() && name.find(part) != std::string::npos) return true;
+        at = end + 1;
+    }
+    return false;
+}
+}  // namespace
+
+void test_eye_guard() {
+    if (g_test_eye_guard) return;
+    g_test_eye_guard = true;
+    LOG_INFO("[diag] Eye of Death: a test machine (the remote control is on): the eye knocks only on the worlds of the "
+             "hosts `eye HOST[,HOST]` names");
+}
+
+void test_eye_hosts(const char* hosts) {
+    g_test_eye_hosts = hosts ? hosts : "";
+    for (char& c : g_test_eye_hosts) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    LOG_INFO("[diag] Eye of Death: knocks only on the worlds of hosts named like '%s'", g_test_eye_hosts.c_str());
+}
+
+bool test_eye_named() { return !g_test_eye_hosts.empty(); }
+
 bool gravelord_curse() {
     if (!hosting()) {
         say(kMsgEyeNeedsOpen);
@@ -12322,6 +12382,13 @@ bool gravelord_curse() {
                                               steam::lobby_data(l, "ptdesc_curse") != "1";
                                    }),
                     found.end());
+        if (g_test_eye_guard) {
+            const size_t takes = found.size();
+            found.erase(std::remove_if(found.begin(), found.end(), [](uint64_t l) { return !test_eye_host(l); }),
+                        found.end());
+            LOG_INFO("[diag] Eye of Death (a test): %zu of the %zu world(s) that take a curse are of a host named like "
+                     "'%s'", found.size(), takes, g_test_eye_hosts.empty() ? "(none named)" : g_test_eye_hosts.c_str());
+        }
         static std::mt19937_64 rng(static_cast<uint64_t>(GetTickCount64()) ^ me);
         std::shuffle(found.begin(), found.end(), rng);
         if (found.size() > kCurseWorlds) found.resize(kCurseWorlds);
@@ -12384,6 +12451,66 @@ bool knock_answer(uint64_t from, unsigned minutes) {
         LOG_INFO("[coop] Eye of Death: %s's world takes no curse now%s", steam::persona(from).c_str(), when);
     }
     return true;
+}
+
+// A world whose answer to our knock is still awaited: the one we stand in, or one we moved on from.
+bool knock_awaits(uint64_t from) {
+    if (g_knock.lobby && from == g_knock.owner) return true;
+    return std::any_of(g_knock.waiting.begin(), g_knock.waiting.end(),
+                       [from](const std::pair<uint64_t, double>& w) { return w.first == from; });
+}
+
+// Anything from a knocked world whose answer is awaited, after Steam said its session failed since our knock: the knock
+// went with that session (xplay21m: the first use's session failed both ways at once, Steam took the world's next
+// request 2 s later, and nothing went again, so the eye came back for nothing). Now it goes again, once, as a vanilla
+// invitation is tried again, and the answer is awaited at least kCurseKnockWait more.
+void knock_heard(uint64_t from) {
+    if (!from || !knock_awaits(from)) return;
+    if (std::find(g_knock.resent.begin(), g_knock.resent.end(), from) != g_knock.resent.end()) return;
+    const auto it = std::find_if(g_knock.waiting.begin(), g_knock.waiting.end(),
+                                 [from](const std::pair<uint64_t, double>& w) { return w.first == from; });
+    const bool standing = it == g_knock.waiting.end();
+    const double since = standing ? g_knock.since : it->second - kCurseAnswerWait;
+    const auto failed = g_p2p_failed.find(from);
+    if (failed == g_p2p_failed.end() || failed->second < since) return;
+    g_knock.resent.push_back(from);
+    if (!standing) it->second = std::max(it->second, now() + kCurseKnockWait);
+    steam::accept(from);
+    CurseMsg m{};
+    fill_header(&m, kCurse);
+    m.who = steam::self();
+    send_to(from, m);
+    LOG_INFO("[coop] Eye of Death: %s's world is heard again after its session failed %.1f s after our knock: knocked "
+             "again (%.0f s after the first)", steam::persona(from).c_str(), failed->second - since, now() - since);
+}
+
+bool heard_across(uint64_t from, uint8_t type, const uint8_t* data, uint32_t size) {
+    switch (type) {
+        case kCurse: {
+            // The answer of a world our Eye of Death knocked on, while it is awaited: we stand (or stood) in its lobby,
+            // it is not in ours (xplay21m: that host cursed, the eye given back).
+            if (knock_awaits(from)) return true;
+            // A Gravelord Servant's knock on our world that comes after it left our lobby again (it waits there
+            // kCurseKnockWait; a knock sent again, knock_heard): a knock names its sender.
+            CurseMsg m{};
+            if (g_role != Role::Host || size < sizeof(m)) return false;
+            std::memcpy(&m, data, sizeof(m));
+            return m.who == from && m.minutes == 0;
+        }
+        case kGroupAnswer:
+            // The answer of the world our group asks for places (we stand in its lobby beside our own).
+            return g_group.lead && g_group.phase == GroupPhase::Searching && g_group.asking &&
+                   from == g_group.asking_host;
+        case kGroupOff:
+        case kGroupBack:
+            // Our group's host while we are out of its session (home alone, our links in an extras-only lobby).
+            return !g_group.lead && g_group.phase != GroupPhase::None && from == g_group.leader;
+        case kGroupHere:
+            // A player of our group still out, until back in our world.
+            return g_group.lead && g_group.phase != GroupPhase::None && in_group(from);
+        default:
+            return false;
+    }
 }
 
 void curse_knock_tick() {

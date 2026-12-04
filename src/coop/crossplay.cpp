@@ -6,6 +6,7 @@
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "party.h"
 #include "steam_abi.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -1345,6 +1346,62 @@ void draw_watch_tick() {
                       g_draw_seen.end());
 }
 
+// ---------------------------------------------------------------- a phantom made after its arrival (shown)
+// The game makes a phantom's copy hidden: 0xEE2B10 clears chr+0x1FE bit 7, the display bit (0xE4B2C0 / 0xE6CE60 hide
+// the model without it), for chr types 1, 2 and 12. The arrival then shows it. The arriving player's game sends a Lua
+// event (packet 12: global_event.lua SummonMotion_wait). Every game runs it for that player's number; it sets the bit
+// and plays 6951, the fade-in. A Remastered member is made in our session later than a PTDE one would be
+// (manage_members), so its copy can come after that event, which then found no character. The copy then stayed hidden
+// for good: only its health bar showed (xplay21f, 21m; Remastered games did the same with PTDE invaders). So the copy
+// of a Remastered phantom that is still hidden kShowLateMs after we first saw it is shown here, once. Hiding by the
+// game later on is left alone.
+constexpr uint32_t kChrType = 0x70;
+constexpr uint32_t kChrDisplay = 0x1FE;
+constexpr uint8_t kDisplayBit = 0x80;
+constexpr ULONGLONG kShowLateMs = 5000;  // the arrival shows a copy made on time within 0.3 s (xplay21m)
+struct LateCopy {
+    uint32_t chr = 0;
+    ULONGLONG first = 0;
+    bool done = false;
+    bool seen = false;
+};
+std::vector<LateCopy> g_late;
+ULONGLONG g_next_late = 0;
+
+bool phantom_type(uint32_t type) { return type == 1 || type == 2 || type == 12; }
+
+void late_copy_tick(ULONGLONG now) {
+    if (now < g_next_late) return;
+    g_next_late = now + 500;
+    for (LateCopy& c : g_late) c.seen = false;
+    for (const party::Remote& r : party::remotes()) {
+        if (!r.chr || !present_remastered(r.steam_id)) continue;
+        auto it = std::find_if(g_late.begin(), g_late.end(), [&](const LateCopy& c) { return c.chr == r.chr; });
+        if (it == g_late.end()) {
+            g_late.push_back({});
+            it = g_late.end() - 1;
+            it->chr = r.chr;
+            it->first = now;
+        }
+        it->seen = true;
+        uint32_t type = 0;
+        uint8_t display = 0;
+        if (it->done || !read32(r.chr + kChrType, &type) || !read8(r.chr + kChrDisplay, &display)) continue;
+        if (display & kDisplayBit) {
+            it->done = true;  // shown by the game: its arrival came
+            continue;
+        }
+        if (!phantom_type(type) || now - it->first < kShowLateMs) continue;
+        it->done = true;
+        *reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(r.chr + kChrDisplay)) = display | kDisplayBit;
+        LOG_INFO("[coop] Cross-play: Remastered player %016llx's character %08X (chr type %u) was still hidden %.1f s "
+                 "after it came: its arrival came before the character was made here; shown",
+                 static_cast<unsigned long long>(r.steam_id), r.chr, type, (now - it->first) / 1000.0);
+    }
+    g_late.erase(std::remove_if(g_late.begin(), g_late.end(), [](const LateCopy& c) { return !c.seen; }),
+                 g_late.end());
+}
+
 }  // namespace
 
 void tick() {
@@ -1360,7 +1417,10 @@ void tick() {
         manage_fellows(sess);
         fill_assess(sess);
     }
-    if (!game::loading()) draw_watch_tick();
+    if (!game::loading()) {
+        draw_watch_tick();
+        late_copy_tick(GetTickCount64());
+    }
     const ULONGLONG now = GetTickCount64();
     if (now >= g_next_log) {
         g_next_log = now + 60000;

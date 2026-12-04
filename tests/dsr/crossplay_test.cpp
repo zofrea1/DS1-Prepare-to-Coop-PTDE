@@ -1242,6 +1242,27 @@ void test_message_request() {
     std::memcpy(r + 0x30, word_text, 4);
     pullitems::message_from_request(r, m);
     check(pullitems::message_ok(m, sizeof(m), me), "own request with a word into a message");
+    // The area behind it (2026-12-04): none, one, a negative MSB id, and -1 / -2 (none to the game either).
+    std::vector<uint8_t> v(m, m + sizeof(m));
+    pullitems::put_area(v, 0);
+    check(v.size() == pullitems::kMessageSize && pullitems::message_area(v.data(), v.size()) == 0,
+          "message area: none put, none read (a build before 2026-12-04 sends this)");
+    pullitems::put_area(v, 101010);
+    check(v.size() == pullitems::kMessageWithArea && pullitems::message_ok(v.data(), v.size(), me) &&
+              pullitems::message_area(v.data(), v.size()) == 101010,
+          "message area: 101010 behind the message, which still passes the check");
+    v.resize(pullitems::kMessageSize);
+    pullitems::put_area(v, static_cast<uint32_t>(-13));
+    check(pullitems::message_area(v.data(), v.size()) == static_cast<uint32_t>(-13),
+          "message area: a negative MSB id (m10_01's -13) is an area of its own");
+    v.resize(pullitems::kMessageSize);
+    pullitems::put_area(v, 0xFFFFFFFFu);
+    pullitems::put_area(v, 0xFFFFFFFEu);
+    check(v.size() == pullitems::kMessageSize, "message area: -1 and -2 are not put");
+    const uint32_t minus_one = 0xFFFFFFFFu;
+    v.resize(pullitems::kMessageWithArea);
+    std::memcpy(v.data() + pullitems::kAreaAt, &minus_one, 4);
+    check(pullitems::message_area(v.data(), v.size()) == 0, "message area: -1 behind one reads as none");
 }
 
 void test_own_list() {

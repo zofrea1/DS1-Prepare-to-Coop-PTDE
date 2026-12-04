@@ -8968,10 +8968,9 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
                                                 extra_from(m.origin, from, m.game).c_str());
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
-        pulldb::message_received(body, m.seq);
-        if (m.hops > 0) {
-            spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
-                        static_cast<uint8_t>(m.hops - 1), from);
+        pulldb::message_received(body, m.size, m.seq);
+        if (m.hops > 0) {  // as it came, the area behind it too
+            spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
         }
     } else if (m.db == kDbSpiritualStatue) {
         pulldb::statue_received(body);

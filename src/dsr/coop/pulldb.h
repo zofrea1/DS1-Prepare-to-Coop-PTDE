@@ -22,13 +22,13 @@ namespace coop::pulldb {
 bool install();
 
 // Game thread: our own messages (the game's list of those we wrote, at most its 6), each in PTDE's layout
-// (pullitems.h) with our Steam id as its author. `listed`, when given, is set when the game's list was read (then an
-// empty result means it holds none of ours).
+// (pullitems.h) with our Steam id as its author and the area it was written in behind it when that is known.
+// `listed`, when given, is set when the game's list was read (then an empty result means it holds none of ours).
 std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
 
-// Game thread: a linked game's message (pullitems::message_ok passed; `seq` its NetExtra seq), kept for our game's
-// next list.
-void message_received(const uint8_t* data, uint32_t seq);
+// Game thread: a linked game's message (pullitems::message_ok passed, `size` bytes with the area behind it if one
+// came; `seq` its NetExtra seq), kept for our game's next list.
+void message_received(const uint8_t* data, size_t size, uint32_t seq);
 
 // Game thread: a writer's list of its own messages (pullitems::own_list_read passed, `n` ids; `seq` its NetExtra seq):
 // the messages of that writer kept for our game's lists that it does not name, and that came before it, are kept no

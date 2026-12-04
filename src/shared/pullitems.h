@@ -25,6 +25,17 @@ namespace pullitems {
 //   +0x1C its place x, y, z; +0x28 its facing; +0x2C u16 its template, +0x2E u16 its word (the Blood_writing text
 //   ids); +0x30 u16, +0x32 u16 its ratings
 constexpr size_t kMessageSize = 0x34;
+// The area an item was made in (2026-12-04), a u32 its sender puts behind it (a message's at kAreaAt), as Remastered's
+// list requests ask the server area by area. Remastered's game gives its own items the area it stands in only online:
+// [0x1C8B038] +0x154, which 0x7F6510 copies from PlayerIns +0x358, the floor's collision as SetFloor (0x326B50) set
+// it: its MSB id (type data +0x38), a negative one looked up in Remastered's own tables (0x3E1980 -> 0x3E56F0, by the
+// map and the collision's index). PTDE's items have none. So each sender puts behind an item the area of the floor
+// its player stood on when the item first showed in its game's own list: Remastered PlayerIns +0x358, PTDE +0x284 (the
+// MSB id as it is, 0xDD6720; PTDE has no such tables, so a negative id stays itself). An item with none (not known, or
+// from a build before 2026-12-04) counts for its whole map.
+constexpr size_t kAreaSize = 4;
+constexpr size_t kAreaAt = kMessageSize;
+constexpr size_t kMessageWithArea = kMessageSize + kAreaSize;
 constexpr uint8_t kMessageKind = 0;  // FrpgNetDbPacket +4 on PTDE: a message (slot 1 0xBDDF30 takes kind 0 only)
 constexpr size_t kAuthorAt = 0x00, kIdAt = 0x10, kMapAt = 0x18, kPosAt = 0x1C, kAngleAt = 0x28, kTemplateAt = 0x2C,
                  kWordAt = 0x2E;
@@ -104,6 +115,27 @@ inline bool message_ok(const uint8_t* m, size_t size, uint64_t origin) {
     std::memcpy(&text, m + kTemplateAt, sizeof(text));
     std::memcpy(&word, m + kWordAt, sizeof(word));
     return id && map_ok(map) && place_ok(m + kPosAt, m + kAngleAt) && message_text_ok(text, word);
+}
+
+// An area as items carry it, 0 for none. -1 and -2 are none too: on one the game asks for no list at all (0x7F7A30
+// takes +0x154 below 0xFFFFFFFE).
+inline uint32_t area_value(uint32_t a) { return a >= 0xFFFFFFFEu ? 0 : a; }
+
+// `area` behind an item (a byte vector) when there is one.
+template <typename Bytes>
+inline void put_area(Bytes& item, uint32_t area) {
+    area = area_value(area);
+    if (!area) return;
+    const size_t at = item.size();
+    item.resize(at + kAreaSize);
+    std::memcpy(item.data() + at, &area, kAreaSize);
+}
+
+// The area behind a message (message_ok passed, `size` bytes); 0 if none came.
+inline uint32_t message_area(const uint8_t* m, size_t size) {
+    uint32_t a = 0;
+    if (size >= kMessageWithArea) std::memcpy(&a, m + kAreaAt, sizeof(a));
+    return area_value(a);
 }
 
 // A writer's own messages (NetExtra db 3, kind kOwnListKind, which is no game's packet kind and goes to no game): the

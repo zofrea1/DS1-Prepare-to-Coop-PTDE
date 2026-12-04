@@ -8230,7 +8230,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             for (uint64_t to : targets) {
                 if (to == from || to == m.origin) continue;
                 send_extra(to, kDbBloodMessage, m.kind, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), body,
-                           pullitems::kMessageSize);
+                           m.size);  // as it came, the area behind it too
             }
         }
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kOwnListKind) {
@@ -8437,6 +8437,7 @@ void carry_messages(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
+    pulldb::note_own_areas();
     if (targets.empty()) return;  // PTDE players only: the node network carries them
     bool listed = false;
     const std::vector<std::vector<uint8_t>> own = pulldb::own_messages(&listed);

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace pullitems {
@@ -103,6 +104,42 @@ inline bool message_ok(const uint8_t* m, size_t size, uint64_t origin) {
     std::memcpy(&text, m + kTemplateAt, sizeof(text));
     std::memcpy(&word, m + kWordAt, sizeof(word));
     return id && map_ok(map) && place_ok(m + kPosAt, m + kAngleAt) && message_text_ok(text, word);
+}
+
+// A writer's own messages (NetExtra db 3, kind kOwnListKind, which is no game's packet kind and goes to no game): the
+// ids of those its game's list of its own holds, sent when they change and every kOwnListEvery seconds while it plays.
+// A message erased leaves that list (PTDE 0xC78F00 -> 0xBDCCD0; Remastered 0x798040, which also asks the server to
+// remove it, 0x79D760), as does the oldest when a seventh is written (PTDE 0xBDE150, Remastered 0x7979A0). Remastered
+// games then keep it no longer for their lists, as the server listed it no more; their game's copy goes at its own
+// time, as a server message's did: after 300 s neither placed nor kept for a rating (PTDE 0xBDD930, Remastered
+// 0x79CEC0).
+//   +0x00 u32 the count (at most kOwnListMax), +0x04 u32 0, then the count's u64 ids (none 0)
+constexpr uint8_t kOwnListKind = 0x40;
+constexpr uint32_t kOwnListMax = 32;
+constexpr double kOwnListEvery = 120.0;  // as often as Remastered's message list round (its default)
+
+// The list of `n` ids (at most kOwnListMax are taken) at `out` (room for 8 + 8 * kOwnListMax bytes); its size.
+inline size_t own_list_make(const uint64_t* ids, size_t n, uint8_t* out) {
+    if (n > kOwnListMax) n = kOwnListMax;
+    const uint32_t count = static_cast<uint32_t>(n), zero = 0;
+    std::memcpy(out, &count, 4);
+    std::memcpy(out + 4, &zero, 4);
+    if (n) std::memcpy(out + 8, ids, 8 * n);
+    return 8 + 8 * n;
+}
+
+// A list's ids into `ids` (room for kOwnListMax): their count, or -1 if it is not one.
+inline int own_list_read(const uint8_t* d, size_t size, uint64_t* ids) {
+    uint32_t n = 0, zero = 0;
+    if (!d || size < 8) return -1;
+    std::memcpy(&n, d, 4);
+    std::memcpy(&zero, d + 4, 4);
+    if (n > kOwnListMax || zero || size != 8 + 8 * static_cast<size_t>(n)) return -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memcpy(ids + i, d + 8 + 8 * i, 8);
+        if (!ids[i]) return -1;
+    }
+    return static_cast<int>(n);
 }
 
 // A bloodstain: PTDE's FrpgNetBloodStainDb node packet, kind 0, its data (0x34 bytes and the replay):
@@ -312,6 +349,31 @@ inline bool statue_ok(const uint8_t* s, size_t size, uint64_t origin) {
     std::memcpy(&id, s + kIdAt, sizeof(id));
     std::memcpy(&map, s + kMapAt, sizeof(map));
     return id && map_ok(map) && place_ok(s + kPosAt, s + kAngleAt);
+}
+
+// A carried bloodstain's or wandering ghost's replay (stain_replay passed) for a log line: the replay's second and
+// third words (Remastered's ghost takes its arm style and the hands' weapon slots from the third, its ReplayData
+// +0x88: 0x4138B0, 0x4138C0, 0x4138E0), the look's first word and two bytes, its 20 equipment ids (Remastered's ghost
+// puts them into its ChrAsm one by one, 0x366390) and its body scale. Empty if the replay is not one.
+inline void look_text(const uint8_t* item, size_t size, char* out, size_t n) {
+    uint8_t r[kReplayMax];
+    if (!n) return;
+    out[0] = 0;
+    const uint32_t frames = stain_replay(item, size, r);
+    if (!frames) return;
+    const uint8_t* look = r + kReplayHead + frames * kPtdeFrame;
+    uint32_t h[2] = {}, word = 0;
+    int32_t e[20] = {};
+    float s[5] = {};
+    std::memcpy(h, r + 4, sizeof(h));
+    std::memcpy(&word, look, sizeof(word));
+    std::memcpy(e, look + 8, sizeof(e));
+    std::memcpy(s, look + kLookScaleAt + 4, sizeof(s));
+    std::snprintf(out, n,
+                  "header %08X %08X, look %08X %u %u, weapons %d %d %d %d, ammo %d %d %d %d, protectors %d %d %d %d "
+                  "%d, rings %d %d, items %d %d %d %d %d, body %.2f %.2f %.2f %.2f %.2f",
+                  h[0], h[1], word, look[4], look[5], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10],
+                  e[11], e[12], e[13], e[14], e[15], e[16], e[17], e[18], e[19], s[0], s[1], s[2], s[3], s[4]);
 }
 
 }  // namespace pullitems

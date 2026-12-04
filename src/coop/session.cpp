@@ -48,6 +48,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
 #include <mutex>
 #include <deque>
@@ -7728,6 +7729,9 @@ void sync_ptde_fellows() {
 //    each to every Remastered target it has not gone to yet, hops 2, in the node packet's layout (pullitems.h). A
 //    Remastered game's message, checked (pullitems::message_ok: well formed, its author its origin), goes into the
 //    message database as a linked game's kind-0 node packet (pulldb::add_message) and is passed on as an event is.
+//    The list of our own messages' ids (pullitems::kOwnListKind) goes too, when it changes and every 120 s while a
+//    character is loaded, so a Remastered game keeps no longer one we erased (send_own_list); a Remastered game's list
+//    is only passed on (our game's copies go at their own time, as when a PTDE writer erases one).
 //  * Our game's bloodstain (pulldb::own_stain: the last one, its replay inflated once and stored) goes as our messages
 //    do; a Remastered game's, checked whole (pullitems::stain_ok), goes into the bloodstain database as a linked
 //    game's kind-0 node packet (pulldb::add_stain) and is passed on. Between PTDE games the node network carries them.
@@ -7751,7 +7755,15 @@ void* g_trigger_send = nullptr;
 SRWLOCK g_extra_lock = SRWLOCK_INIT;
 std::vector<int32_t> g_events_out;                  // under g_extra_lock: our game's events
 std::vector<std::vector<uint8_t>> g_vagrants_out;   // under g_extra_lock: vagrants handed to a Remastered game
-uint32_t g_extra_seq = 0;
+// The first seq of this run: the seconds since 2026-01-01 times 16, so a game's seqs keep rising across its restarts
+// (while it makes fewer than 16 items a second on average). Up to 2026-12-03 they began at 1 in every run, and a
+// restarted game's first items had the (origin, seq) of items the other games had seen from its last run: their
+// extra_seen took them for copies and dropped them.
+uint32_t first_extra_seq() {
+    const long long s = static_cast<long long>(std::time(nullptr)) - 1767225600LL;  // 2026-01-01 00:00 UTC
+    return s > 0 ? static_cast<uint32_t>(s) * 16u : 0u;
+}
+uint32_t g_extra_seq = first_extra_seq();
 std::set<std::pair<uint64_t, uint32_t>> g_extra_seen;
 std::deque<std::pair<uint64_t, uint32_t>> g_extra_order;
 SRWLOCK g_link_lock = SRWLOCK_INIT;
@@ -8086,12 +8098,40 @@ std::string extra_from(uint64_t origin, uint64_t from, uint8_t game) {
     return who;
 }
 
-// A NetExtra from a Remastered game (game thread).
+// An online extra from a game we do not know as linked with ours: dropped, with one line for each such game.
+void dropped_before_link(uint64_t from) {
+    static std::set<uint64_t> told;
+    if (told.size() >= 64 || !told.insert(from).second) return;
+    LOG_INFO("[net] An online extra from %s (%016llx) came before we knew its game linked with ours: dropped (a "
+             "game sends its own items again for a few minutes)", steam::persona(from).c_str(),
+             static_cast<unsigned long long>(from));
+}
+
+// A wandering ghost's look for a line, when it differs from the last one logged for `who` (at most 12 lines in all):
+// Remastered games showed PTDE players' ghosts without their armour, with their weapons (49ca870's run), and the
+// sender's and the receiver's lines compare the looks.
+void ghost_look_line(const std::string& what, uint64_t who, const uint8_t* item, size_t size) {
+    static std::map<uint64_t, std::string> last;
+    static int lines = 0;
+    if (lines >= 12) return;
+    char t[512];
+    pullitems::look_text(item, size, t, sizeof(t));
+    if (!t[0] || last[who] == t) return;
+    last[who] = t;
+    ++lines;
+    LOG_INFO("[net] The look of %s: %s", what.c_str(), t);
+}
+
+// A NetExtra from a Remastered game (game thread). Only from a game we are linked with: one we chose, or one whose
+// lobby names us (link_accepts reads the last link search's lobbies, as for its P2P session), never another.
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     NetExtraMsg m{};
     if (size < sizeof(m)) return;
     std::memcpy(&m, data, sizeof(m));
-    if (!is_extra_target(from)) return;  // not a Remastered game we are linked with
+    if (!is_extra_target(from) && !link_accepts(from)) {
+        dropped_before_link(from);
+        return;
+    }
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;
     const uint8_t* body = data + sizeof(m);
@@ -8145,6 +8185,19 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
                            pullitems::kMessageSize);
             }
         }
+    } else if (m.db == kDbBloodMessage && m.kind == pullitems::kOwnListKind) {
+        // A Remastered writer's list of its own messages: for Remastered games (our game's copies go at their own
+        // time), so only passed on, if well formed.
+        uint64_t ids[pullitems::kOwnListMax];
+        if (m.hops == 0 || pullitems::own_list_read(body, m.size, ids) < 0) return;
+        AcquireSRWLockShared(&g_link_lock);
+        const std::set<uint64_t> targets = g_extra_targets;
+        ReleaseSRWLockShared(&g_link_lock);
+        for (uint64_t to : targets) {
+            if (to == from || to == m.origin) continue;
+            send_extra(to, kDbBloodMessage, m.kind, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), body,
+                       m.size);
+        }
     } else if (m.db == kDbWanderingGhost && m.kind == pullitems::kGhostKind) {
         static int lines = 0;
         // A malformed ghost (its replay too, which PTDE's player trusts), or one not its origin's own, is dropped.
@@ -8157,6 +8210,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         const bool ok = pulldb::add_ghost(body, m.size);
         netlog::extra_arrived("WanderingGhost");
+        ghost_look_line("a wandering ghost from " + extra_from(m.origin, from, m.game), m.origin, body, m.size);
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
@@ -8231,12 +8285,83 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     }
 }
 
-// Our own messages, once a second: each to every Remastered target it has not gone to yet (one seq for it, so a game
-// that had it passed on drops a second copy). A message gone from the game's list (a seventh written) goes no more.
+// Whether `to` takes our extras now: a player of our session (crossplay told us of it), or a game whose lobby names us
+// (it chose us). A game we chose learns that from our lobby at its next link search (kLinkPick).
+bool knows_us(uint64_t to) {
+    if (g_cross_peers.count(to)) return true;
+    AcquireSRWLockShared(&g_link_lock);
+    const auto it = g_link_names.find(to);
+    const bool named = it != g_link_names.end() && names_us(it->second);
+    ReleaseSRWLockShared(&g_link_lock);
+    return named;
+}
+
+// Our own items go to each Remastered target with one seq for each item, so a game that has it (passed on, or sent
+// before) drops another copy (extra_seen). A game takes extras only from games it knows are linked with it (on_extra),
+// and one we chose knows it only from its next link search: until it is known to have linked back (knows_us), an item
+// goes to it again 30, 90 and 180 s after the first send. Up to 2026-12-03 an item went once, and one that came before
+// the game knew was lost (49ca870's run: two of Warpage's messages at 21:15:11, dropped by Chimpkusha's Remastered
+// game).
+struct OwnSend {
+    int sends = 0;
+    double at = 0;
+};
 struct OwnItem {
     uint32_t seq = 0;
-    std::set<uint64_t> sent;
+    std::map<uint64_t, OwnSend> sent;  // by target
 };
+constexpr double kOwnAgain[3] = {30.0, 60.0, 90.0};  // the waits before the sends again
+
+// 1: the item's first send to `to`; 2: a send again; 0: none now.
+int own_due(OwnItem& o, uint64_t to) {
+    OwnSend& s = o.sent[to];
+    if (!s.sends) {
+        s.sends = 1;
+        s.at = now();
+        return 1;
+    }
+    if (s.sends > 3 || now() - s.at < kOwnAgain[s.sends - 1]) return 0;
+    if (knows_us(to)) {
+        s.sends = 4;
+        return 0;
+    }
+    ++s.sends;
+    s.at = now();
+    return 2;
+}
+
+// The ids of our own messages (pullitems::kOwnListKind) to every Remastered target when they change and every
+// kOwnListEvery seconds, with a new seq each time: a Remastered game keeps for its lists only those of ours the newest
+// list names. One we erase (0xC78F00 -> 0xBDCCD0), or the oldest when a seventh is written (0xBDE150), leaves our
+// game's list, and our game sends it no more: a PTDE game's copy goes at its own time (300 s neither placed nor kept
+// for a rating, 0xBDD930), and so does a Remastered game's, which was put back at each list round until 2026-12-03
+// (49ca870's run: Warpage's "Here!", erased at 21:19:51). Only while a character is loaded: the list is the
+// character's, from its save.
+void send_own_list(const std::set<uint64_t>& targets, const std::set<uint64_t>& ids) {
+    static std::set<uint64_t> sent_ids;
+    static double sent_at = -1e9;
+    static bool sent = false;
+    if (sent && ids == sent_ids && now() - sent_at < pullitems::kOwnListEvery) return;
+    const std::vector<uint64_t> v(ids.begin(), ids.end());
+    uint8_t body[8 + 8 * pullitems::kOwnListMax];
+    const size_t size = pullitems::own_list_make(v.data(), v.size(), body);
+    const uint32_t seq = ++g_extra_seq;
+    const uint64_t me = steam::self();
+    for (uint64_t to : targets) {
+        send_extra(to, kDbBloodMessage, pullitems::kOwnListKind, me, kGamePtde, seq, 2, body, size);
+    }
+    if (sent && ids != sent_ids) {
+        LOG_INFO("[net] Our own messages: %u in our game's list now (%u before); the list went to %u Remastered "
+                 "game(s), which keep no longer the ones it does not name", static_cast<unsigned>(ids.size()),
+                 static_cast<unsigned>(sent_ids.size()), static_cast<unsigned>(targets.size()));
+    }
+    sent = true;
+    sent_ids = ids;
+    sent_at = now();
+}
+
+// Our own messages, once a second: each to every Remastered target (own_due). A message gone from the game's list (a
+// seventh written, or erased) goes no more.
 std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
 
 void carry_messages(const std::set<uint64_t>& targets) {
@@ -8244,7 +8369,8 @@ void carry_messages(const std::set<uint64_t>& targets) {
     if (now() - last < 1.0) return;
     last = now();
     if (targets.empty()) return;  // PTDE players only: the node network carries them
-    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
+    bool listed = false;
+    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages(&listed);
     std::set<uint64_t> ids;
     const uint64_t me = steam::self();
     for (const auto& m : own) {
@@ -8253,26 +8379,31 @@ void carry_messages(const std::set<uint64_t>& targets) {
         ids.insert(id);
         OwnItem& o = g_own_messages[id];
         if (!o.seq) o.seq = ++g_extra_seq;
-        size_t n = 0;
+        unsigned n = 0, again = 0;
         for (uint64_t to : targets) {
-            if (!o.sent.insert(to).second) continue;
+            const int due = own_due(o, to);
+            if (!due) continue;
             send_extra(to, kDbBloodMessage, pullitems::kMessageKind, me, kGamePtde, o.seq, 2, m.data(), m.size());
-            ++n;
+            ++(due == 1 ? n : again);
         }
+        uint32_t map = 0;
+        std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
         if (n) {
-            uint32_t map = 0;
-            std::memcpy(&map, m.data() + pullitems::kMapAt, sizeof(map));
             LOG_INFO("[net] Our message in m%02u_%02u went to %u Remastered game(s) too", map >> 24, (map >> 16) & 0xFF,
-                     static_cast<unsigned>(n));
+                     n);
+        }
+        if (again) {
+            LOG_INFO("[net] Our message in m%02u_%02u went again to %u Remastered game(s) that may not know our link "
+                     "yet", map >> 24, (map >> 16) & 0xFF, again);
         }
     }
     for (auto it = g_own_messages.begin(); it != g_own_messages.end();) {
         it = ids.count(it->first) ? std::next(it) : g_own_messages.erase(it);
     }
+    if (listed && game::in_game() && !game::loading()) send_own_list(targets, ids);
 }
 
-// Our own bloodstain, once a second, as our messages: to every Remastered target it has not gone to yet. A new
-// death's replaces it.
+// Our own bloodstain, once a second, as our messages: to every Remastered target (own_due). A new death's replaces it.
 OwnItem g_own_stain;
 uint64_t g_own_stain_id = 0;
 
@@ -8291,21 +8422,27 @@ void carry_stains(const std::set<uint64_t>& targets) {
         g_own_stain.seq = ++g_extra_seq;
     }
     const uint64_t me = steam::self();
-    size_t n = 0;
+    unsigned n = 0, again = 0;
     for (uint64_t to : targets) {
-        if (!g_own_stain.sent.insert(to).second) continue;
+        const int due = own_due(g_own_stain, to);
+        if (!due) continue;
         send_extra(to, kDbBloodStain, pullitems::kStainKind, me, kGamePtde, g_own_stain.seq, 2, s.data(), s.size());
-        ++n;
+        ++(due == 1 ? n : again);
     }
+    uint32_t map = 0;
+    std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
     if (n) {
-        uint32_t map = 0;
-        std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
         LOG_INFO("[net] Our bloodstain in m%02u_%02u went to %u Remastered game(s) too (%u bytes with its replay)",
-                 map >> 24, (map >> 16) & 0xFF, static_cast<unsigned>(n), static_cast<unsigned>(s.size()));
+                 map >> 24, (map >> 16) & 0xFF, n, static_cast<unsigned>(s.size()));
+    }
+    if (again) {
+        LOG_INFO("[net] Our bloodstain in m%02u_%02u went again to %u Remastered game(s) that may not know our link "
+                 "yet", map >> 24, (map >> 16) & 0xFF, again);
     }
 }
 
-// Our newest wandering ghost, once a second, as our bloodstain: to every Remastered target it has not gone to yet.
+// Our newest wandering ghost, once a second: to every Remastered target it has not gone to yet, once (the next one,
+// 25 s on, replaces it).
 OwnItem g_own_ghost;
 uint64_t g_own_ghost_id = 0;
 
@@ -8322,11 +8459,12 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
         g_own_ghost_id = id;
         g_own_ghost = OwnItem{};
         g_own_ghost.seq = ++g_extra_seq;
+        ghost_look_line("our wandering ghost", steam::self(), g.data(), g.size());
     }
     const uint64_t me = steam::self();
     size_t n = 0;
     for (uint64_t to : targets) {
-        if (!g_own_ghost.sent.insert(to).second) continue;
+        if (!g_own_ghost.sent.emplace(to, OwnSend{1, now()}).second) continue;
         send_extra(to, kDbWanderingGhost, pullitems::kGhostKind, me, kGamePtde, g_own_ghost.seq, 2, g.data(),
                    g.size());
         ++n;
@@ -8354,8 +8492,8 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
     }
 }
 
-// Our curse statues, once a second, as our messages: each to every Remastered target it has not gone to yet. The
-// Remastered games' statues are handed to our game again every 20 s.
+// Our curse statues, once a second, as our messages: each to every Remastered target (own_due). The Remastered games'
+// statues are handed to our game again every 20 s.
 std::map<uint64_t, OwnItem> g_own_statues;  // game thread: by the statue's id
 
 void carry_statues(const std::set<uint64_t>& targets) {
@@ -8373,17 +8511,22 @@ void carry_statues(const std::set<uint64_t>& targets) {
         std::memcpy(&id, s.data() + pullitems::kIdAt, sizeof(id));
         OwnItem& own = g_own_statues[id];
         if (!own.seq) own.seq = ++g_extra_seq;
-        size_t n = 0;
+        unsigned n = 0, again = 0;
         for (uint64_t to : targets) {
-            if (!own.sent.insert(to).second) continue;
+            const int due = own_due(own, to);
+            if (!due) continue;
             send_extra(to, kDbSpiritualStatue, pullitems::kStatueKind, me, kGamePtde, own.seq, 2, s.data(), s.size());
-            ++n;
+            ++(due == 1 ? n : again);
         }
+        uint32_t map = 0;
+        std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
         if (n) {
-            uint32_t map = 0;
-            std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
             LOG_INFO("[net] Our curse statue in m%02u_%02u went to %u Remastered game(s) too", map >> 24,
-                     (map >> 16) & 0xFF, static_cast<unsigned>(n));
+                     (map >> 16) & 0xFF, n);
+        }
+        if (again) {
+            LOG_INFO("[net] Our curse statue in m%02u_%02u went again to %u Remastered game(s) that may not know our "
+                     "link yet", map >> 24, (map >> 16) & 0xFF, again);
         }
     }
 }

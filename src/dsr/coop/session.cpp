@@ -363,7 +363,7 @@ double g_forest_next = 0;           // when the next search of that kind may beg
 std::string g_forest_map = "0C00";  // the host's map that calls (m12_00; diagnostics can change it)
 std::string g_forest_host;          // diagnostics: only a world whose host's name holds this
 int g_test_invader = 0;           // diagnostics: the host counts this many invaders that are not there (fakeinvader N)
-std::string g_test_target;        // diagnostics: our next invasion only takes a world whose host's name holds this
+std::string g_test_target;        // diagnostics: our next invasion or join: only a world whose host's name holds this
 // A test machine's search that test_search_held keeps from being made (no orb or eye is used up).
 constexpr const wchar_t* kMsgTestNoHosts = L"A test machine: no test host is named (testhosts HOST), so no world is "
                                            L"searched";
@@ -4456,6 +4456,13 @@ void join_world(uint64_t pick) {
 // The most worlds of one search named in the log (a search returns up to 50).
 constexpr int kWorldsLogged = 12;
 
+// What a guest search is, for the test guard's lines (test_worlds, test_search_held).
+const char* search_what() {
+    if (g_protect) return "A blade's search";
+    if (g_invade) return g_forest ? "A Forest Hunter's search" : "An invasion";
+    return "A join";
+}
+
 void issue_search() {
     const int gen = ++g_search_gen;
     ++g_search_waves;
@@ -4485,11 +4492,9 @@ void issue_search() {
             if (++described > kWorldsLogged) return;
             LOG_INFO("[coop] World found: %s: %s", describe_world(l).c_str(), what.c_str());
         };
-        // A test machine's invasion or blade takes the named hosts' worlds only, before anything else: never a
-        // stranger's, also not to knock on a world of another version (test_worlds).
-        if (g_invade || g_protect) {
-            test_worlds(&found, g_protect ? "A blade's search" : g_forest ? "A Forest Hunter's search" : "An invasion");
-        }
+        // A test machine's search takes the named hosts' worlds only, before anything else: never a stranger's, also
+        // not to knock on a world of another version (test_worlds). A join's also needs our password, as always.
+        test_worlds(&found, search_what());
         // A world that takes no invaders at all (AllowInvaders off, or an older host's boss fight) is left out.
         if (g_invade) {
             for (uint64_t l : found) {
@@ -4655,8 +4660,7 @@ void guest_search() {
     g_search_waves = 0;
     g_refusals = Refusals{};
     set_step(Step::Searching);
-    if ((g_invade || g_protect) &&
-        test_search_held(g_protect ? "A blade's search" : g_forest ? "A Forest Hunter's search" : "An invasion")) {
+    if (test_search_held(search_what())) {
         finish(g_protect_quiet || g_forest_quiet ? L"" : kMsgTestNoHosts);
         return;
     }
@@ -12529,12 +12533,14 @@ bool knock_active() {
 // Tests (2.9.0): a machine whose remote control is on (test_eye_guard, from stress.cpp; never in a release build, whose
 // remote control is a stub or off) takes from a search only the worlds of the hosts a test named, and makes none while
 // none is named: every invasion (the Chaos Eye Orb's, the Red Eye Orbs', the Dragon Eye's, alone or a host's group
-// invasion), every blade of the Darkmoon's and Forest Hunter's search (the Blue Eye Orb, the covenant summons) and the
-// Eye of Death's knocks. None of these searches has a password, so a test machine could invade, ask or curse any
-// world: a stranger's (a 2.9.0 PTDE build speaks protocol 9 with 2.8.0's worlds; xplay21: a menu orb's group search
-// counted strangers' worlds with room) or the user's Deck when it hosts. The hosts: `testhosts HOST[,HOST]` (or
-// `eyehosts`, `eye HOST`, test_eye_hosts), kept until named again; `coopinvade HOST` takes that host alone, for that
-// invasion (g_test_target). Nothing is used up by a search held: the orbs never are, the Eye of Death is taken after.
+// invasion), every blade of the Darkmoon's and Forest Hunter's search (the Blue Eye Orb, the covenant summons), the
+// Eye of Death's knocks, and every co-op join (the Crystal Eye Orb, coopjoin). None of the others has a password, and a
+// join's is empty unless set, so a test machine could invade, ask, curse or join any world: a stranger's (a 2.9.0 PTDE
+// build speaks protocol 9 with 2.8.0's worlds; xplay21: a menu orb's group search counted strangers' worlds with room)
+// or the user's Deck when it hosts. A join still needs our password too. The hosts: `testhosts HOST[,HOST]` (or
+// `eyehosts`, `eye HOST`, test_eye_hosts), kept until named again; `coopinvade HOST` / `coopjoin HOST` take that host
+// alone, for that invasion or join (g_test_target). Nothing is used up by a search held: the orbs never are, the Eye of
+// Death is taken after.
 namespace {
 bool g_test_eye_guard = false;
 std::string g_test_eye_hosts;  // lower case, comma-separated parts of host names
@@ -12563,8 +12569,9 @@ bool test_eye_host(uint64_t lobby) {
 void test_eye_guard() {
     if (g_test_eye_guard) return;
     g_test_eye_guard = true;
-    LOG_INFO("[diag] A test machine (the remote control is on): invasions, group invasions, blades, Forest Hunters and "
-             "the Eye of Death take only the worlds of the hosts `testhosts HOST[,HOST]` names, none while none is");
+    LOG_INFO("[diag] A test machine (the remote control is on): joins, invasions, group invasions, blades, Forest "
+             "Hunters and the Eye of Death take only the worlds of the hosts `testhosts HOST[,HOST]` names, none while "
+             "none is");
 }
 
 void test_eye_hosts(const char* hosts) {
@@ -12588,7 +12595,7 @@ bool test_search_held(const char* what) {
 void test_worlds(std::vector<uint64_t>* found, const char* what) {
     if (!g_test_eye_guard && g_test_target.empty()) return;
     const size_t all = found->size();
-    const std::string want = g_test_target;  // coopinvade HOST: that host alone
+    const std::string want = g_test_target;  // coopinvade / coopjoin HOST: that host alone
     found->erase(std::remove_if(found->begin(), found->end(),
                                 [&want](uint64_t l) {
                                     return want.empty() ? !test_eye_host(l)
@@ -12894,6 +12901,12 @@ void test_invade(const char* host) {
     g_test_target = host ? host : "";
     for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     invade();
+}
+
+void test_join(const char* host) {
+    g_test_target = host ? host : "";
+    for (char& c : g_test_target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    join();
 }
 
 // The 32-bit words of [base + from, base + to) as floats where they read as ordinary numbers, for the log.

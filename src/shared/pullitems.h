@@ -28,6 +28,18 @@ constexpr uint8_t kMessageKind = 0;  // FrpgNetDbPacket +4 on PTDE: a message (s
 constexpr size_t kAuthorAt = 0x00, kIdAt = 0x10, kMapAt = 0x18, kPosAt = 0x1C, kAngleAt = 0x28, kTemplateAt = 0x2C,
                  kWordAt = 0x2E;
 
+// A game's own message, as its database keeps our write requests (PTDE 0xBDE060, 0x40 bytes; Remastered 0x50, the
+// same up to +0x38): +0x00 the author, +0x10 the id, +0x18 the map, +0x1C a u32 the node packet does not carry (the
+// item made from a node packet holds -1 there: PTDE 0xBDBB60), +0x20 the place, +0x2C the facing, +0x30 the template,
+// +0x32 the word, +0x34 and +0x36 the ratings. Into the node packet's layout (kMessageSize bytes at `m`).
+constexpr size_t kRequestRead = 0x38;  // a request read up to its ratings
+inline void message_from_request(const uint8_t* r, uint8_t* m) {
+    std::memcpy(m, r, kPosAt);                // author, id, map
+    std::memcpy(m + kPosAt, r + 0x20, 12);    // place
+    std::memcpy(m + kAngleAt, r + 0x2C, 4);   // facing
+    std::memcpy(m + kTemplateAt, r + 0x30, 8);  // template, word, ratings
+}
+
 // The author's 16 hex digits for a Steam id.
 inline void put_author(uint8_t* out, uint64_t id) {
     static const char kHex[] = "0123456789abcdef";

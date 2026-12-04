@@ -1166,6 +1166,42 @@ void test_statues() {
     check(!pullitems::statue_ok(bad, sizeof(bad), me), "statue of no id refused");
 }
 
+// Our own message as the game keeps it (a write request: PTDE 0xBDE060, Remastered's the same up to +0x38), put into
+// the node packet's layout. xplay21h: PTDE sent the request's first 0x34 bytes as they were, 4 bytes off from the
+// place on, and no own message passed the check.
+void test_message_request() {
+    const uint64_t me = 0x0110000140B556CEull;
+    uint8_t r[0x40] = {};
+    pullitems::put_author(r, me);
+    const uint64_t id = 0x0000000100000007ull;
+    const uint32_t map = 0x0A010000, extra = 0xFFFFFFFF;
+    const float place[3] = {41.25f, -3.5f, 102.75f}, angle = 1.5f;
+    const uint16_t text[4] = {10010, 0xFFFF, 0, 0};  // "Here!" (no word), no ratings
+    std::memcpy(r + 0x10, &id, 8);
+    std::memcpy(r + 0x18, &map, 4);
+    std::memcpy(r + 0x1C, &extra, 4);
+    std::memcpy(r + 0x20, place, 12);
+    std::memcpy(r + 0x2C, &angle, 4);
+    std::memcpy(r + 0x30, text, 8);
+    uint8_t m[pullitems::kMessageSize] = {};
+    pullitems::message_from_request(r, m);
+    check(pullitems::message_ok(m, sizeof(m), me), "own request into a message");
+    float got[3] = {}, a = 0;
+    uint16_t t = 0;
+    std::memcpy(got, m + pullitems::kPosAt, 12);
+    std::memcpy(&a, m + pullitems::kAngleAt, 4);
+    std::memcpy(&t, m + pullitems::kTemplateAt, 2);
+    check(std::memcmp(m, r, 0x1C) == 0 && got[0] == place[0] && got[1] == place[1] && got[2] == place[2] &&
+              a == angle && t == 10010,
+          "own request: author, id, map, place, facing and text where the packet has them");
+    // The request's first 0x34 bytes as they were (up to the fix): the u32 at +0x1C read as x (-1: no number).
+    check(!pullitems::message_ok(r, pullitems::kMessageSize, me), "own request taken as a packet refused");
+    const uint16_t word_text[2] = {10000, 30005};  // "**** ahead" with a word
+    std::memcpy(r + 0x30, word_text, 4);
+    pullitems::message_from_request(r, m);
+    check(pullitems::message_ok(m, sizeof(m), me), "own request with a word into a message");
+}
+
 }  // namespace
 
 int main() {
@@ -1189,6 +1225,7 @@ int main() {
     test_stains();
     test_ghosts();
     test_statues();
+    test_message_request();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

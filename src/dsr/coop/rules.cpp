@@ -1380,6 +1380,34 @@ bool talk_flag(int id) {
            std::binary_search(std::begin(kCovenantJoinFlags), std::end(kCovenantJoinFlags), id);
 }
 
+// The shops' limited stock: a ShopLineupParam row with an eventFlag (129 rows, 117 flags; 121 sell one, eight sell
+// 3-13) counts what was bought in the eight flags from its eventFlag up, bit i in eventFlag + i (0x6D2E90 reads
+// them, 0x6D2F30 writes them; PTDE 0xC51A20 / 0xC519D0). A quantity-1 row's first flag on is "sold out". They
+// are in each map's x7000 block (11007xxx-11807xxx), the same numbers in both games. Purchases are each player's own:
+// shared, one player's purchase sold the item out for everyone (a player's report, 2026-12-04). Not shared now; a
+// co-op guest's shop reads them in its own world (guest_flag_answer), where its own purchases are kept
+// (after_set_flag), as the talk flags above. The map events that use them (both games' scripts, 2026-12-04): common
+// 8300 sets a row's flag when the player has the item already, 819 keeps the two Repairbox rows together, 721-724 and
+// 728 count a teacher's stock bought (personal_flag), and five boss events clear the stock that their boss unlocks
+// (Domhnall's armour sets, 11807020-11807240, and the DLC's 11217060-11217090, which the new game's common event 50
+// locks): that unlock goes home with the boss (note_boss_brought).
+bool shop_flag(int id) {
+    static constexpr int kStock[] = {
+        11007000, 11007010, 11007020, 11017020, 11017030, 11017040, 11017050, 11017060, 11017070, 11017080, 11017090,
+        11017100, 11017110, 11017120, 11017130, 11017140, 11017150, 11017160, 11017170, 11017180, 11017190, 11027020,
+        11027040, 11027050, 11027090, 11027100, 11027130, 11027140, 11027150, 11027160, 11027170, 11027180, 11027190,
+        11027200, 11027210, 11027220, 11027230, 11027240, 11027260, 11027270, 11027280, 11027290, 11207000, 11207010,
+        11207020, 11207030, 11207040, 11217000, 11217010, 11217020, 11217060, 11217070, 11217080, 11217090, 11217100,
+        11307000, 11307010, 11307020, 11407000, 11407030, 11407040, 11407050, 11407060, 11407070, 11407080, 11407090,
+        11407100, 11407120, 11407130, 11407140, 11407150, 11407160, 11407170, 11407180, 11407190, 11507030, 11507040,
+        11607000, 11607020, 11607030, 11607050, 11607060, 11607080, 11607110, 11607120, 11607130, 11707000, 11707010,
+        11707020, 11707030, 11707040, 11707050, 11707060, 11707070, 11707090, 11707100, 11707110, 11807020, 11807030,
+        11807040, 11807050, 11807060, 11807070, 11807080, 11807090, 11807100, 11807110, 11807120, 11807130, 11807170,
+        11807180, 11807190, 11807200, 11807210, 11807220, 11807230, 11807240};
+    const int* p = std::upper_bound(std::begin(kStock), std::end(kStock), id);
+    return p != std::begin(kStock) && id - p[-1] < 8;
+}
+
 // A flag the games keep setting against each other is not world progress either: each game works it out from
 // its own player. 11815396 ("the player is in the Asylum Demon's arena", set and cleared by the network-sync-off
 // events 11815394/11815395 from the local player's position) went back and forth about 130 times a second
@@ -1404,7 +1432,7 @@ void note_flag_change(int id) {
 // scripts' own (talk_flag). (4047, which two of Remastered's boss events raise (D57), is among the first.)
 bool shared_flag(int id) {
     return id >= 0 && !(id >= 4000 && id <= 4999) && !personal_flag(id) && !player_flag_group(id) &&
-           !talk_flag(id) && !g_contested.count(id);
+           !talk_flag(id) && !shop_flag(id) && !g_contested.count(id);
 }
 
 // The map event whose instruction is running: the EMEVD dispatcher (0x7CDCE0: rcx, xmm1 dt, r8 = the event; its only
@@ -1549,6 +1577,23 @@ int g_npc_aligned = -1;
 
 std::set<uintptr_t> g_unaligned_events;  // map events that made a step that did not line up (not done at home)
 
+// A boss's defeat that came home from the host's world and was not there yet brings home the stock its run unlocks
+// (shop_flag): Domhnall's armour of that boss, which the run's Set Event Flag off frees. Witnessed offs stay in the
+// host's world otherwise, and a boss already dead at home keeps its stock as bought. The defeat may arrive first as the
+// host's change (apply_remote_flag) and then from our copy's run of the boss's event; both within a minute count.
+std::map<int, ULONGLONG> g_bosses_brought;
+uintptr_t g_unlock_run = 0;  // the taken run that brought a boss's defeat home
+
+void note_boss_brought(int id, bool from_run) {
+    const ULONGLONG now = GetTickCount64();
+    if (!game::flag(id)) g_bosses_brought[id] = now;  // our own world's store is active here
+    const auto it = g_bosses_brought.find(id);
+    if (from_run && g_cur_event && it != g_bosses_brought.end() && now - it->second < 60000) {
+        g_unlock_run = g_cur_event;
+        LOG_INFO("[coop] Boss flag %d came home from the host's world: the stock its run unlocks comes too", id);
+    }
+}
+
 namespace {
 int npc_alignment(int id) {
     if (id < 1000 || id > 1999 || !g_state.guest || g_state.invader || !seamless_rules()) return -1;
@@ -1663,8 +1708,9 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
     if (witnessed) {
         const bool boss = world::boss_defeat_flag(id);
         const bool npc_step = id >= 1000 && id <= 1999 && g_npc_aligned == 1;
-        if (!boss && (g_state.invader || !(world::goes_home_witnessed(id) || npc_step))) return;
-        if (!npc_step && (!(value & 0xFF) || script_cleared_flag(id))) {
+        const bool unlock = from_run && !(value & 0xFF) && shop_flag(id) && g_unlock_run == g_cur_event;
+        if (!unlock && !boss && (g_state.invader || !(world::goes_home_witnessed(id) || npc_step))) return;
+        if (!unlock && !npc_step && (!(value & 0xFF) || script_cleared_flag(id))) {
             static int lines = 0;
             if (++lines <= 40) {
                 LOG_INFO("[coop] Flag %d %s in the host's world, from %s: not taken home (%s)", id,
@@ -1701,6 +1747,7 @@ void after_set_flag(uintptr_t efm, int id, uint32_t value) {
             }
             --g_flag_quiet;
         }
+        if (witnessed && (value & 0xFF) && world::boss_defeat_flag(id)) note_boss_brought(id, from_run);
         call_set_flag(efm, id, value & 0xFF);
         if (value & 0xFF) set_home_needs(efm, id);
     }
@@ -5529,6 +5576,8 @@ constexpr uintptr_t kItemFlag = 0x28;         // PTDE 0x18
 constexpr uintptr_t kRetTalkRow = 0x4DC4DF;    // PTDE 0x00FCF7D6: AddTalkListData (talk command 1:19), row flag
 constexpr uintptr_t kRetTalkRow2 = 0x4DC4C2;   // Remastered only: AddTalkListData's other read (D61)
 constexpr uintptr_t kRetTalkFlag = 0x4D9159;   // PTDE 0x00D4966C: GetEventFlag (talk function 15)
+// The shop's read of a row's stock (0x6D2E90 through the wrapper 0x4F57A0: shop_flag), the only one. PTDE 0x00C51A51.
+constexpr uintptr_t kRetShopStock = 0x6D2EEC;
 constexpr int kCharacterFlags[] = {11810000, 250, 251, 252, 257, 258, 719};
 
 bool character_flag(int id) {
@@ -5650,6 +5699,17 @@ int guest_flag_answer(uintptr_t ret, int id) {
         if (reported.size() < 40 && reported.insert(id * 2 + (on ? 1 : 0)).second) {
             LOG_INFO("[coop] Talk: flag %d is %s in our own world (an NPC's memory of our talks; our copy of the "
                      "host's world has it %s)", id, on ? "on" : "off", game::flag(id) ? "on" : "off");
+        }
+        return on ? 1 : 2;
+    }
+    // The shops' limited stock (shop_flag): what the guest bought, in its own world.
+    if (ret == va(kRetShopStock) && shop_flag(id) && seamless_rules()) {
+        bool on = false;
+        if (!own_flag(id, &on)) return 0;
+        static std::set<int> reported;
+        if (reported.size() < 40 && reported.insert(id * 2 + (on ? 1 : 0)).second) {
+            LOG_INFO("[coop] Shop: stock flag %d is %s in our own world (our copy of the host's world has it %s)", id,
+                     on ? "on" : "off", game::flag(id) ? "on" : "off");
         }
         return on ? 1 : 2;
     }

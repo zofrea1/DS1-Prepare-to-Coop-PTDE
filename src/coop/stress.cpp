@@ -61,7 +61,7 @@ volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
 volatile LONG g_barlist_req = 0;  // barlist
 // Covenant tests (2.8.0), done on the game thread: 1 deed (a = which, b = units, c = forest), 2 curse (a = seconds),
 // 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's use; text = the hosts it may knock on,
-// "" those named before), 5 join, 6 invade, 18 eyehosts (text = those hosts, named only).
+// "" those named before), 5 join, 6 invade, 18 testhosts / eyehosts (text = those hosts, named only).
 volatile LONG g_cov_req = 0;
 volatile LONG g_cov_a = 0, g_cov_b = 0, g_cov_c = 0;
 char g_cov_text[64] = "";
@@ -929,21 +929,22 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "vow: in the log");
         return true;
     }
-    if (std::strcmp(cmd, "eye") == 0 || std::strcmp(cmd, "eyehosts") == 0) {
-        // eye [HOSTS]: the Eye of Death used now; eyehosts HOSTS: named only, for a use by hand. HOSTS (parts of host
-        // names, comma-separated) are the only worlds this machine's eye knocks on, kept until named again; while none
-        // is named it knocks on none (session::test_eye_guard: a test never curses a stranger's world or the Deck).
+    if (std::strcmp(cmd, "eye") == 0 || std::strcmp(cmd, "eyehosts") == 0 || std::strcmp(cmd, "testhosts") == 0) {
+        // eye [HOSTS]: the Eye of Death used now; testhosts HOSTS (or eyehosts): named only. HOSTS (parts of host
+        // names, comma-separated) are the only worlds this machine's searches take, kept until named again: every
+        // invasion, group invasion, blade, Forest Hunter and Eye of Death; while none is named none is searched
+        // (session::test_eye_guard: a test never invades, asks or curses a stranger's world or the Deck).
         char hosts[64] = "";
         sscanf_s(line, "%*s %63s", hosts, static_cast<unsigned>(sizeof(hosts)));
         const bool use = cmd[3] == 0;
         if (!use && !hosts[0]) {
-            std::snprintf(reply, size, "eyehosts: name the hosts (eyehosts HOST[,HOST])");
+            std::snprintf(reply, size, "%s: name the hosts (%s HOST[,HOST])", cmd, cmd);
             return true;
         }
         strncpy_s(g_cov_text, hosts, _TRUNCATE);
         InterlockedExchange(&g_cov_req, use ? 4 : 18);
         std::snprintf(reply, size, "%s %s: %s", cmd, hosts[0] ? hosts : "(the hosts named before)",
-                      use ? "the Eye of Death used (see the log)" : "the only hosts the eye knocks on");
+                      use ? "the Eye of Death used (see the log)" : "the only hosts this machine's searches take");
         return true;
     }
     if (std::strcmp(cmd, "coophost") == 0 || std::strcmp(cmd, "coopleave") == 0) {

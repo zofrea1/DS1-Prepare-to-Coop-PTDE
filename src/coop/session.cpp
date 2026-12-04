@@ -8057,6 +8057,29 @@ bool add_event(int32_t id) {
     return true;
 }
 
+// Who an online extra is from, for a log line: its origin by the name Steam knows it by (else by its id), with its id
+// and edition, and "via <name>" when another game passed it on to us. Up to 2026-12-03 the lines named the game it
+// came through with the origin's id and edition (xplay21j: the Deck's bloodstain read "from Zofrea2 (<the Deck's id>,
+// Remastered)").
+std::string extra_from(uint64_t origin, uint64_t from, uint8_t game) {
+    const auto name = [](uint64_t id) {
+        const std::string n = steam::persona(id);
+        return n.empty() || n == "?" || n == "[unknown]" ? std::string() : n;
+    };
+    char id[48];
+    std::snprintf(id, sizeof(id), "%016llx, %s", static_cast<unsigned long long>(origin),
+                  game == kGamePtde ? "PTDE" : game == kGameRemastered ? "Remastered" : "?");
+    const std::string known = name(origin);
+    std::string who = known.empty() ? std::string(id, 16) + " (" + (id + 18) + ")" : known + " (" + id + ")";
+    if (from != origin) {
+        const std::string relay = name(from);
+        char hex[20];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(from));
+        who += " via " + (relay.empty() ? std::string(hex) : relay);
+    }
+    return who;
+}
+
 // A NetExtra from a Remastered game (game thread).
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     NetExtraMsg m{};
@@ -8071,8 +8094,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         std::memcpy(&id, body, 4);
         const bool ok = add_event(id);
         netlog::extra_arrived("EventMeddle");
-        LOG_INFO("[net] A shared event %d from a Remastered game (%016llx, through %s): %s", id,
-                 static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(),
+        LOG_INFO("[net] A shared event %d from %s: %s", id, extra_from(m.origin, from, m.game).c_str(),
                  ok ? "in our game's list" : "could not be put into our game's list");
         bells::received(id);
         if (m.hops > 0) {
@@ -8088,15 +8110,14 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= kVagrantBytes) {
         const bool ok = vagrants::received(body);
         netlog::extra_arrived("ItemVagrant");
-        LOG_INFO("[net] Vagrants: one came from a Remastered game (%s): %s", steam::persona(from).c_str(),
+        LOG_INFO("[net] Vagrants: one came from %s: %s", extra_from(m.origin, from, m.game).c_str(),
                  ok ? "in our game's list" : "our game turned it down");
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
         static int lines = 0;
         // A malformed message, or one not its origin's own, is dropped (netsafe), never handed on.
         if (!pullitems::message_ok(body, m.size, m.origin)) {
             if (++lines <= 40) {
-                LOG_INFO("[net] A malformed message from a Remastered game (%s, author %016llx) was dropped",
-                         steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin));
+                LOG_INFO("[net] A malformed message from %s was dropped", extra_from(m.origin, from, m.game).c_str());
             }
             return;
         }
@@ -8105,9 +8126,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[net] A message from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
-                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
-                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+            LOG_INFO("[net] A message from %s for m%02u_%02u: %s", extra_from(m.origin, from, m.game).c_str(),
+                     map >> 24, (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
         }
         if (m.hops > 0) {
             AcquireSRWLockShared(&g_link_lock);
@@ -8124,9 +8144,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         // A malformed ghost (its replay too, which PTDE's player trusts), or one not its origin's own, is dropped.
         if (!pullitems::ghost_ok(body, m.size, m.origin)) {
             if (++lines <= 40) {
-                LOG_INFO("[net] A malformed wandering ghost from a Remastered game (%s, author %016llx, %u bytes) was "
-                         "dropped", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                         static_cast<unsigned>(m.size));
+                LOG_INFO("[net] A malformed wandering ghost (%u bytes) from %s was dropped",
+                         static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
             }
             return;
         }
@@ -8135,9 +8154,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[net] A wandering ghost from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
-                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
-                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+            LOG_INFO("[net] A wandering ghost from %s for m%02u_%02u: %s", extra_from(m.origin, from, m.game).c_str(),
+                     map >> 24, (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
         }
         if (m.hops > 0) {
             AcquireSRWLockShared(&g_link_lock);
@@ -8153,9 +8171,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         static int lines = 0;
         if (!pullitems::statue_ok(body, m.size, m.origin)) {  // malformed, or not its origin's own: dropped
             if (++lines <= 40) {
-                LOG_INFO("[net] A malformed curse statue from a Remastered game (%s, author %016llx, %u bytes) was "
-                         "dropped", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                         static_cast<unsigned>(m.size));
+                LOG_INFO("[net] A malformed curse statue (%u bytes) from %s was dropped",
+                         static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
             }
             return;
         }
@@ -8164,9 +8181,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[net] A curse statue from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
-                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
-                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+            LOG_INFO("[net] A curse statue from %s for m%02u_%02u: %s", extra_from(m.origin, from, m.game).c_str(),
+                     map >> 24, (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
         }
         if (m.hops > 0) {
             AcquireSRWLockShared(&g_link_lock);
@@ -8183,9 +8199,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         // A malformed bloodstain (its replay too, which PTDE's reader trusts), or one not its origin's own, is dropped.
         if (!pullitems::stain_ok(body, m.size, m.origin)) {
             if (++lines <= 40) {
-                LOG_INFO("[net] A malformed bloodstain from a Remastered game (%s, author %016llx, %u bytes) was "
-                         "dropped", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                         static_cast<unsigned>(m.size));
+                LOG_INFO("[net] A malformed bloodstain (%u bytes) from %s was dropped", static_cast<unsigned>(m.size),
+                         extra_from(m.origin, from, m.game).c_str());
             }
             return;
         }
@@ -8194,9 +8209,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[net] A bloodstain from a Remastered game (%016llx, through %s) for m%02u_%02u: %s",
-                     static_cast<unsigned long long>(m.origin), steam::persona(from).c_str(), map >> 24,
-                     (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
+            LOG_INFO("[net] A bloodstain from %s for m%02u_%02u: %s", extra_from(m.origin, from, m.game).c_str(),
+                     map >> 24, (map >> 16) & 0xFF, ok ? "in our game's list" : "could not be put into our game's list");
         }
         if (m.hops > 0) {
             AcquireSRWLockShared(&g_link_lock);

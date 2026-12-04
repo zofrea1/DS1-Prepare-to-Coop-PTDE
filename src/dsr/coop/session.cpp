@@ -8686,6 +8686,29 @@ bool push_raw(uintptr_t handler, uintptr_t db_at, const std::vector<uint8_t>& by
     return true;
 }
 
+// Who an online extra is from, for a log line: its origin by the name Steam knows it by (else by its id), with its id
+// and edition, and "via <name>" when another game passed it on to us. Up to 2026-12-03 the lines named the game it
+// came through with the origin's id and edition (xplay21j: the Deck's bloodstain read "from Zofrea2 (<the Deck's id>,
+// Remastered)").
+std::string extra_from(uint64_t origin, uint64_t from, uint8_t game) {
+    const auto name = [](uint64_t id) {
+        const std::string n = steam::persona(id);
+        return n.empty() || n == "?" || n == "[unknown]" ? std::string() : n;
+    };
+    char id[48];
+    std::snprintf(id, sizeof(id), "%016llx, %s", static_cast<unsigned long long>(origin),
+                  game == kGamePtde ? "PTDE" : game == kGameRemastered ? "Remastered" : "?");
+    const std::string known = name(origin);
+    std::string who = known.empty() ? std::string(id, 16) + " (" + (id + 18) + ")" : known + " (" + id + ")";
+    if (from != origin) {
+        const std::string relay = name(from);
+        char hex[20];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(from));
+        who += " via " + (relay.empty() ? std::string(hex) : relay);
+    }
+    return who;
+}
+
 // A NetExtra from a linked game (game thread).
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     NetExtraMsg m{};
@@ -8699,8 +8722,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     if (m.db == kDbBloodMessage && !pullitems::message_ok(body, m.size, m.origin)) {
         static int lines = 0;
         if (++lines <= 20) {
-            LOG_INFO("[coop] Online extras: a malformed message from %s (author %016llx) was dropped",
-                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin));
+            LOG_INFO("[coop] Online extras: a malformed message from %s was dropped",
+                     extra_from(m.origin, from, m.game).c_str());
         }
         return;
     }
@@ -8708,9 +8731,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         (m.kind != pullitems::kGhostKind || !pullitems::ghost_ok(body, m.size, m.origin))) {
         static int lines = 0;
         if (++lines <= 20) {
-            LOG_INFO("[coop] Online extras: a malformed wandering ghost from %s (author %016llx, %u bytes) was dropped",
-                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     static_cast<unsigned>(m.size));
+            LOG_INFO("[coop] Online extras: a malformed wandering ghost (%u bytes) from %s was dropped",
+                     static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
         }
         return;
     }
@@ -8718,18 +8740,16 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         (m.kind != pullitems::kStatueKind || !pullitems::statue_ok(body, m.size, m.origin))) {
         static int lines = 0;
         if (++lines <= 20) {
-            LOG_INFO("[coop] Online extras: a malformed curse statue from %s (author %016llx, %u bytes) was dropped",
-                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     static_cast<unsigned>(m.size));
+            LOG_INFO("[coop] Online extras: a malformed curse statue (%u bytes) from %s was dropped",
+                     static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
         }
         return;
     }
     if (m.db == kDbBloodStain && (m.kind != pullitems::kStainKind || !pullitems::stain_ok(body, m.size, m.origin))) {
         static int lines = 0;
         if (++lines <= 20) {
-            LOG_INFO("[coop] Online extras: a malformed bloodstain from %s (author %016llx, %u bytes) was dropped",
-                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     static_cast<unsigned>(m.size));
+            LOG_INFO("[coop] Online extras: a malformed bloodstain (%u bytes) from %s was dropped",
+                     static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
         }
         return;
     }
@@ -8740,7 +8760,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (m.hops > 0) spread_event(id, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
     } else if (m.db == kDbItemVagrant && m.kind == kPtdeKindVagrant && m.size >= vagrants::kPtdeDataSize) {
         if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
-                                                steam::persona(from).c_str());
+                                                extra_from(m.origin, from, m.game).c_str());
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
         pulldb::message_received(body);
         if (m.hops > 0) {
@@ -8753,9 +8773,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[coop] Online extras: a curse statue from %s (%016llx, %s) for m%02u_%02u is kept for our game's "
-                     "next list", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF);
+            LOG_INFO("[coop] Online extras: a curse statue from %s for m%02u_%02u is kept for our game's next list",
+                     extra_from(m.origin, from, m.game).c_str(), map >> 24, (map >> 16) & 0xFF);
         }
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
@@ -8766,9 +8785,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[coop] Online extras: a wandering ghost from %s (%016llx, %s) for m%02u_%02u: %s",
-                     steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF,
+            LOG_INFO("[coop] Online extras: a wandering ghost from %s for m%02u_%02u: %s",
+                     extra_from(m.origin, from, m.game).c_str(), map >> 24, (map >> 16) & 0xFF,
                      in ? "in our game's list" : "turned down by our game");
         }
         if (m.hops > 0) {
@@ -8780,9 +8798,8 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
-            LOG_INFO("[coop] Online extras: a bloodstain from %s (%016llx, %s) for m%02u_%02u is kept for our game's "
-                     "next list", steam::persona(from).c_str(), static_cast<unsigned long long>(m.origin),
-                     m.game == kGamePtde ? "PTDE" : "Remastered", map >> 24, (map >> 16) & 0xFF);
+            LOG_INFO("[coop] Online extras: a bloodstain from %s for m%02u_%02u is kept for our game's next list",
+                     extra_from(m.origin, from, m.game).c_str(), map >> 24, (map >> 16) & 0xFF);
         }
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);

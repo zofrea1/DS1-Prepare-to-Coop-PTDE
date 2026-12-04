@@ -8518,12 +8518,52 @@ void carry_extras() {
     }
 }
 
-// Our own messages, once a second: each to every linked game it has not gone to yet (one seq for it, so a game
-// that had it passed on drops a second copy). A message gone from the game's list (a seventh written) goes no more.
+// Whether `to` takes our extras now: a player of our session's route, or a game whose lobby names us (it chose us). A
+// game we chose learns that from our lobby at its next link search (kLinkPick).
+bool knows_us(uint64_t to) {
+    if (in_route(to)) return true;
+    AcquireSRWLockShared(&g_link_lock);
+    const auto it = g_link_names.find(to);
+    const bool named = it != g_link_names.end() && names_us(it->second);
+    ReleaseSRWLockShared(&g_link_lock);
+    return named;
+}
+
+// Our own items go to each linked game with one seq for each item, so a game that has it (passed on, or sent before)
+// drops another copy (extra_seen). A game takes extras only from games it knows are linked with it (on_extra), and one
+// we chose knows it only from its next link search: until it is known to have linked back (knows_us), an item goes to
+// it again 30, 90 and 180 s after the first send. Up to 2026-12-03 an item went once, and one that came before the
+// game knew was lost (xplay21k: two of Warpage's messages at 21:15:11, dropped by Chimpkusha's game; PTDE's twin).
+struct OwnSend {
+    int sends = 0;
+    double at = 0;
+};
 struct OwnItem {
     uint32_t seq = 0;
-    std::set<uint64_t> sent;
+    std::map<uint64_t, OwnSend> sent;  // by target
 };
+constexpr double kOwnAgain[3] = {30.0, 60.0, 90.0};  // the waits before the sends again
+
+// 1: the item's first send to `to`; 2: a send again; 0: none now.
+int own_due(OwnItem& o, uint64_t to) {
+    OwnSend& s = o.sent[to];
+    if (!s.sends) {
+        s.sends = 1;
+        s.at = now();
+        return 1;
+    }
+    if (s.sends > 3 || now() - s.at < kOwnAgain[s.sends - 1]) return 0;
+    if (knows_us(to)) {
+        s.sends = 4;
+        return 0;
+    }
+    ++s.sends;
+    s.at = now();
+    return 2;
+}
+
+// Our own messages, once a second: each to every linked game (own_due). A message gone from the game's list (a
+// seventh written, or erased) goes no more.
 std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
 
 void carry_messages() {
@@ -8547,15 +8587,20 @@ void carry_messages() {
             LOG_INFO("[coop] Online extras: our message in m%02u_%02u is in our game's list of our own (%zu linked "
                      "game(s) now)", map >> 24, (map >> 16) & 0xFF, links.size());
         }
-        size_t n = 0;
+        size_t n = 0, again = 0;
         for (uint64_t to : links) {
-            if (!o.sent.insert(to).second) continue;
+            const int due = own_due(o, to);
+            if (!due) continue;
             send_extra(to, kDbBloodMessage, pullitems::kMessageKind, me, kGameRemastered, o.seq, 2, m.data(), m.size());
-            ++n;
+            ++(due == 1 ? n : again);
         }
         if (n) {
             LOG_INFO("[coop] Online extras: our message in m%02u_%02u went to %zu linked game(s)", map >> 24,
                      (map >> 16) & 0xFF, n);
+        }
+        if (again) {
+            LOG_INFO("[coop] Online extras: our message in m%02u_%02u went again to %zu linked game(s) that may not "
+                     "know our link yet", map >> 24, (map >> 16) & 0xFF, again);
         }
     }
     for (auto it = g_own_messages.begin(); it != g_own_messages.end();) {
@@ -8563,8 +8608,7 @@ void carry_messages() {
     }
 }
 
-// Our own bloodstain, once a second, as our messages: to every linked game it has not gone to yet. A new death's
-// replaces it.
+// Our own bloodstain, once a second, as our messages: to every linked game (own_due). A new death's replaces it.
 OwnItem g_own_stain;
 uint64_t g_own_stain_id = 0;
 
@@ -8588,20 +8632,25 @@ void carry_stains() {
                  "its replay; %zu linked game(s) now)", map >> 24, (map >> 16) & 0xFF, s.size(), links.size());
     }
     const uint64_t me = steam::self();
-    size_t n = 0;
+    size_t n = 0, again = 0;
     for (uint64_t to : links) {
-        if (!g_own_stain.sent.insert(to).second) continue;
+        const int due = own_due(g_own_stain, to);
+        if (!due) continue;
         send_extra(to, kDbBloodStain, pullitems::kStainKind, me, kGameRemastered, g_own_stain.seq, 2, s.data(),
                    s.size());
-        ++n;
+        ++(due == 1 ? n : again);
     }
     if (n) {
         LOG_INFO("[coop] Online extras: our bloodstain in m%02u_%02u went to %zu linked game(s)", map >> 24,
                  (map >> 16) & 0xFF, n);
     }
+    if (again) {
+        LOG_INFO("[coop] Online extras: our bloodstain in m%02u_%02u went again to %zu linked game(s) that may not "
+                 "know our link yet", map >> 24, (map >> 16) & 0xFF, again);
+    }
 }
 
-// Our curse statues, once a second, as our messages: each to every linked game it has not gone to yet.
+// Our curse statues, once a second, as our messages: each to every linked game (own_due).
 std::map<uint64_t, OwnItem> g_own_statues;  // game thread: by the statue's id
 
 void carry_statues() {
@@ -8617,24 +8666,29 @@ void carry_statues() {
             own.seq = ++g_extra_seq;
             netlog::extra(true, kDbSpiritualStatue, pullitems::kStatueKind, s.data(), s.size(), 0);
         }
-        size_t n = 0;
+        size_t n = 0, again = 0;
         for (uint64_t to : linked_nodes()) {
-            if (!own.sent.insert(to).second) continue;
+            const int due = own_due(own, to);
+            if (!due) continue;
             send_extra(to, kDbSpiritualStatue, pullitems::kStatueKind, me, kGameRemastered, own.seq, 2, s.data(),
                        s.size());
-            ++n;
+            ++(due == 1 ? n : again);
         }
+        uint32_t map = 0;
+        std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
         if (n) {
-            uint32_t map = 0;
-            std::memcpy(&map, s.data() + pullitems::kMapAt, sizeof(map));
             LOG_INFO("[coop] Online extras: our curse statue in m%02u_%02u went to %zu linked game(s)", map >> 24,
                      (map >> 16) & 0xFF, n);
+        }
+        if (again) {
+            LOG_INFO("[coop] Online extras: our curse statue in m%02u_%02u went again to %zu linked game(s) that may "
+                     "not know our link yet", map >> 24, (map >> 16) & 0xFF, again);
         }
     }
 }
 
-// Our newest wandering ghost, once a second, as our bloodstain: to every linked game it has not gone to yet. The next
-// one (25 s on) replaces it.
+// Our newest wandering ghost, once a second: to every linked game it has not gone to yet, once. The next one (25 s
+// on) replaces it.
 OwnItem g_own_ghost;
 uint64_t g_own_ghost_id = 0;
 
@@ -8655,7 +8709,7 @@ void carry_ghosts() {
     const uint64_t me = steam::self();
     size_t n = 0;
     for (uint64_t to : linked_nodes()) {
-        if (!g_own_ghost.sent.insert(to).second) continue;
+        if (!g_own_ghost.sent.emplace(to, OwnSend{1, now()}).second) continue;
         send_extra(to, kDbWanderingGhost, pullitems::kGhostKind, me, kGameRemastered, g_own_ghost.seq, 2, g.data(),
                    g.size());
         ++n;
@@ -8718,11 +8772,25 @@ std::string extra_from(uint64_t origin, uint64_t from, uint8_t game) {
     return who;
 }
 
-// A NetExtra from a linked game (game thread).
+// An online extra from a game we do not know as linked with ours: dropped, with one line for each such game.
+void dropped_before_link(uint64_t from) {
+    static std::set<uint64_t> told;
+    if (told.size() >= 64 || !told.insert(from).second) return;
+    LOG_INFO("[coop] Online extras: an online extra from %s (%016llx) came before we knew its game linked with ours: "
+             "dropped (a game sends its own items again for a few minutes)", steam::persona(from).c_str(),
+             static_cast<unsigned long long>(from));
+}
+
+// A NetExtra from a linked game (game thread). Only from a player of our session's route or a game we are linked with:
+// one we chose, or one whose lobby names us (link_accepts reads the last link search's lobbies, as for its P2P
+// session), never another.
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     NetExtraMsg m{};
     if (size < sizeof(m)) return;
-    if (!is_link(from) && !in_route(from)) return;  // not a game we are linked with
+    if (!is_link(from) && !in_route(from) && !link_accepts(from)) {
+        dropped_before_link(from);
+        return;
+    }
     std::memcpy(&m, data, sizeof(m));
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;

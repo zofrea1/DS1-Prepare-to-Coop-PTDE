@@ -7903,18 +7903,26 @@ void extras_lobby_tick() {
             steam::leave_lobby(lobby);
             return;
         }
-        steam::set_lobby_data(lobby, kLobbyKeyExtras, "1");
+        // Each key's SetLobbyData result, logged once for the lobby: a key Steam did not take leaves the lobby out of
+        // the searches that filter on it (xplay21b: a PTDE extras-only lobby no search returned for 15 minutes).
+        std::string refused;
+        const auto put = [lobby, &refused](const char* key, const std::string& value) {
+            if (steam::set_lobby_data(lobby, key, value.c_str())) return;
+            refused += (refused.empty() ? "" : ", ") + std::string(key);
+        };
+        put(kLobbyKeyExtras, "1");
         // Our Steam id, as our world's lobby carries it: Steam tells a lobby's owner only to its members, so the link
         // searches know whose lobby it is by this.
-        steam::set_lobby_data(lobby, "ptdesc_host", std::to_string(steam::self()).c_str());
-        steam::set_lobby_data(lobby, "ptdesc_proto", std::to_string(g_protocol).c_str());
-        steam::set_lobby_data(lobby, "ptdesc_mod", g_version.c_str());
-        steam::set_lobby_data(lobby, kLobbyKeyEdition, kEditionPtde);
-        steam::set_lobby_data(lobby, kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay).c_str());
+        put("ptdesc_host", std::to_string(steam::self()));
+        put("ptdesc_proto", std::to_string(g_protocol));
+        put("ptdesc_mod", g_version);
+        put(kLobbyKeyEdition, kEditionPtde);
+        put(kLobbyKeyCrossProtocol, std::to_string(kProtocolCrossPlay));
         steam::set_lobby_joinable(lobby, true);
         g_extras_lobby = lobby;
-        LOG_INFO("[coop] Online extras: alone with our world closed, our links go into an extras-only lobby (%016llx)",
-                 static_cast<unsigned long long>(lobby));
+        const std::string keys = refused.empty() ? std::string("Steam took its 6 keys") : "Steam refused " + refused;
+        LOG_INFO("[coop] Online extras: alone with our world closed, our links go into an extras-only lobby (%016llx; "
+                 "%s)", static_cast<unsigned long long>(lobby), keys.c_str());
     });
 }
 
@@ -7927,7 +7935,17 @@ void publish_links() {
     for (uint64_t id : g_links_out) text += (text.empty() ? "" : ",") + std::to_string(id);
     ReleaseSRWLockShared(&g_link_lock);
     // "0": takes links, chose none
-    steam::set_lobby_data(link_lobby(), kLobbyKeyLinks, text.empty() ? "0" : text.c_str());
+    const uint64_t lobby = link_lobby();
+    const bool ok = steam::set_lobby_data(lobby, kLobbyKeyLinks, text.empty() ? "0" : text.c_str());
+    // Its result, logged once for each lobby, and once more if Steam refuses it there later.
+    static uint64_t logged = 0, refused = 0;
+    if (lobby && (lobby != logged || (!ok && lobby != refused))) {
+        logged = lobby;
+        if (!ok) refused = lobby;
+        LOG_INFO("[coop] Online extras: %s = \"%s\" %s in our lobby %016llx", kLobbyKeyLinks,
+                 text.empty() ? "0" : text.c_str(), ok ? "is set" : "was refused by Steam",
+                 static_cast<unsigned long long>(lobby));
+    }
 }
 
 // Game thread, every frame: while a lobby of ours carries links (CrossPlay on), our Remastered links are chosen again

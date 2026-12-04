@@ -633,14 +633,14 @@ void test_handles_20_21_48_49_53() {
     for (uint32_t type : {20u, 21u}) {
         Frame l = frame(type, 4 + 3 * 4, 0);
         put32(l, 0, 3);
-        put32(l, 4, ptde6);
+        put32(l, 4, 0x01F40000u | ptde6);  // a bid: weight 500 << 16 | handle
         put32(l, 8, burg);
         put32(l, 12, (3u << 11) | 2u);
         Out a;
         check(r.to_dsr(l, a) == Verdict::Ok && a.frames.size() == 1 && a.frames[0].data.size() == 16 &&
-                  u32(a.frames[0], 0) == 3 && u32(a.frames[0], 4) == dsr7 && u32(a.frames[0], 8) == burg &&
-                  u32(a.frames[0], 12) == ((3u << 11) | 2u),
-              "types 20/21 PTDE -> Remastered in m13_00: place 6 -> 7, others kept");
+                  u32(a.frames[0], 0) == 3 && u32(a.frames[0], 4) == (0x01F40000u | dsr7) &&
+                  u32(a.frames[0], 8) == burg && u32(a.frames[0], 12) == ((3u << 11) | 2u),
+              "types 20/21 PTDE -> Remastered in m13_00: place 6 -> 7, the weight and others kept");
         Frame d = frame(type, 4 + 3 * 4, 0);
         put32(d, 0, 3);
         put32(d, 4, dsr4);

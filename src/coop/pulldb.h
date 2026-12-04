@@ -15,15 +15,9 @@
 
 namespace coop::pulldb {
 
-// Game thread: our own messages (the message database's list of those we wrote, at most its 6, and its items marked
-// ours, each id once), each in its node packet's layout (pullitems.h); only those whose author is our Steam id.
+// Game thread: our own messages (the message database's list of those we wrote, at most its 6), each in its node
+// packet's layout (pullitems.h); only those whose author is our Steam id.
 std::vector<std::vector<uint8_t>> own_messages();
-
-// Game thread, while Remastered games are linked: a diagnostic line about our messages (xplay21k, 2026-12-03: one on
-// the ground reached no Remastered game and no line said why): the database, the write's gate, its own requests (the
-// first node's and request's bytes), its items marked ours (the first one's bytes) and how many own_messages gave
-// (`carried`). When the counts change, else once a minute (at most 60 of those).
-void own_messages_state(size_t carried);
 
 // Game thread: a Remastered game's message (pullitems::message_ok passed) into our game, as the kind-0 node packet a
 // linked game sends. False if the game had no message database or the call failed.

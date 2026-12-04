@@ -8576,20 +8576,27 @@ int own_due(OwnItem& o, uint64_t to) {
 // kOwnListEvery seconds, with a new seq each time: a game keeps for its lists only those of ours the newest list names.
 // One we erase (0x798040, which asked the server to remove it: 0x79D760), or the oldest when a seventh is written
 // (0x7979A0), leaves our game's list: a Remastered game keeps it no longer, as the server's rounds left it out, and a
-// PTDE game's copy goes at its own time, as when a PTDE writer erases one. Up to 2026-12-03 a Remastered game put an
-// erased one back at each list round (49ca870's run: Warpage's "Here!", erased at 21:19:51). Only while a character
-// is loaded: the list is the character's, from its save.
+// PTDE game hands it to its game no more (its copy goes at its own time, as when a PTDE writer erases one). Up to
+// 2026-12-03 a Remastered game put an erased one back at each list round (49ca870's run: Warpage's "Here!", erased at
+// 21:19:51). Only while a character is loaded: the list is the character's, from its save. A game newly linked gets
+// it at once, so one we erased while it was away is not kept by it until the next round.
 void send_own_list(const std::vector<uint64_t>& links, const std::set<uint64_t>& ids) {
-    static std::set<uint64_t> sent_ids;
+    static std::set<uint64_t> sent_ids, told;  // told: the links the list as it is went to
     static double sent_at = -1e9;
     static bool sent = false;
-    if (links.empty() || (sent && ids == sent_ids && now() - sent_at < pullitems::kOwnListEvery)) return;
+    if (links.empty()) return;
+    const bool round = !sent || ids != sent_ids || now() - sent_at >= pullitems::kOwnListEvery;
+    std::vector<uint64_t> to_send;
+    for (uint64_t to : links) {
+        if (round || !told.count(to)) to_send.push_back(to);
+    }
+    if (to_send.empty()) return;
     const std::vector<uint64_t> v(ids.begin(), ids.end());
     uint8_t body[8 + 8 * pullitems::kOwnListMax];
     const size_t size = pullitems::own_list_make(v.data(), v.size(), body);
     const uint32_t seq = ++g_extra_seq;
     const uint64_t me = steam::self();
-    for (uint64_t to : links) {
+    for (uint64_t to : to_send) {
         send_extra(to, kDbBloodMessage, pullitems::kOwnListKind, me, kGameRemastered, seq, 2, body, size);
     }
     if (sent && ids != sent_ids) {
@@ -8597,9 +8604,14 @@ void send_own_list(const std::vector<uint64_t>& links, const std::set<uint64_t>&
                  "%zu linked game(s), which keep no longer the ones it does not name", ids.size(), sent_ids.size(),
                  links.size());
     }
-    sent = true;
-    sent_ids = ids;
-    sent_at = now();
+    if (round) {
+        told = std::set<uint64_t>(links.begin(), links.end());
+        sent = true;
+        sent_ids = ids;
+        sent_at = now();
+    } else {
+        told.insert(to_send.begin(), to_send.end());
+    }
 }
 
 // Our own messages, once a second: each to every linked game (own_due). A message gone from the game's list (a

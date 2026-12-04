@@ -8502,6 +8502,11 @@ void send_own_list(const std::set<uint64_t>& targets, const std::set<uint64_t>& 
     }
 }
 
+// Our own items wait while we have no character (a load): one that shows in its list then (a fall's bloodstain, made
+// as the death's reload begins) gets its area when the load is over (pulldb's own areas) and goes with it. Up to
+// 2026-12-04 it went at once with none (xplay22i, Remastered: three stains of falls, 04:12 to 04:13).
+bool own_items_wait() { return !game::in_game() || game::loading(); }
+
 // Our own messages, once a second: each to every Remastered target (own_due). A message gone from the game's list (a
 // seventh written, or erased) goes no more.
 std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
@@ -8511,7 +8516,7 @@ void carry_messages(const std::set<uint64_t>& targets) {
     if (now() - last < 1.0) return;
     last = now();
     pulldb::note_own_areas();
-    if (targets.empty()) return;  // PTDE players only: the node network carries them
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries them
     bool listed = false;
     const std::vector<std::vector<uint8_t>> own = pulldb::own_messages(&listed);
     std::set<uint64_t> ids;
@@ -8554,7 +8559,7 @@ void carry_stains(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
-    if (targets.empty()) return;  // PTDE players only: the node network carries it
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries it
     const std::vector<uint8_t> s = pulldb::own_stain();
     if (s.empty()) return;
     uint64_t id = 0;
@@ -8593,7 +8598,7 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
-    if (targets.empty()) return;  // PTDE players only: the node network carries it
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries it
     const std::vector<uint8_t> g = pulldb::own_ghost();
     if (g.empty()) return;
     uint64_t id = 0;
@@ -8651,7 +8656,7 @@ void carry_statues(const std::set<uint64_t>& targets) {
         pulldb::statues_again();
         pulldb::messages_again(targets);
     }
-    if (targets.empty()) return;  // PTDE players only: the node network carries them
+    if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries them
     const uint64_t me = steam::self();
     for (const std::vector<uint8_t>& s : pulldb::own_statues()) {
         uint64_t id = 0;

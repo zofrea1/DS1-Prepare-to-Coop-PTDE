@@ -15,5 +15,8 @@ void start(const char* version);
 // Every frame on the game thread: shows the notice until the first character is loaded, then closes it for good.
 // An answer that comes after that is only logged (map loads look like the title screen).
 void tick();
+// While coop.cpp's Steam emulator notice is on screen (steam_check), the update notice does not replace it: a newer
+// release is logged, and its notice comes after, if the title screen is still up then.
+void hold(bool held);
 
 }  // namespace coop::updates

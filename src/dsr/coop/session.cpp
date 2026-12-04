@@ -3077,6 +3077,18 @@ void knell_spied(uint64_t by) {
 
 const PeerInfo* find_peer(uint64_t id);  // below
 
+// A player of the other edition turned away by our CrossPlay off (the hello, a group's ask): kCrossPlayOff, so their
+// game moves on to another world and says why (up to RC2 kVersion, "the host has 2.9.0 ... Please update", which ended
+// their search). The host is told at most once a minute per player, as host_answer tells of the others.
+void tell_cross_play_off(uint64_t from, bool invade) {
+    auto told = g_version_notice.find(from);
+    if (told != g_version_notice.end() && now() - told->second < 60.0) return;
+    g_version_notice[from] = now();
+    const std::wstring other = L"Prepare to Die Edition";
+    flash(invade ? L"An evil spirit from " + other + L" can't invade" : L"A " + other + L" player can't join",
+          L"Your CrossPlay is off");
+}
+
 void host_answer(const Pending& p) {
     Welcome w{};
     fill_header(&w, kWelcome);
@@ -7234,7 +7246,7 @@ void group_on_answer(uint64_t from, const GroupAnswerMsg& m) {
 }
 
 // The group's editions against our world (2.9.0), as the hello and host_answer answer each of its players: one from
-// PTDE while our CrossPlay is off is refused as another version (kVersion); one that keeps apart from the other
+// PTDE while our CrossPlay is off is refused (kCrossPlayOff, tell_cross_play_off); one that keeps apart from the other
 // edition (its CrossPlay off) cannot come into a world that holds that edition, ours or a player's, nor one of the
 // other edition where a player here keeps apart (kCrossPlayOff).
 uint32_t group_editions(const GroupAskMore& m) {
@@ -7247,7 +7259,10 @@ uint32_t group_editions(const GroupAskMore& m) {
         if (!m.ask.ids[i]) continue;
         const bool is_ptde = !((m.remastered >> i) & 1);
         const bool apart = (m.apart >> i) & 1;
-        if (is_ptde && !g_cfg.cross_play) return kVersion;
+        if (is_ptde && !g_cfg.cross_play) {
+            tell_cross_play_off(m.ask.ids[i], true);
+            return kCrossPlayOff;
+        }
         if (is_ptde && apart) return kCrossPlayOff;
         for (uint64_t id : g_admitted) {
             if (ptde(id) == is_ptde) continue;
@@ -9485,10 +9500,13 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 cross_off = more2.cross_off == 1;
             }
             if (game != kGameRemastered && (!g_cfg.cross_play || xplay != crossplay::kXplay)) {
+                // Our tables, our CrossPlay off: kCrossPlayOff (tell_cross_play_off); other tables: another version.
+                const bool apart = xplay == crossplay::kXplay;
                 Welcome w{};
                 fill_header(&w, kWelcome);
-                w.status = kVersion;
+                w.status = apart ? kCrossPlayOff : kVersion;
                 send_to(from, w);
+                if (apart) tell_cross_play_off(from, m.invade != 0);
                 static int told = 0;
                 if (++told <= 20 && !g_cfg.cross_play) {
                     LOG_INFO("[coop] %s knocked from Dark Souls: Prepare to Die Edition: refused (CrossPlay is off)",

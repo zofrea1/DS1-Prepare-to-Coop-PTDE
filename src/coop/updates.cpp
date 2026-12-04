@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,30 @@ bool fetch(std::string* body, std::string* why) {
     return ok;
 }
 
+// The release carries `asset` (lower case): an asset's "name" that is it, or a "browser_download_url" that ends in
+// "/<asset>", case ignored. Only those values count (RC2 review): the release notes name both editions' zips, so a
+// search of the whole answer told the other edition's players to update for a release made for one.
+bool has_asset(const std::string& body, const std::string& asset) {
+    for (const char* key : {"\"name\"", "\"browser_download_url\""}) {
+        for (size_t at = body.find(key); at != std::string::npos; at = body.find(key, at + 1)) {
+            size_t v = body.find_first_not_of(" \t\r\n", at + std::strlen(key));
+            if (v == std::string::npos || body[v] != ':') continue;
+            v = body.find_first_not_of(" \t\r\n", v + 1);
+            if (v == std::string::npos || body[v] != '"') continue;
+            const size_t end = body.find('"', v + 1);
+            if (end == std::string::npos) break;
+            std::string value = body.substr(v + 1, end - v - 1);
+            for (char& c : value) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            if (value == asset) return true;
+            const std::string tail = "/" + asset;
+            if (value.size() > tail.size() && value.compare(value.size() - tail.size(), tail.size(), tail) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 DWORD WINAPI check_thread(void*) {
     std::string body, why;
     if (!fetch(&body, &why)) {
@@ -145,11 +170,10 @@ DWORD WINAPI check_thread(void*) {
     g_latest = tag[0] == 'v' || tag[0] == 'V' ? tag.substr(1) : tag;
     // This game's zip among the release's assets (their names, and their download addresses, are in the answer).
     g_asset = std::string(kAssetPrefix) + g_latest + kAssetSuffix;
-    std::string lower = body, asset = g_asset;
-    for (char& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    std::string asset = g_asset;
     for (char& c : asset) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     const bool is_newer = newer(latest, parse_version(g_ours));
-    g_no_asset = is_newer && lower.find(asset) == std::string::npos;
+    g_no_asset = is_newer && !has_asset(body, asset);
     g_state.store(is_newer && !g_no_asset ? kNewer : kCurrent);
     return 0;
 }
@@ -158,6 +182,8 @@ bool g_started = false;
 bool g_reported = false;
 bool g_loaded = false;  // a character has been loaded since the start
 bool g_shown = false;   // the notice is on screen
+bool g_held = false;    // hold: the Steam emulator notice has the overlay's notice
+bool g_held_said = false;
 bool g_done = false;    // closed for good (a character was loaded), or nothing to show
 
 }  // namespace
@@ -208,6 +234,13 @@ void tick() {
         }
         g_done = true;
     } else if (!g_shown) {
+        if (g_held) {
+            if (!g_held_said) {
+                g_held_said = true;
+                LOG_INFO("[coop] Update check: the notice waits while the Steam emulator notice is on screen");
+            }
+            return;
+        }
         const std::wstring latest = text::widen(g_latest), current = text::widen(g_ours);
         overlay::set_notice({L"Prepare to Co-op Edition " + latest + L" is available",
                              L"You have " + current + L". Download the new version from GitHub or NexusMods:",
@@ -215,5 +248,7 @@ void tick() {
         g_shown = true;
     }
 }
+
+void hold(bool held) { g_held = held; }
 
 }  // namespace coop::updates

@@ -820,6 +820,18 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
         std::memcpy(f.data.data(), d.data(), 4);
         break;
     }
+    // 12, a Lua event run in every game (LuaCallStart and the like), 0x14: {kind, event, param, value, the sender's
+    // player number}. PTDE's sender 0xD66130 writes its number (PlayerGameData+8) last, and its receiver 0xD65CA0 runs
+    // the event for the player of that number (0xD3F510). Remastered's sender 0x140506E20 writes -1 there, and its
+    // receiver 0x140506E70 takes the sender's character (+0x570) instead. With -1, a PTDE game ran a Remastered
+    // player's events for nobody: the summon arrival (global_event.lua SummonMotion_wait: 6951, which fades the
+    // character in) never played on the copy of a Remastered phantom. The game makes such a copy hidden (0xEE2B10:
+    // chr types 1, 2 and 12 lose chr+0x1FE bit 7), so a Remastered invader showed only its health bar (xplay21m,
+    // 2026-12-03). Toward PTDE our number goes there; toward Remastered nothing changes (it is not read).
+    case 12:
+        if (d.size() != 0x14) return drop(why, "type 12 size");
+        if (local.number > 0 && local.number <= 0xFFFF) wr32(f.data, 0x10, static_cast<uint32_t>(local.number));
+        break;
     case 75: {  // a joiner's list check: a PTDE member never answers, so answer for it: "not in my list" (4.1)
         Frame a = make(74, 8);
         out.replies.push_back(std::move(a));
@@ -1141,6 +1153,7 @@ std::vector<DropCount> drop_counts() {
 #include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "party.h"
 #include "rules.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -1440,8 +1453,83 @@ bool from_game(uint64_t to, const uint8_t* frame, uint32_t size,
     return true;
 }
 
+namespace {
+
+// ---------------------------------------------------------------- a phantom made after its arrival (shown)
+// The game makes a phantom's copy hidden: 0x14028C980 clears chr+0x2A6 bit 7 (PTDE +0x1FE), the display bit, for chr
+// types 1, 2 and 12 (+0xD4, PTDE +0x70). It also does this for every copy while [0x141C74E08]+0xB92 is set (read by
+// 0x1402CA6D0; 0x14024F1B0 shows them again once it is clear). The arrival then shows it. The arriving player's game
+// sends a Lua event (packet 12: global_event.lua SummonMotion_wait), and 0x140506E70 runs it for the sender's
+// character: if that has not been made here yet, the event is lost. A PTDE member is made in our session later than a
+// Remastered one would be (its first frame), so a PTDE phantom's copy stayed hidden for good after a late load: only
+// its health bar showed (xplay21f: 20 s and more; 21m). So the copy of a PTDE phantom that is still hidden
+// kShowLateMs after we first saw it is shown here, once. Hiding by the game later on is left alone.
+constexpr uintptr_t kChrType = 0xD4;
+constexpr uintptr_t kChrDisplay = 0x2A6;
+constexpr uint8_t kDisplayBit = 0x80;
+constexpr uintptr_t kHideAllVar = 0x1C74E08;  // [var]+0xB92: every other player's copy is hidden meanwhile
+constexpr uintptr_t kHideAll = 0xB92;
+constexpr ULONGLONG kShowLateMs = 5000;  // the arrival shows a copy made on time within 0.3 s (xplay21f)
+struct LateCopy {
+    uintptr_t chr = 0;
+    ULONGLONG first = 0;
+    bool done = false;
+    bool seen = false;
+};
+std::vector<LateCopy> g_late;
+ULONGLONG g_next_late = 0;
+
+bool phantom_type(uint32_t type) { return type == 1 || type == 2 || type == 12; }
+
+void late_copy_tick(ULONGLONG now) {
+    if (now < g_next_late) return;
+    g_next_late = now + 500;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (g_peers.empty()) {
+            g_late.clear();
+            return;
+        }
+    }
+    if (game::loading()) return;
+    uintptr_t hide = 0;
+    uint8_t all_hidden = 0;
+    if (read_ptr(va(kHideAllVar), &hide) && hide && read8(hide + kHideAll, &all_hidden) && all_hidden) return;
+    for (LateCopy& c : g_late) c.seen = false;
+    for (const party::Remote& r : party::remotes()) {
+        if (!r.chr || !is_ptde_peer(r.steam_id)) continue;
+        auto it = std::find_if(g_late.begin(), g_late.end(), [&](const LateCopy& c) { return c.chr == r.chr; });
+        if (it == g_late.end()) {
+            g_late.push_back({});
+            it = g_late.end() - 1;
+            it->chr = r.chr;
+            it->first = now;
+        }
+        it->seen = true;
+        uint32_t type = 0;
+        uint8_t display = 0;
+        if (it->done || !read32(r.chr + kChrType, &type) || !read8(r.chr + kChrDisplay, &display)) continue;
+        if (display & kDisplayBit) {
+            it->done = true;  // shown by the game: its arrival came
+            continue;
+        }
+        if (!phantom_type(type) || now - it->first < kShowLateMs) continue;
+        it->done = true;
+        *reinterpret_cast<volatile uint8_t*>(r.chr + kChrDisplay) = display | kDisplayBit;
+        LOG_INFO("[coop] Cross-play: PTDE player %016llx's character %llX (chr type %u) was still hidden %.1f s "
+                 "after it came: its arrival came before the character was made here; shown",
+                 static_cast<unsigned long long>(r.steam_id), static_cast<unsigned long long>(r.chr), type,
+                 (now - it->first) / 1000.0);
+    }
+    g_late.erase(std::remove_if(g_late.begin(), g_late.end(), [](const LateCopy& c) { return !c.seen; }),
+                 g_late.end());
+}
+
+}  // namespace
+
 void tick() {
     const ULONGLONG t = GetTickCount64();
+    late_copy_tick(t);
     if (t - g_last_report < 60000) return;
     g_last_report = t;
     const std::vector<DropCount> drops = drop_counts();

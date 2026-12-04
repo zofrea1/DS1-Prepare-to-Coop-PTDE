@@ -3,8 +3,10 @@
 #include "crossplay.h"
 
 #include "../shared/protocol.h"
+#include "game.h"
 #include "hook.h"
 #include "log.h"
+#include "party.h"
 #include "steam_abi.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -165,6 +167,21 @@ bool present_remastered(uint64_t id) {
     AcquireSRWLockShared(&g_lock);
     const auto it = g_peers.find(id);
     yes = it != g_peers.end() && it->second.remastered && it->second.present;
+    ReleaseSRWLockShared(&g_lock);
+    return yes;
+}
+
+// A Remastered player is in our session now (g_any_remastered stays set once one came).
+bool any_present_remastered() {
+    if (!g_any_remastered) return false;
+    bool yes = false;
+    AcquireSRWLockShared(&g_lock);
+    for (const auto& [id, peer] : g_peers) {
+        if (peer.remastered && peer.present) {
+            yes = true;
+            break;
+        }
+    }
     ReleaseSRWLockShared(&g_lock);
     return yes;
 }
@@ -1238,6 +1255,170 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
     }
 }
 
+namespace {
+
+// ---------------------------------------------------------------- how the others' characters are drawn (log)
+// xplay21m (2026-12-03): a Remastered invader showed only its health bar in a PTDE invader's game, whether its data
+// came late or on time; the PTDE host's view of it was not watched. What the game's character update (0xE4F380) draws
+// a player's character with, logged while a Remastered player is in the session (between PTDE players nothing): its
+// chr type (+0x70; type 9), the summon type of its player data (chr+0x414 -> +0x110; type 6 +0x50), the parts
+// manager (chr+0x654, 0xF37EA0: +4 a countdown, +8 part files still loading, +0x15 its state; 14 parts of 0x44 from
+// +0x1C, +0 the part shown and +4 the one wanted), chr+0x64D (set from 0xF37EA0's result), the draw record (chr+0x658:
+// +0x90 drawn as a phantom, +0x91 the ghost shader, +0x98 the opacity: the model's +0x80 times PlayerIns vt+0x364,
+// which is 1), and its first display group word (chr+0x264). A line when one of them changes (the opacity in steps of
+// 0.05), at most 16 per character; the 14 parts once, when files stay loading for 5 s.
+struct DrawSeen {
+    uint32_t chr = 0;
+    std::string last;
+    int lines = 0;
+    ULONGLONG loading_since = 0;
+    bool parts_told = false;
+    bool seen = false;
+};
+std::vector<DrawSeen> g_draw_seen;
+ULONGLONG g_next_draw = 0;
+
+std::string draw_line(uint32_t chr, uint32_t* loading) {
+    uint32_t pgd = 0, parts = 0, rec = 0, type = 0, number = 0, wait = 0, groups = 0, raw = 0;
+    uint8_t summon = 0xFF, busy = 0, state = 0, on = 0, slot = 0;
+    float opacity = -1.0f;
+    *loading = 0;
+    read32(chr + 0x414, &pgd);
+    read32(chr + 0x654, &parts);
+    read32(chr + 0x658, &rec);
+    read32(chr + 0x70, &type);
+    read8(chr + 0x64D, &busy);
+    read32(chr + 0x264, &groups);
+    if (pgd) {
+        read32(pgd + 0x8, &number);
+        read8(pgd + 0x110, &summon);
+    }
+    if (parts) {
+        read32(parts + 0x4, &wait);
+        read32(parts + 0x8, loading);
+        read8(parts + 0x15, &state);
+    }
+    if (rec && read32(rec + 0x98, &raw)) std::memcpy(&opacity, &raw, 4);
+    if (rec) {
+        read8(rec + 0x90, &on);
+        read8(rec + 0x91, &slot);
+    }
+    char text[256];
+    std::snprintf(text, sizeof(text), "player number %u, chr type %d, summon type %u; parts: %u loading, countdown %d, "
+                  "state %u, 64D %u; drawn as a phantom %u, ghost shader %u, opacity %.2f; groups %08X",
+                  number, static_cast<int>(type), summon, *loading, static_cast<int>(wait), state, busy, on & 0x7F,
+                  slot, static_cast<int>(opacity * 20.0f + 0.5f) / 20.0f, groups);
+    return text;
+}
+
+std::string parts_line(uint32_t chr) {
+    uint32_t parts = 0;
+    if (!read32(chr + 0x654, &parts) || !parts) return "no parts manager";
+    std::string s;
+    for (uint32_t i = 0; i < 14; ++i) {
+        uint32_t shown = 0, wanted = 0;
+        read32(parts + 0x1C + i * 0x44, &shown);
+        read32(parts + 0x1C + i * 0x44 + 4, &wanted);
+        char one[32];
+        std::snprintf(one, sizeof(one), "%s%u:%d/%d", s.empty() ? "" : " ", i, static_cast<int>(shown),
+                      static_cast<int>(wanted));
+        s += one;
+    }
+    return s;
+}
+
+void draw_watch_tick() {
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_next_draw) return;
+    g_next_draw = now + 500;
+    for (DrawSeen& d : g_draw_seen) d.seen = false;
+    for (const uint32_t chr : game::remote_player_chrs()) {
+        auto it = std::find_if(g_draw_seen.begin(), g_draw_seen.end(), [&](const DrawSeen& d) { return d.chr == chr; });
+        if (it == g_draw_seen.end()) {
+            g_draw_seen.push_back({});
+            it = g_draw_seen.end() - 1;
+            it->chr = chr;
+        }
+        it->seen = true;
+        uint32_t loading = 0;
+        const std::string line = draw_line(chr, &loading);
+        if (line != it->last && it->lines < 16) {
+            ++it->lines;
+            LOG_INFO("[coop] Cross-play: character %08X is drawn with %s", chr, line.c_str());
+        }
+        it->last = line;
+        if (!loading) {
+            it->loading_since = 0;
+        } else if (!it->loading_since) {
+            it->loading_since = now;
+        } else if (!it->parts_told && now - it->loading_since >= 5000) {
+            it->parts_told = true;
+            LOG_INFO("[coop] Cross-play: character %08X has had part files loading for 5 s; its parts (shown/wanted): "
+                     "%s", chr, parts_line(chr).c_str());
+        }
+    }
+    g_draw_seen.erase(std::remove_if(g_draw_seen.begin(), g_draw_seen.end(), [](const DrawSeen& d) { return !d.seen; }),
+                      g_draw_seen.end());
+}
+
+// ---------------------------------------------------------------- a phantom made after its arrival (shown)
+// The game makes a phantom's copy hidden: 0xEE2B10 clears chr+0x1FE bit 7, the display bit (0xE4B2C0 / 0xE6CE60 hide
+// the model without it), for chr types 1, 2 and 12. The arrival then shows it. The arriving player's game sends a Lua
+// event (packet 12: global_event.lua SummonMotion_wait). Every game runs it for that player's number; it sets the bit
+// and plays 6951, the fade-in. A Remastered member is made in our session later than a PTDE one would be
+// (manage_members), so its copy can come after that event, which then found no character. The copy then stayed hidden
+// for good: only its health bar showed (xplay21f, 21m; Remastered games did the same with PTDE invaders). So the copy
+// of a Remastered phantom that is still hidden kShowLateMs after we first saw it is shown here, once. Hiding by the
+// game later on is left alone.
+constexpr uint32_t kChrType = 0x70;
+constexpr uint32_t kChrDisplay = 0x1FE;
+constexpr uint8_t kDisplayBit = 0x80;
+constexpr ULONGLONG kShowLateMs = 5000;  // the arrival shows a copy made on time within 0.3 s (xplay21m)
+struct LateCopy {
+    uint32_t chr = 0;
+    ULONGLONG first = 0;
+    bool done = false;
+    bool seen = false;
+};
+std::vector<LateCopy> g_late;
+ULONGLONG g_next_late = 0;
+
+bool phantom_type(uint32_t type) { return type == 1 || type == 2 || type == 12; }
+
+void late_copy_tick(ULONGLONG now) {
+    if (now < g_next_late) return;
+    g_next_late = now + 500;
+    for (LateCopy& c : g_late) c.seen = false;
+    for (const party::Remote& r : party::remotes()) {
+        if (!r.chr || !present_remastered(r.steam_id)) continue;
+        auto it = std::find_if(g_late.begin(), g_late.end(), [&](const LateCopy& c) { return c.chr == r.chr; });
+        if (it == g_late.end()) {
+            g_late.push_back({});
+            it = g_late.end() - 1;
+            it->chr = r.chr;
+            it->first = now;
+        }
+        it->seen = true;
+        uint32_t type = 0;
+        uint8_t display = 0;
+        if (it->done || !read32(r.chr + kChrType, &type) || !read8(r.chr + kChrDisplay, &display)) continue;
+        if (display & kDisplayBit) {
+            it->done = true;  // shown by the game: its arrival came
+            continue;
+        }
+        if (!phantom_type(type) || now - it->first < kShowLateMs) continue;
+        it->done = true;
+        *reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(r.chr + kChrDisplay)) = display | kDisplayBit;
+        LOG_INFO("[coop] Cross-play: Remastered player %016llx's character %08X (chr type %u) was still hidden %.1f s "
+                 "after it came: its arrival came before the character was made here; shown",
+                 static_cast<unsigned long long>(r.steam_id), r.chr, type, (now - it->first) / 1000.0);
+    }
+    g_late.erase(std::remove_if(g_late.begin(), g_late.end(), [](const LateCopy& c) { return !c.seen; }),
+                 g_late.end());
+}
+
+}  // namespace
+
 void tick() {
     if (!g_any_remastered) return;  // PTDE players only: nothing here has touched the game
     if (g_hooks == Hooks::None) install_hooks();
@@ -1250,6 +1431,15 @@ void tick() {
         manage_members(sess);
         manage_fellows(sess);
         fill_assess(sess);
+    }
+    // Only while a Remastered player is in the session: g_any_remastered stays set, and a later PTDE-only session
+    // logged the draw lines (found, 645cddf).
+    if (!game::loading() && any_present_remastered()) {
+        draw_watch_tick();
+        late_copy_tick(GetTickCount64());
+    } else {
+        g_draw_seen.clear();
+        g_late.clear();
     }
     const ULONGLONG now = GetTickCount64();
     if (now >= g_next_log) {

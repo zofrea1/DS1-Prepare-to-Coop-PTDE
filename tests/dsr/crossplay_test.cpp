@@ -559,6 +559,30 @@ void test_type18() {
     check(r.to_dsr(frame(18, 0x70), c) == Verdict::Drop, "type 18 wrong size dropped");
 }
 
+// Type 12, a Lua event run in every game: PTDE's receiver runs it for the player whose number ends the frame;
+// Remastered writes -1 there (its own receiver takes the sender's character).
+void test_type12() {
+    Run r;
+    r.local.number = 2;
+    Frame d = frame(12, 0x14);
+    put32(d, 0x10, 0xFFFFFFFFu);
+    Out p;
+    check(r.to_ptde(d, p) == Verdict::Ok && p.frames.size() == 1 && p.frames[0].data.size() == 0x14 &&
+              std::memcmp(p.frames[0].data.data(), d.data.data(), 0x10) == 0 && u32(p.frames[0], 0x10) == 2,
+          "type 12 toward PTDE: our player number in place of -1");
+    Run unknown;
+    Out q;
+    check(unknown.to_ptde(d, q) == Verdict::Ok && q.frames.size() == 1 && q.frames[0].data == d.data,
+          "type 12 toward PTDE before our number is known: as it came");
+    Out s;
+    check(r.to_ptde(frame(12, 0x10), s) == Verdict::Drop, "type 12 of another size dropped toward PTDE");
+    Frame e = frame(12, 0x14);
+    put32(e, 0x10, 3);
+    Out o;
+    check(r.to_dsr(e, o) == Verdict::Ok && o.frames.size() == 1 && o.frames[0].data == e.data,
+          "type 12 toward Remastered unchanged");
+}
+
 void test_misc() {
     Run r;
     r.peer.host = true;
@@ -1264,6 +1288,7 @@ int main() {
     test_type42();
     test_sp_list();
     test_type18();
+    test_type12();
     test_misc();
     test_handles_19_39_50();
     test_ptc_messages();

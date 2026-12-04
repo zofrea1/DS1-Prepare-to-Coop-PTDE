@@ -2,6 +2,7 @@
 // Copyright (C) 2026 zofrea1. Prepare to Co-op Edition; see LICENSE and NOTICE.md.
 #include "items.h"
 
+#include "covenant.h"
 #include "game.h"
 #include "hook.h"
 #include "knell.h"
@@ -262,6 +263,65 @@ const wchar_t* dialog_text(uint32_t id) {
 // answers it for its own items and a few vanilla ones by the session state; the rest is the game's rule.
 using CanUseFn = char(__cdecl*)(int32_t, uint32_t, uint32_t, int, int, char);
 
+// An answer-4 item the game's rule still holds for our character, as Remastered's log_refused: once per item and play
+// region, and once when it is usable again, with what the rule read: the covenant, the form (the check's chr type:
+// 1 white, 2 black, 8 gray, else live) and the floor (chr+0x200 bit 5, 0xEADF03). The check runs every frame for the
+// quick bar and the menu, and the menu's opening holds an item for a moment (Remastered, xplay21f), so a state is
+// logged only once it has held for kRefusedHold.
+constexpr ULONGLONG kRefusedHold = 1500;  // ms
+void log_refused(int32_t goods, uint32_t chr, int type, bool ok) {
+    struct Seen {
+        int32_t goods;
+        int region;
+        bool ok;
+        bool told;        // this hold is in the log
+        ULONGLONG since;  // when it began
+    };
+    static Seen seen[4] = {};
+    static int lines = 0;
+    const int region = game::play_region();
+    Seen* s = nullptr;
+    for (Seen& e : seen) {
+        if (e.goods == goods) s = &e;
+    }
+    if (!s) {
+        if (ok) return;  // never held: nothing to say
+        for (Seen& e : seen) {
+            if (e.goods == 0) {
+                s = &e;
+                break;
+            }
+        }
+        if (!s) return;
+        *s = Seen{goods, -3, true, false, 0};
+    }
+    const ULONGLONG t = GetTickCount64();
+    if (ok) {
+        if (s->ok) return;
+        s->ok = true;
+        if (!s->told) return;  // a moment's state, never logged
+        s->told = false;
+        if (++lines <= 40) {
+            LOG_INFO("[coop] Item %d: usable again by the game's own rule (play region %d)", goods, region);
+        }
+        return;
+    }
+    if (s->ok || s->region != region) {
+        s->ok = false;
+        s->region = region;
+        s->told = false;
+        s->since = t;
+    }
+    if (s->told || t - s->since < kRefusedHold) return;
+    s->told = true;
+    if (++lines > 40) return;
+    uint8_t flags = 0;
+    read8(chr + 0x200, &flags);
+    LOG_INFO("[coop] Item %d: held by the game's own rule without its multiplayer test, for %.1f s now (play "
+             "region %d, the floor %s multiplayer items, covenant %d, form %d)",
+             goods, (t - s->since) / 1000.0, region, (flags & 0x20) ? "allows" : "refuses", covenant::vow(), type);
+}
+
 char __cdecl hk_can_use(int32_t goods, uint32_t chr, uint32_t p3, int type, int weapon, char flag) {
     const auto orig = reinterpret_cast<CanUseFn>(g_can_use_orig);
     const uint32_t me = game::player();
@@ -273,6 +333,7 @@ char __cdecl hk_can_use(int32_t goods, uint32_t chr, uint32_t p3, int type, int 
             g_multi_ok = goods;
             const char ok = orig(goods, chr, p3, type, weapon, flag);
             g_multi_ok = 0;
+            if (chr) log_refused(goods, chr, type, ok != 0);
             return ok;
         }
     }

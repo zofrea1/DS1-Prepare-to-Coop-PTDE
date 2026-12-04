@@ -491,6 +491,7 @@ void steam_check() {
         if (gone) {
             coop::overlay::set_notice({});
             g_emu_notice = false;
+            coop::updates::hold(false);
         }
     }
     const int fake = g_fake_emu.load();
@@ -519,6 +520,7 @@ void steam_check() {
                                L"which an emulator cannot connect to, so other players cannot be reached.",
                                L"Start the Steam version of Dark Souls through the Steam client to play online."});
     g_emu_notice = true;
+    coop::updates::hold(true);  // the update notice does not replace this one (it comes after)
     g_emu_notice_in_game = coop::game::in_game();
     g_emu_notice_at = GetTickCount64();
 }

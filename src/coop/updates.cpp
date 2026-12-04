@@ -158,6 +158,8 @@ bool g_started = false;
 bool g_reported = false;
 bool g_loaded = false;  // a character has been loaded since the start
 bool g_shown = false;   // the notice is on screen
+bool g_held = false;    // hold: the Steam emulator notice has the overlay's notice
+bool g_held_said = false;
 bool g_done = false;    // closed for good (a character was loaded), or nothing to show
 
 }  // namespace
@@ -208,6 +210,13 @@ void tick() {
         }
         g_done = true;
     } else if (!g_shown) {
+        if (g_held) {
+            if (!g_held_said) {
+                g_held_said = true;
+                LOG_INFO("[coop] Update check: the notice waits while the Steam emulator notice is on screen");
+            }
+            return;
+        }
         const std::wstring latest = text::widen(g_latest), current = text::widen(g_ours);
         overlay::set_notice({L"Prepare to Co-op Edition " + latest + L" is available",
                              L"You have " + current + L". Download the new version from GitHub or NexusMods:",
@@ -215,5 +224,7 @@ void tick() {
         g_shown = true;
     }
 }
+
+void hold(bool held) { g_held = held; }
 
 }  // namespace coop::updates

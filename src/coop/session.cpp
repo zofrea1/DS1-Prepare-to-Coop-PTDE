@@ -7730,8 +7730,10 @@ void sync_ptde_fellows() {
 //    Remastered game's message, checked (pullitems::message_ok: well formed, its author its origin), goes into the
 //    message database as a linked game's kind-0 node packet (pulldb::add_message) and is passed on as an event is.
 //    The list of our own messages' ids (pullitems::kOwnListKind) goes too, when it changes and every 120 s while a
-//    character is loaded, so a Remastered game keeps no longer one we erased (send_own_list); a Remastered game's list
-//    is only passed on (our game's copies go at their own time, as when a PTDE writer erases one).
+//    character is loaded, so a Remastered game keeps no longer one we erased (send_own_list). A Remastered game's
+//    message is kept and handed to our game again every 20 s while its writer's game is there, as a linked PTDE
+//    game's node packets bring its messages again (pulldb::messages_again); its writer's list ends that for one it
+//    no longer names (pulldb::messages_listed), and is passed on.
 //  * Our game's bloodstain (pulldb::own_stain: the last one, its replay inflated once and stored) goes as our messages
 //    do; a Remastered game's, checked whole (pullitems::stain_ok), goes into the bloodstain database as a linked
 //    game's kind-0 node packet (pulldb::add_stain) and is passed on. Between PTDE games the node network carries them.
@@ -8167,7 +8169,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             return;
         }
-        const bool ok = pulldb::add_message(body);
+        const bool ok = pulldb::add_message(body, m.seq, from);
         netlog::extra_arrived("BloodMessage");
         if (++lines <= 40) {
             uint32_t map = 0;
@@ -8186,10 +8188,20 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             }
         }
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kOwnListKind) {
-        // A Remastered writer's list of its own messages: for Remastered games (our game's copies go at their own
-        // time), so only passed on, if well formed.
+        // A Remastered writer's list of its own messages: the kept ones it no longer names are handed to our game no
+        // more (our game's copies go at their own time); passed on.
         uint64_t ids[pullitems::kOwnListMax];
-        if (m.hops == 0 || pullitems::own_list_read(body, m.size, ids) < 0) return;
+        const int n = pullitems::own_list_read(body, m.size, ids);
+        if (n < 0) {
+            static int lines = 0;
+            if (++lines <= 20) {
+                LOG_INFO("[net] A malformed list of messages (%u bytes) from %s was dropped",
+                         static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
+            }
+            return;
+        }
+        pulldb::messages_listed(m.origin, m.seq, ids, n, from);
+        if (m.hops == 0) return;
         AcquireSRWLockShared(&g_link_lock);
         const std::set<uint64_t> targets = g_extra_targets;
         ReleaseSRWLockShared(&g_link_lock);
@@ -8336,18 +8348,24 @@ int own_due(OwnItem& o, uint64_t to) {
 // game's list, and our game sends it no more: a PTDE game's copy goes at its own time (300 s neither placed nor kept
 // for a rating, 0xBDD930), and so does a Remastered game's, which was put back at each list round until 2026-12-03
 // (49ca870's run: Warpage's "Here!", erased at 21:19:51). Only while a character is loaded: the list is the
-// character's, from its save.
+// character's, from its save. A game newly linked gets it at once, so one we erased while it was away is not handed
+// to it again until the next round.
 void send_own_list(const std::set<uint64_t>& targets, const std::set<uint64_t>& ids) {
-    static std::set<uint64_t> sent_ids;
+    static std::set<uint64_t> sent_ids, told;  // told: the targets the list as it is went to
     static double sent_at = -1e9;
     static bool sent = false;
-    if (sent && ids == sent_ids && now() - sent_at < pullitems::kOwnListEvery) return;
+    const bool round = !sent || ids != sent_ids || now() - sent_at >= pullitems::kOwnListEvery;
+    std::vector<uint64_t> to_send;
+    for (uint64_t to : targets) {
+        if (round || !told.count(to)) to_send.push_back(to);
+    }
+    if (!round && to_send.empty()) return;
     const std::vector<uint64_t> v(ids.begin(), ids.end());
     uint8_t body[8 + 8 * pullitems::kOwnListMax];
     const size_t size = pullitems::own_list_make(v.data(), v.size(), body);
     const uint32_t seq = ++g_extra_seq;
     const uint64_t me = steam::self();
-    for (uint64_t to : targets) {
+    for (uint64_t to : to_send) {
         send_extra(to, kDbBloodMessage, pullitems::kOwnListKind, me, kGamePtde, seq, 2, body, size);
     }
     if (sent && ids != sent_ids) {
@@ -8355,9 +8373,14 @@ void send_own_list(const std::set<uint64_t>& targets, const std::set<uint64_t>& 
                  "game(s), which keep no longer the ones it does not name", static_cast<unsigned>(ids.size()),
                  static_cast<unsigned>(sent_ids.size()), static_cast<unsigned>(targets.size()));
     }
-    sent = true;
-    sent_ids = ids;
-    sent_at = now();
+    if (round) {
+        told = targets;
+        sent = true;
+        sent_ids = ids;
+        sent_at = now();
+    } else {
+        told.insert(to_send.begin(), to_send.end());
+    }
 }
 
 // Our own messages, once a second: each to every Remastered target (own_due). A message gone from the game's list (a
@@ -8493,7 +8516,7 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
 }
 
 // Our curse statues, once a second, as our messages: each to every Remastered target (own_due). The Remastered games'
-// statues are handed to our game again every 20 s.
+// statues and messages are handed to our game again every 20 s.
 std::map<uint64_t, OwnItem> g_own_statues;  // game thread: by the statue's id
 
 void carry_statues(const std::set<uint64_t>& targets) {
@@ -8503,6 +8526,7 @@ void carry_statues(const std::set<uint64_t>& targets) {
     if (now() - again >= 20.0) {
         again = now();
         pulldb::statues_again();
+        pulldb::messages_again(targets);
     }
     if (targets.empty()) return;  // PTDE players only: the node network carries them
     const uint64_t me = steam::self();

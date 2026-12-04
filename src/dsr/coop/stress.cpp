@@ -873,17 +873,17 @@ bool remote(const char* line, char* reply, size_t size) {
         return true;
     }
     if (std::strcmp(cmd, "useitem") == 0) {
-        // useitem ID: the co-op's part of using the goods ID (not the Red Eye Orbs or the Dragon Eye: those would
-        // invade whatever world the search picks).
+        // useitem ID [force]: the goods ID used as from the menu: the item check first (the co-op's answer and the
+        // game's own rule, items::test_can_use), then the co-op's part of the use; `force` skips the check (up to
+        // 2.9.0's test builds useitem always did). The invasion items' searches take only the test hosts' worlds
+        // (testhosts; session::test_worlds), so they are not refused here any more.
         int id = 0;
-        sscanf_s(line, "%*s %d", &id);
-        if (id == 102 || id == 111 || id == 114 || id == 389002) {
-            std::snprintf(reply, size, "useitem %d: refused (it would invade a stranger's world; use coopinvade HOST)", id);
-            return true;
-        }
+        char force[16] = "";
+        sscanf_s(line, "%*s %d %15s", &id, force, static_cast<unsigned>(sizeof(force)));
         InterlockedExchange(&g_cov_a, id);
+        InterlockedExchange(&g_cov_b, std::strcmp(force, "force") == 0 ? 1 : 0);
         InterlockedExchange(&g_cov_req, 10);
-        std::snprintf(reply, size, "useitem %d: in the log", id);
+        std::snprintf(reply, size, "useitem %d%s: in the log", id, std::strcmp(force, "force") == 0 ? " force" : "");
         return true;
     }
     if (std::strcmp(cmd, "nancopy") == 0) {
@@ -1220,8 +1220,15 @@ void tick() {
         } else if (c == 12) {
             session::test_nan_copy();
         } else if (c == 10) {
-            LOG_INFO("[diag] useitem %d: %s", static_cast<int>(g_cov_a),
-                     items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
+            const int usable = g_cov_b ? 1 : items::test_can_use(g_cov_a);
+            if (usable != 1) {
+                LOG_INFO("[diag] useitem %d: not used (%s)", static_cast<int>(g_cov_a),
+                         usable < 0 ? "no character" : "the item check refuses it now, as the menu would");
+            } else {
+                LOG_INFO("[diag] useitem %d%s: %s", static_cast<int>(g_cov_a),
+                         g_cov_b ? " (forced past the item check)" : " (the item check allows it)",
+                         items::test_use(g_cov_a) ? "handled by the co-op" : "left to the game");
+            }
         } else if (c == 14) {
             knell::test_price(g_cov_a != 0, g_cov_b != 0);
         } else if (c == 15) {

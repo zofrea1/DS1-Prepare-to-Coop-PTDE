@@ -96,6 +96,9 @@ void set_can_use(int (*fn)(int32_t goods_id));
 void set_use_handler(bool (*fn)(int32_t goods_id));
 // Diagnostics: the co-op's part of an item's use (the use handler), without the game's own.
 bool test_use(int32_t goods_id);
+// Diagnostics: the item check as the game makes it for the player's quick item, through our hook (the co-op's answer
+// and the game's own rule): 1 usable, 0 not, -1 no character.
+int test_can_use(int32_t goods_id);
 // Text of the Parchment dialog.
 void set_dialog_text(const wchar_t* (*fn)());
 

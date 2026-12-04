@@ -3752,8 +3752,9 @@ void host_world_tick() {
     const auto* bytes = reinterpret_cast<const uint8_t*>(&m);
     if (std::vector<uint8_t>(bytes, bytes + sizeof(m)) == g_world_sent) return;
     g_world_sent.assign(bytes, bytes + sizeof(m));
+    // send_msg: a PTDE guest's copy leaves out our warp list's 21st entry, which its list lacks (crossplay.cpp).
     for (uint64_t id : g_admitted) {
-        if (!peer_is_invader(id) && !is_lost(id)) steam::send(id, &m, sizeof(m), true);
+        if (!peer_is_invader(id) && !is_lost(id)) send_msg(id, &m, sizeof(m), true);
     }
 }
 

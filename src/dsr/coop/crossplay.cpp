@@ -1023,19 +1023,24 @@ static_assert(offsetof(protocol::InfoMore5, floor_index) == kInfoFloor + 4, "kIn
 static_assert(offsetof(protocol::SignFloorMsg, floor_index) == kSignFloor + 4, "kSign floor: map, index");
 
 // A bonfire PTC names by its warp id (the bonfire's character entity + 2000): kWelcome (where a joiner stands and its
-// respawn), kState (the host's last bonfire), kBonfireWarp and kHomeward (where the guests go), kTravel (where a
-// guest asks the host to take everyone) and kCutFollow (the respawn a cutscene set). Remastered registers one bonfire
-// PTDE's maps lack (2026-12-04, every map's event 0 compared: 2009[03] RegisterBonfire): the Catacombs' third,
-// 1302962 (object o0200_0003 1301962, character c1000_0003 1300962, flag 11300976, at (21.4, -157.5, 250.7)). A PTDE
-// game sent there loads m13_00 at the map's default spot (5, 3, -20), a fall to death, and a PTDE guest takes the
-// host's bonfire as its respawn (the deaths after it end there too). Toward PTDE it is named as the bonfire of that
-// map a PTDE game has nearest it, the Catacombs' first (1302960, 65 m off).
-constexpr size_t kWelcomeBonfire = offsetof(protocol::Welcome, bonfire);
+// respawn), kState (the host's last bonfire), kHomeward (where the guests go) and kCutFollow (the respawn a cutscene
+// set); or by its warp point (the bonfire's Player part, its object - 980, WarpNextStage_Bonfire's argument):
+// kBonfireWarp (where the guests go) and kTravel (where a guest asks the host to take everyone). Remastered registers
+// one bonfire PTDE's maps lack (2026-12-04, every map's event 0 compared: 2009[03] RegisterBonfire): the Catacombs'
+// third, warp id 1302962, warp point 1300982 (object o0200_0003 1301962, character c1000_0003 1300962, Player part
+// c0000_0003 1300982 at (21.6, -157.3, 252.7), flag 11300976; the warp list's 21st entry {220, 1301962, 2020}). A
+// PTDE game told either loads m13_00 and finds no such spot: the map's default start, a fall to death. Both pass to
+// PTDE as they are: the PTDE build gives its game ids of its own and stands its player at that Player part's place
+// (src/coop/crossplay.h stand_in; the user, 2026-12-04: PTDE players are brought along and dropped where the host
+// is), for a join, an invader's arrival, a followed warp, Homeward, a cutscene and the respawns after them. A
+// Remastered guest's kTravel there reaches a PTDE host as 1300982, which its warp list lacks: refused
+// (kTravelNotThere). kState's is named as the Catacombs' first (1302960, 67 m off): a PTDE game keeps the host's last
+// bonfire and reads it nowhere.
 constexpr size_t kStateBonfire = offsetof(protocol::StateMsg, bonfire);
-constexpr size_t kWarpBonfire = offsetof(protocol::BonfireMsg, bonfire);
-constexpr size_t kHomewardBonfire = offsetof(protocol::HomewardMsg, bonfire);
-constexpr size_t kTravelBonfire = offsetof(protocol::TravelMsg, bonfire);
-constexpr size_t kCutBonfire = offsetof(protocol::CutFollowMsg, bonfire);
+// kHostWorld.warps, bit i: the host has rested at the warp list's i-th bonfire. Remastered's list has 21 entries, the
+// last its own bonfire; PTDE's has the first 20, the same. Bit 20 is cleared toward PTDE (it reads only bits 0-19).
+constexpr size_t kHostWarps = offsetof(protocol::HostWorldMsg, warps);
+constexpr uint32_t kPtdeWarps = (1u << 20) - 1;
 struct BonfireStandIn {
     int32_t dsr, ptde;
 };
@@ -1078,12 +1083,8 @@ bool Translator::ptc_remaps(uint8_t type) {
     case protocol::kBulletAim:
     case protocol::kAnimDone:
     case protocol::kItemDrop:
-    case protocol::kWelcome:
     case protocol::kState:
-    case protocol::kBonfireWarp:
-    case protocol::kHomeward:
-    case protocol::kTravel:
-    case protocol::kCutFollow:
+    case protocol::kHostWorld:
     case protocol::kBonfireLit:
     case protocol::kBonfireKindle:
     case protocol::kBonfires:
@@ -1226,24 +1227,14 @@ Verdict Translator::ptc_message(std::vector<uint8_t>& m, bool to_dsr, const char
     case protocol::kInfo:
         if (m.size() >= kInfoFloor + 8) floor_remap(m, kInfoFloor, to_dsr);
         break;
-    case protocol::kWelcome:
     case protocol::kState:
-    case protocol::kBonfireWarp:
-    case protocol::kHomeward:
-    case protocol::kTravel:
-    case protocol::kCutFollow: {
-        const uint8_t t = m[offsetof(protocol::Header, type)];
-        const size_t at = t == protocol::kWelcome       ? kWelcomeBonfire
-                          : t == protocol::kState       ? kStateBonfire
-                          : t == protocol::kBonfireWarp ? kWarpBonfire
-                          : t == protocol::kHomeward    ? kHomewardBonfire
-                          : t == protocol::kTravel      ? kTravelBonfire
-                                                        : kCutBonfire;
-        if (!to_dsr && m.size() >= at + 4) {
-            wr32(m, at, static_cast<uint32_t>(ptde_bonfire(static_cast<int32_t>(rd32(m, at)))));
+        if (!to_dsr && m.size() >= kStateBonfire + 4) {
+            wr32(m, kStateBonfire, static_cast<uint32_t>(ptde_bonfire(static_cast<int32_t>(rd32(m, kStateBonfire)))));
         }
         break;
-    }
+    case protocol::kHostWorld:
+        if (!to_dsr && m.size() >= kHostWarps + 4) wr32(m, kHostWarps, rd32(m, kHostWarps) & kPtdeWarps);
+        break;
     case protocol::kBonfireLit:
     case protocol::kBonfireKindle:
         if (!to_dsr && m.size() >= kLitBonfire + 4 && !entity_in_ptde(static_cast<int32_t>(rd32(m, kLitBonfire)))) {

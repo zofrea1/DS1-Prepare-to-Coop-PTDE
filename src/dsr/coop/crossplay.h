@@ -103,14 +103,16 @@ public:
     // collisions (crossplay-design.md section 8): kNear, kHurtList, kDeadList, kEventLead, kNpcPhantoms, kNpcSummons,
     // kBulletAim, the floor of kInfo (InfoMore5), kSign (SignFloorMsg) and kItemDrop (its entry's), and the ones that
     // name a part or a bullet only Remastered has (kAnimDone, kEventLead, the NPC lists, kBulletAim), and those that
-    // name a bonfire (kWelcome, kState, kBonfireWarp, kHomeward, kTravel, kCutFollow: ptde_bonfire; kBonfireLit,
-    // kBonfireKindle and kBonfires by its object: left out). ptc_remaps: the message type is one. ptc_message: `msg`
+    // name a bonfire or the warp list (kState: ptde_bonfire; kBonfireLit, kBonfireKindle and kBonfires by its object:
+    // left out; kHostWorld: its warp list's 21st entry left out; kWelcome, kHomeward, kCutFollow, kBonfireWarp and
+    // kTravel pass as they are: the PTDE build stands its player at Remastered's own bonfire, crossplay.cpp).
+    // ptc_remaps: the message type is one. ptc_message: `msg`
     // (the whole message, protocol.h Header first) rewritten in place for the other game; a list leaves out the
     // enemies (or bonfires) that game lacks (counted in `left_out`), a floor it lacks becomes none. Drop: the
     // message's one enemy, bullet or bonfire is one the other game lacks, or the message does not read.
     static bool ptc_remaps(uint8_t type);
     // A bonfire (warp id) as a PTDE game knows it: Remastered's own Catacombs bonfire 1302962 is named as 1302960
-    // (ptc_message does this toward PTDE for every PTC message that names a bonfire); any other id is returned.
+    // (ptc_message does this toward PTDE in kState, the host's last bonfire); any other id is returned.
     static int32_t ptde_bonfire(int32_t bonfire);
     Verdict ptc_message(std::vector<uint8_t>& msg, bool to_dsr, const char** why, int* left_out = nullptr) const;
 

@@ -3257,14 +3257,18 @@ bool install_multiwall() {
 // up to 1.1.0. Nobody travels while a living teammate fights a boss: the trip would take them out of the fight.
 namespace {
 constexpr uintptr_t kBonfireWarp = 0x4AAF30;  // PTDE 0x00D62CA0
-// The warp list (0x1A325C0, 20 entries {flag, bonfire object, text}, as PTDE's 0x12DE888): an entry is offered while
-// its flag (200-219) is on in the world's store (0x6ED740 builds the list, 0x6ED260 counts it; PTDE 0xC40A50,
+// The warp list (0x1A325C0, 21 entries {flag, bonfire object, text}; PTDE's 0x12DE888 has the first 20, the same, and
+// the 21st, {220, 1301962, 2020}, is Remastered's own Catacombs bonfire at Vamos's forge): an entry is offered while
+// its flag (200-220) is on in the world's store (0x6ED740 builds the list, 0x6ED260 counts it; PTDE 0xC40A50,
 // 0xC406D0). A rest sets it (straight into the store, past the flag hooks), so these flags tell where the player of
 // that world has rested. A guest's store has the host's from the join on, plus the guest's own rests there.
 constexpr uintptr_t kWarpList = 0x1A325C0;  // PTDE 0x012DE888
 }  // namespace
 
-constexpr int kWarpEntries = 20;
+// Up to 2026-12-04 20: a guest's warp list showed the Vamos bonfire by the guest's own flag 220, not the host's, and
+// a host refused a guest's travel there (warp_destination). kHostWorld.warps bit 20 is that entry (the Remastered
+// build clears it toward PTDE, crossplay.cpp).
+constexpr int kWarpEntries = 21;
 const uintptr_t kRetWarpList = 0x6ED7F0;   // PTDE 0x00C40A5F (call 0x6ED7EB in 0x6ED740, through the wrapper 0x4F57A0)
 const uintptr_t kRetWarpCount = 0x6ED296;  // PTDE 0x00C406F2 (call 0x6ED291 in 0x6ED260)
 constexpr int kFlagLordvessel = 710;  // the player owns the Lordvessel (common event 710): the bonfire menu's Warp

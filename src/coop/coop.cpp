@@ -120,6 +120,15 @@ int can_use(int32_t id) {
     switch (id) {
         case items::kInvade:  // 1.6.0: also while hosting, with no invader in the world (the party invades together)
             return (!in_session || session::group_invade_open()) && area_allows(id) ? 1 : 0;
+        // The Red Eye Orb, the Cracked Red Eye Orb and the Dragon Eye invade as the Chaos Eye Orb does (CovenantItems,
+        // 2.8.0), so in a session they answer as it does: while hosting the party invades together (use_item). Up to
+        // 2.9.0 the game's own rule answered them there, and it refused them in our hosted world (xplay21o: the Dragon
+        // Eye's question "Try searching for the owner of a Dragon Scale?" answered, and nothing used; the rows are
+        // marked not for multiplayer, EquipParamGoods enable_multi 0). Out of a session the game's rule stands (the
+        // Red Eye Orbs want human form), as it always did.
+        case 102: case 111: case 114:
+            if (!g_cfg.covenant_items || !in_session) return -1;
+            return session::group_invade_open() && area_allows(id) ? 1 : 0;
         case items::kHost:
         case items::kJoin:
             return !in_session && area_allows(id) ? 1 : 0;

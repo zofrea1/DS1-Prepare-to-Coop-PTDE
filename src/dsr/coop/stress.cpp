@@ -35,6 +35,7 @@
 #include "steam.h"
 #include "talk.h"
 #include "world.h"
+#include "remote.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -91,7 +92,8 @@ volatile LONG g_spread = 0;
 volatile LONG g_indict_req = 0;   // revenge 1 / indicted 2 (indict.cpp's tests)
 volatile LONG g_barlist_req = 0;  // barlist
 // Covenant tests (2.8.0), done on the game thread: 1 deed (a = which, b = units, c = forest), 2 curse (a = seconds),
-// 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's session use), 5 join, 6 invade.
+// 3 vow (a = the covenant to set, -1 only reads), 4 eye (the Eye of Death's use; text = the hosts it may knock on,
+// "" those named before), 5 join, 6 invade, 18 eyehosts (text = those hosts, named only).
 volatile LONG g_cov_req = 0;
 volatile LONG g_cov_a = 0, g_cov_b = 0, g_cov_c = 0;
 char g_cov_text[64] = "";
@@ -973,9 +975,21 @@ bool remote(const char* line, char* reply, size_t size) {
         std::snprintf(reply, size, "vow: in the log");
         return true;
     }
-    if (std::strcmp(cmd, "eye") == 0) {
-        InterlockedExchange(&g_cov_req, 4);
-        std::snprintf(reply, size, "eye: the Eye of Death's use in a session (see the log)");
+    if (std::strcmp(cmd, "eye") == 0 || std::strcmp(cmd, "eyehosts") == 0) {
+        // eye [HOSTS]: the Eye of Death used now; eyehosts HOSTS: named only, for a use by hand. HOSTS (parts of host
+        // names, comma-separated) are the only worlds this machine's eye knocks on, kept until named again; while none
+        // is named it knocks on none (session::test_eye_guard: a test never curses a stranger's world or the Deck).
+        char hosts[64] = "";
+        sscanf_s(line, "%*s %63s", hosts, static_cast<unsigned>(sizeof(hosts)));
+        const bool use = cmd[3] == 0;
+        if (!use && !hosts[0]) {
+            std::snprintf(reply, size, "eyehosts: name the hosts (eyehosts HOST[,HOST])");
+            return true;
+        }
+        strncpy_s(g_cov_text, hosts, _TRUNCATE);
+        InterlockedExchange(&g_cov_req, use ? 4 : 18);
+        std::snprintf(reply, size, "%s %s: %s", cmd, hosts[0] ? hosts : "(the hosts named before)",
+                      use ? "the Eye of Death used (see the log)" : "the only hosts the eye knocks on");
         return true;
     }
     if (std::strcmp(cmd, "coophost") == 0 || std::strcmp(cmd, "coopleave") == 0) {
@@ -1119,6 +1133,12 @@ bool remote(const char* line, char* reply, size_t size) {
 }
 
 void tick() {
+    // The Eye of Death's test guard (session::test_eye_guard): on once this machine's remote control is on.
+    static bool eye_guard = false;
+    if (!eye_guard && remote_enabled()) {
+        eye_guard = true;
+        session::test_eye_guard();
+    }
     if (g_freq == 0) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -1164,8 +1184,15 @@ void tick() {
                      "Medals %d", covenant::vow(), covenant::vow_name(covenant::vow()), g_cov_a >= 0 ? " (set)" : "",
                      items::count(500), items::count(374), items::count(109), items::count(1110), items::count(375));
         } else if (c == 4) {
-            if (items::count(109) < 1) items::give(109, 1);
-            LOG_INFO("[diag] eye: %s", session::gravelord_curse() ? "used in the session" : "not in a session");
+            if (g_cov_text[0]) session::test_eye_hosts(g_cov_text);
+            if (!session::test_eye_named()) {
+                LOG_INFO("[diag] eye: no host named (eye HOST[,HOST]): not used");
+            } else {
+                if (items::count(109) < 1) items::give(109, 1);
+                LOG_INFO("[diag] eye: %s", session::gravelord_curse() ? "used in the session" : "not in a session");
+            }
+        } else if (c == 18) {
+            session::test_eye_hosts(g_cov_text);
         } else if (c == 5) {
             session::join();
         } else if (c == 6) {

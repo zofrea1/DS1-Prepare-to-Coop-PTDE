@@ -202,7 +202,7 @@ bool put_statue(uint32_t db, const uint8_t* data) {
 
 }  // namespace
 
-std::vector<std::vector<uint8_t>> own_messages() {
+std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
     std::vector<std::vector<uint8_t>> out;
     const uint32_t db = message_db();
     const uint64_t me = steam::self();
@@ -210,10 +210,13 @@ std::vector<std::vector<uint8_t>> own_messages() {
     if (!db || !me || !read32(db + kMsgOwnHead, &head) || !head || !read32(head, &node)) return out;
     static std::set<uint64_t> told;  // the requests whose reason not to send them was logged (game thread)
     int n = 0;
+    bool whole = true;
     for (int i = 0; node && node != head && i < 64; ++i) {
         uint32_t req = 0;
         uint8_t r[kRequestRead];
-        if (read32(node + 8, &req) && req && read_bytes(req, r, sizeof(r))) {
+        if (!read32(node + 8, &req) || !req || !read_bytes(req, r, sizeof(r))) {
+            whole = false;
+        } else {
             ++n;
             uint64_t rid = 0;
             std::memcpy(&rid, r + 0x10, sizeof(rid));
@@ -244,8 +247,12 @@ std::vector<std::vector<uint8_t>> own_messages() {
                 }
             }
         }
-        if (!read32(node, &node)) break;
+        if (!read32(node, &node)) {
+            whole = false;
+            break;
+        }
     }
+    if (listed) *listed = whole && node == head;
     static int was = -1;  // the list's count at the last line
     if (n != was) {
         LOG_INFO("[net] Our game's own messages: %d in its list, %u of them go to Remastered games", n,

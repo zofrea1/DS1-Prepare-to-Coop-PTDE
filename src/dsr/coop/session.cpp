@@ -8049,7 +8049,10 @@ void log_session_keys() {
 //  * messages: our own (the game's list of those we wrote, pulldb::own_messages, read once a second) go to every
 //    linked game, PTDE's layout with our Steam id as the author (pullitems.h), passed on twice (hops 2), and to each
 //    game linked later; a linked game's message, checked (pullitems::message_ok: its author is its origin), is kept
-//    for the game's next list (pulldb::message_received, pulldb::tick) and passed on as an event is.
+//    for the game's next list (pulldb::message_received, pulldb::tick) and passed on as an event is. The list of our
+//    own messages' ids (pullitems::kOwnListKind) goes too, when it changes and every 120 s while a character is
+//    loaded (send_own_list); a linked game's list ends our keeping of its messages it no longer names
+//    (pulldb::messages_listed), as the server's list rounds left out an erased one, and is passed on.
 //  * bloodstains: our own (the game's own list holds the last, pulldb::own_stain, read once a second) go as messages
 //    do, with the replay in PTDE's form (pullitems.h); a linked game's, checked whole (pullitems::stain_ok), is kept
 //    for the game's next list (pulldb::stain_received) and passed on.
@@ -8563,6 +8566,36 @@ int own_due(OwnItem& o, uint64_t to) {
     return 2;
 }
 
+// The ids of our own messages (pullitems::kOwnListKind) to every linked game when they change and every
+// kOwnListEvery seconds, with a new seq each time: a game keeps for its lists only those of ours the newest list names.
+// One we erase (0x798040, which asked the server to remove it: 0x79D760), or the oldest when a seventh is written
+// (0x7979A0), leaves our game's list: a Remastered game keeps it no longer, as the server's rounds left it out, and a
+// PTDE game's copy goes at its own time, as when a PTDE writer erases one. Up to 2026-12-03 a Remastered game put an
+// erased one back at each list round (49ca870's run: Warpage's "Here!", erased at 21:19:51). Only while a character
+// is loaded: the list is the character's, from its save.
+void send_own_list(const std::vector<uint64_t>& links, const std::set<uint64_t>& ids) {
+    static std::set<uint64_t> sent_ids;
+    static double sent_at = -1e9;
+    static bool sent = false;
+    if (links.empty() || (sent && ids == sent_ids && now() - sent_at < pullitems::kOwnListEvery)) return;
+    const std::vector<uint64_t> v(ids.begin(), ids.end());
+    uint8_t body[8 + 8 * pullitems::kOwnListMax];
+    const size_t size = pullitems::own_list_make(v.data(), v.size(), body);
+    const uint32_t seq = ++g_extra_seq;
+    const uint64_t me = steam::self();
+    for (uint64_t to : links) {
+        send_extra(to, kDbBloodMessage, pullitems::kOwnListKind, me, kGameRemastered, seq, 2, body, size);
+    }
+    if (sent && ids != sent_ids) {
+        LOG_INFO("[coop] Online extras: our own messages: %zu in our game's list now (%zu before); the list went to "
+                 "%zu linked game(s), which keep no longer the ones it does not name", ids.size(), sent_ids.size(),
+                 links.size());
+    }
+    sent = true;
+    sent_ids = ids;
+    sent_at = now();
+}
+
 // Our own messages, once a second: each to every linked game (own_due). A message gone from the game's list (a
 // seventh written, or erased) goes no more.
 std::map<uint64_t, OwnItem> g_own_messages;  // game thread: by the message's id
@@ -8571,7 +8604,8 @@ void carry_messages() {
     static double last = 0;
     if (now() - last < 1.0) return;
     last = now();
-    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
+    bool listed = false;
+    const std::vector<std::vector<uint8_t>> own = pulldb::own_messages(&listed);
     std::set<uint64_t> ids;
     const std::vector<uint64_t> links = linked_nodes();
     const uint64_t me = steam::self();
@@ -8607,6 +8641,7 @@ void carry_messages() {
     for (auto it = g_own_messages.begin(); it != g_own_messages.end();) {
         it = ids.count(it->first) ? std::next(it) : g_own_messages.erase(it);
     }
+    if (listed && game::in_game() && !game::loading()) send_own_list(links, ids);
 }
 
 // Our own bloodstain, once a second, as our messages: to every linked game (own_due). A new death's replaces it.
@@ -8796,6 +8831,23 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
     if (m.size > kNetExtraMax || size < sizeof(m) + m.size || !m.origin || m.origin == steam::self()) return;
     if (extra_seen(m.origin, m.seq)) return;
     const uint8_t* body = data + sizeof(m);
+    if (m.db == kDbBloodMessage && m.kind == pullitems::kOwnListKind) {  // a writer's list of its own messages
+        uint64_t ids[pullitems::kOwnListMax];
+        const int n = pullitems::own_list_read(body, m.size, ids);
+        if (n < 0) {
+            static int lines = 0;
+            if (++lines <= 20) {
+                LOG_INFO("[coop] Online extras: a malformed list of messages (%u bytes) from %s was dropped",
+                         static_cast<unsigned>(m.size), extra_from(m.origin, from, m.game).c_str());
+            }
+            return;
+        }
+        pulldb::messages_listed(m.origin, m.seq, ids, n);
+        if (m.hops > 0) {
+            spread_item(m.db, m.kind, body, m.size, m.origin, m.game, m.seq, static_cast<uint8_t>(m.hops - 1), from);
+        }
+        return;
+    }
     // A malformed message, or one not its origin's own, is dropped here (netsafe), never kept nor passed on.
     if (m.db == kDbBloodMessage && !pullitems::message_ok(body, m.size, m.origin)) {
         static int lines = 0;
@@ -8840,7 +8892,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         if (!vagrants::received(body)) LOG_INFO("[coop] Online extras: the game turned down a vagrant from %s",
                                                 extra_from(m.origin, from, m.game).c_str());
     } else if (m.db == kDbBloodMessage && m.kind == pullitems::kMessageKind) {
-        pulldb::message_received(body);
+        pulldb::message_received(body, m.seq);
         if (m.hops > 0) {
             spread_item(m.db, m.kind, body, pullitems::kMessageSize, m.origin, m.game, m.seq,
                         static_cast<uint8_t>(m.hops - 1), from);

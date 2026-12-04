@@ -32,7 +32,8 @@
 //  * Rating: reading a message keeps it for the rating menu (0x799960) and a rating goes to the server by the item's
 //    server id (0x799C70, 0x79A830); both only while connected, so ratings stay off here (not carried).
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
-// with the game's counts for each map they are in, the map we are in first.
+// with the game's counts for each map they are in, the map we are in first; a writer's list of its own ends the
+// keeping of one it erased (messages_listed), as its erase (0x798040 -> 0x79D760) took it off the server.
 // FrpgNetBloodStainDb (FrpgNetManImp + 0xB60, ctor 0x79DF20; PTDE [0x137E204] + 0xB44):
 //  * Our own: at a death 0x79EF80 makes the item (0x79F040 -> 0x79F220: 0x7A1540, its replay compressed by
 //    0x7A18A0), adds it to the items (0x79F340 -> 0x79ECD0) and keeps it in the own list (+0x40; the one before moves
@@ -279,6 +280,7 @@ using MessageAddFn = void (*)(uintptr_t db, const uint8_t* record, uintptr_t, ui
 struct Kept {
     uint8_t data[kMessageSize];
     double arrived;
+    uint32_t seq;  // its NetExtra seq: its writer's counter
 };
 // The linked games' messages, by (author, id): the server's part. Game thread.
 std::map<std::pair<uint64_t, uint64_t>, Kept> g_kept;
@@ -812,16 +814,21 @@ bool install() {
     return ok && stains && !g_ghosts_off && !g_statues_off;
 }
 
-std::vector<std::vector<uint8_t>> own_messages() {
+std::vector<std::vector<uint8_t>> own_messages(bool* listed) {
     std::vector<std::vector<uint8_t>> out;
     const uintptr_t db = message_db();
     const uint64_t me = steam::self();
-    if (!db || !me) return out;
+    uintptr_t head = 0;
+    if (!db || !me || !read_ptr(db + kMsgOwnHead, &head) || !head) return out;
+    bool whole = true;
     uint8_t mine[16], zero[16] = {};
     pullitems::put_author(mine, me);
     each_value(db + kMsgOwnHead, [&](uintptr_t req) {
         uint8_t r[kRequestRead];
-        if (!read(req, r, sizeof(r))) return;
+        if (!read(req, r, sizeof(r))) {
+            whole = false;
+            return;
+        }
         // Written here (offline: no author) or by this player's game online before.
         static std::set<uint64_t> told;
         uint64_t rid = 0;
@@ -851,16 +858,18 @@ std::vector<std::vector<uint8_t>> own_messages() {
                      static_cast<unsigned long long>(rid), map, pos[0], pos[1], pos[2], angle, text, word);
         }
     });
+    if (listed) *listed = whole;
     return out;
 }
 
-void message_received(const uint8_t* data) {
+void message_received(const uint8_t* data, uint32_t seq) {
     uint64_t id = 0;
     std::memcpy(&id, data + pullitems::kIdAt, sizeof(id));
     const auto key = std::make_pair(pullitems::author_id(data + pullitems::kAuthorAt), id);
     Kept& k = g_kept[key];
     std::memcpy(k.data, data, kMessageSize);
     k.arrived = now();
+    k.seq = seq;
     // As many as the game's own list keeps (+0x38); the oldest go first.
     uint32_t cap = 0x80;
     if (const uintptr_t db = message_db()) {
@@ -873,6 +882,34 @@ void message_received(const uint8_t* data) {
             if (it->second.arrived < oldest->second.arrived) oldest = it;
         }
         g_kept.erase(oldest);
+    }
+}
+
+// The server's twin of an erase: Remastered's erase (0x798040) asks the server to remove the message (0x79D760), and
+// the list rounds bring it no more; the game's copy goes at its own time (0x79CEC0: 300 s neither placed nor kept for
+// a rating). Here the writer's newer list leaves it out, and deliver() puts it back no more. A message sent after the
+// list (its seq the newer) is not one the list could name.
+void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n) {
+    int gone = 0;
+    std::string where;
+    for (auto it = g_kept.begin(); it != g_kept.end();) {
+        if (it->first.first != author || std::find(ids, ids + n, it->first.second) != ids + n ||
+            static_cast<int32_t>(seq - it->second.seq) <= 0) {
+            ++it;
+            continue;
+        }
+        uint32_t map = 0;
+        std::memcpy(&map, it->second.data + pullitems::kMapAt, sizeof(map));
+        char b[24];
+        std::snprintf(b, sizeof(b), "%sm%02u_%02u", where.empty() ? "" : ", ", map >> 24, (map >> 16) & 0xFF);
+        where += b;
+        it = g_kept.erase(it);
+        ++gone;
+    }
+    if (gone) {
+        LOG_INFO("[coop] Online extras: %d message(s) of %s (%016llx) left its game's own list (erased, or the oldest "
+                 "of seven) and are no longer kept for our game's lists (%s); our game's copy goes at its own time",
+                 gone, steam::persona(author).c_str(), static_cast<unsigned long long>(author), where.c_str());
     }
 }
 

@@ -1202,6 +1202,34 @@ void test_message_request() {
     check(pullitems::message_ok(m, sizeof(m), me), "own request with a word into a message");
 }
 
+void test_own_list() {
+    uint8_t b[8 + 8 * pullitems::kOwnListMax + 16] = {};
+    uint64_t got[pullitems::kOwnListMax] = {};
+    check(pullitems::own_list_make(nullptr, 0, b) == 8 && pullitems::own_list_read(b, 8, got) == 0,
+          "own list: an empty one (all erased) is a list");
+    const uint64_t ids[3] = {0x0000000100000007ull, 0x0000000100000009ull, 0x000000020000000Aull};
+    const size_t n = pullitems::own_list_make(ids, 3, b);
+    check(n == 32 && pullitems::own_list_read(b, n, got) == 3 && got[0] == ids[0] && got[2] == ids[2],
+          "own list: three ids there and back");
+    check(pullitems::own_list_read(b, n - 1, got) == -1 && pullitems::own_list_read(b, n + 8, got) == -1,
+          "own list: a size not its count's refused");
+    b[4] = 1;
+    check(pullitems::own_list_read(b, n, got) == -1, "own list: its second word not 0 refused");
+    b[4] = 0;
+    std::memset(b + 16, 0, 8);
+    check(pullitems::own_list_read(b, n, got) == -1, "own list: an id 0 refused");
+    uint64_t many[pullitems::kOwnListMax + 4];
+    for (size_t i = 0; i < pullitems::kOwnListMax + 4; ++i) many[i] = i + 1;
+    const size_t m = pullitems::own_list_make(many, pullitems::kOwnListMax + 4, b);
+    check(m == 8 + 8 * pullitems::kOwnListMax &&
+              pullitems::own_list_read(b, m, got) == static_cast<int>(pullitems::kOwnListMax),
+          "own list: at most kOwnListMax ids");
+    const uint32_t over = pullitems::kOwnListMax + 1;
+    std::memcpy(b, &over, 4);
+    check(pullitems::own_list_read(b, 8 + 8 * static_cast<size_t>(over), got) == -1,
+          "own list: a count over kOwnListMax refused");
+}
+
 }  // namespace
 
 int main() {
@@ -1226,6 +1254,7 @@ int main() {
     test_ghosts();
     test_statues();
     test_message_request();
+    test_own_list();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

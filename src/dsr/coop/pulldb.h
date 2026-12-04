@@ -22,11 +22,18 @@ namespace coop::pulldb {
 bool install();
 
 // Game thread: our own messages (the game's list of those we wrote, at most its 6), each in PTDE's layout
-// (pullitems.h) with our Steam id as its author.
-std::vector<std::vector<uint8_t>> own_messages();
+// (pullitems.h) with our Steam id as its author. `listed`, when given, is set when the game's list was read (then an
+// empty result means it holds none of ours).
+std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
 
-// Game thread: a linked game's message (pullitems::message_ok passed), kept for our game's next list.
-void message_received(const uint8_t* data);
+// Game thread: a linked game's message (pullitems::message_ok passed; `seq` its NetExtra seq), kept for our game's
+// next list.
+void message_received(const uint8_t* data, uint32_t seq);
+
+// Game thread: a writer's list of its own messages (pullitems::own_list_read passed, `n` ids; `seq` its NetExtra seq):
+// the messages of that writer kept for our game's lists that it does not name, and that came before it, are kept no
+// longer (erased, or the oldest of seven). The game's own copy goes at its own time.
+void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n);
 
 // Game thread: our own bloodstain (the game's own list holds the last one) in PTDE's layout, with our Steam id as its
 // author and its replay inflated by the game, in PTDE's form and stored (pullitems::make_stain); empty if there is

@@ -105,6 +105,42 @@ inline bool message_ok(const uint8_t* m, size_t size, uint64_t origin) {
     return id && map_ok(map) && place_ok(m + kPosAt, m + kAngleAt) && message_text_ok(text, word);
 }
 
+// A writer's own messages (NetExtra db 3, kind kOwnListKind, which is no game's packet kind and goes to no game): the
+// ids of those its game's list of its own holds, sent when they change and every kOwnListEvery seconds while it plays.
+// A message erased leaves that list (PTDE 0xC78F00 -> 0xBDCCD0; Remastered 0x798040, which also asks the server to
+// remove it, 0x79D760), as does the oldest when a seventh is written (PTDE 0xBDE150, Remastered 0x7979A0). Remastered
+// games then keep it no longer for their lists, as the server listed it no more; their game's copy goes at its own
+// time, as a server message's did: after 300 s neither placed nor kept for a rating (PTDE 0xBDD930, Remastered
+// 0x79CEC0).
+//   +0x00 u32 the count (at most kOwnListMax), +0x04 u32 0, then the count's u64 ids (none 0)
+constexpr uint8_t kOwnListKind = 0x40;
+constexpr uint32_t kOwnListMax = 32;
+constexpr double kOwnListEvery = 120.0;  // as often as Remastered's message list round (its default)
+
+// The list of `n` ids (at most kOwnListMax are taken) at `out` (room for 8 + 8 * kOwnListMax bytes); its size.
+inline size_t own_list_make(const uint64_t* ids, size_t n, uint8_t* out) {
+    if (n > kOwnListMax) n = kOwnListMax;
+    const uint32_t count = static_cast<uint32_t>(n), zero = 0;
+    std::memcpy(out, &count, 4);
+    std::memcpy(out + 4, &zero, 4);
+    if (n) std::memcpy(out + 8, ids, 8 * n);
+    return 8 + 8 * n;
+}
+
+// A list's ids into `ids` (room for kOwnListMax): their count, or -1 if it is not one.
+inline int own_list_read(const uint8_t* d, size_t size, uint64_t* ids) {
+    uint32_t n = 0, zero = 0;
+    if (!d || size < 8) return -1;
+    std::memcpy(&n, d, 4);
+    std::memcpy(&zero, d + 4, 4);
+    if (n > kOwnListMax || zero || size != 8 + 8 * static_cast<size_t>(n)) return -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memcpy(ids + i, d + 8 + 8 * i, 8);
+        if (!ids[i]) return -1;
+    }
+    return static_cast<int>(n);
+}
+
 // A bloodstain: PTDE's FrpgNetBloodStainDb node packet, kind 0, its data (0x34 bytes and the replay):
 //   +0x00 its author, +0x10 u64 its id, +0x18 u32 its map, +0x1C its place, +0x28 its facing (as a message's)
 //   +0x2C u32 the replay's size, +0x30 u32 its compressed size, +0x34 the compressed replay (a zlib stream)

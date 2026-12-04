@@ -16,8 +16,9 @@
 namespace coop::pulldb {
 
 // Game thread: our own messages (the message database's list of those we wrote, at most its 6), each in its node
-// packet's layout (pullitems.h); only those whose author is our Steam id.
-std::vector<std::vector<uint8_t>> own_messages();
+// packet's layout (pullitems.h); only those whose author is our Steam id. `listed`, when given, is set when the whole
+// list was read (then an empty result means it holds none of ours).
+std::vector<std::vector<uint8_t>> own_messages(bool* listed = nullptr);
 
 // Game thread: a Remastered game's message (pullitems::message_ok passed) into our game, as the kind-0 node packet a
 // linked game sends. False if the game had no message database or the call failed.

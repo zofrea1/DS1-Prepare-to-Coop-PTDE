@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace pullitems {
@@ -348,6 +349,31 @@ inline bool statue_ok(const uint8_t* s, size_t size, uint64_t origin) {
     std::memcpy(&id, s + kIdAt, sizeof(id));
     std::memcpy(&map, s + kMapAt, sizeof(map));
     return id && map_ok(map) && place_ok(s + kPosAt, s + kAngleAt);
+}
+
+// A carried bloodstain's or wandering ghost's replay (stain_replay passed) for a log line: the replay's second and
+// third words (Remastered's ghost takes its arm style and the hands' weapon slots from the third, its ReplayData
+// +0x88: 0x4138B0, 0x4138C0, 0x4138E0), the look's first word and two bytes, its 20 equipment ids (Remastered's ghost
+// puts them into its ChrAsm one by one, 0x366390) and its body scale. Empty if the replay is not one.
+inline void look_text(const uint8_t* item, size_t size, char* out, size_t n) {
+    uint8_t r[kReplayMax];
+    if (!n) return;
+    out[0] = 0;
+    const uint32_t frames = stain_replay(item, size, r);
+    if (!frames) return;
+    const uint8_t* look = r + kReplayHead + frames * kPtdeFrame;
+    uint32_t h[2] = {}, word = 0;
+    int32_t e[20] = {};
+    float s[5] = {};
+    std::memcpy(h, r + 4, sizeof(h));
+    std::memcpy(&word, look, sizeof(word));
+    std::memcpy(e, look + 8, sizeof(e));
+    std::memcpy(s, look + kLookScaleAt + 4, sizeof(s));
+    std::snprintf(out, n,
+                  "header %08X %08X, look %08X %u %u, weapons %d %d %d %d, ammo %d %d %d %d, protectors %d %d %d %d "
+                  "%d, rings %d %d, items %d %d %d %d %d, body %.2f %.2f %.2f %.2f %.2f",
+                  h[0], h[1], word, look[4], look[5], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[10],
+                  e[11], e[12], e[13], e[14], e[15], e[16], e[17], e[18], e[19], s[0], s[1], s[2], s[3], s[4]);
 }
 
 }  // namespace pullitems

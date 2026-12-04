@@ -8723,6 +8723,21 @@ void carry_statues() {
     }
 }
 
+// A wandering ghost's look for a line, when it differs from the last one logged for `who` (at most 12 lines in all):
+// Remastered games showed PTDE players' ghosts without their armour, with their weapons (49ca870's run), and the
+// sender's and the receiver's lines compare the looks.
+void ghost_look_line(const std::string& what, uint64_t who, const uint8_t* item, size_t size) {
+    static std::map<uint64_t, std::string> last;
+    static int lines = 0;
+    if (lines >= 12) return;
+    char t[512];
+    pullitems::look_text(item, size, t, sizeof(t));
+    if (!t[0] || last[who] == t) return;
+    last[who] = t;
+    ++lines;
+    LOG_INFO("[coop] Online extras: the look of %s: %s", what.c_str(), t);
+}
+
 // Our newest wandering ghost, once a second: to every linked game it has not gone to yet, once. The next one (25 s
 // on) replaces it.
 OwnItem g_own_ghost;
@@ -8741,6 +8756,7 @@ void carry_ghosts() {
         g_own_ghost = OwnItem{};
         g_own_ghost.seq = ++g_extra_seq;
         netlog::extra(true, kDbWanderingGhost, pullitems::kGhostKind, g.data(), g.size(), 0);
+        ghost_look_line("our wandering ghost", steam::self(), g.data(), g.size());
     }
     const uint64_t me = steam::self();
     size_t n = 0;
@@ -8911,6 +8927,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
     } else if (m.db == kDbWanderingGhost) {
         const bool in = pulldb::ghost_received(body, m.size);
+        ghost_look_line("a wandering ghost from " + extra_from(m.origin, from, m.game), m.origin, body, m.size);
         static int lines = 0;
         if (++lines <= 40) {
             uint32_t map = 0;

@@ -8101,6 +8101,21 @@ void dropped_before_link(uint64_t from) {
              static_cast<unsigned long long>(from));
 }
 
+// A wandering ghost's look for a line, when it differs from the last one logged for `who` (at most 12 lines in all):
+// Remastered games showed PTDE players' ghosts without their armour, with their weapons (49ca870's run), and the
+// sender's and the receiver's lines compare the looks.
+void ghost_look_line(const std::string& what, uint64_t who, const uint8_t* item, size_t size) {
+    static std::map<uint64_t, std::string> last;
+    static int lines = 0;
+    if (lines >= 12) return;
+    char t[512];
+    pullitems::look_text(item, size, t, sizeof(t));
+    if (!t[0] || last[who] == t) return;
+    last[who] = t;
+    ++lines;
+    LOG_INFO("[net] The look of %s: %s", what.c_str(), t);
+}
+
 // A NetExtra from a Remastered game (game thread). Only from a game we are linked with: one we chose, or one whose
 // lobby names us (link_accepts reads the last link search's lobbies, as for its P2P session), never another.
 void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
@@ -8189,6 +8204,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         const bool ok = pulldb::add_ghost(body, m.size);
         netlog::extra_arrived("WanderingGhost");
+        ghost_look_line("a wandering ghost from " + extra_from(m.origin, from, m.game), m.origin, body, m.size);
         if (++lines <= 40) {
             uint32_t map = 0;
             std::memcpy(&map, body + pullitems::kMapAt, sizeof(map));
@@ -8437,6 +8453,7 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
         g_own_ghost_id = id;
         g_own_ghost = OwnItem{};
         g_own_ghost.seq = ++g_extra_seq;
+        ghost_look_line("our wandering ghost", steam::self(), g.data(), g.size());
     }
     const uint64_t me = steam::self();
     size_t n = 0;

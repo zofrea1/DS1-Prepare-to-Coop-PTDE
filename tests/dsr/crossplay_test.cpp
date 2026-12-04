@@ -16,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1102,6 +1103,23 @@ void test_ghosts() {
     check(pullitems::stain_replay(g.data(), g.size(), r) == 5 && std::memcmp(r, p.data(), p.size()) == 0,
           "ghost's replay read back");
     check(!pullitems::ghost_ok(g.data(), g.size(), me + 1), "ghost of another author refused");
+    {
+        // The look's line: the equipment ids where the look keeps them (+8 behind the frames).
+        std::vector<uint8_t> q = p;
+        const size_t look = pullitems::kReplayHead + 5 * pullitems::kPtdeFrame;
+        const int32_t helm = 10000, bare = -1;
+        std::memcpy(q.data() + look + 8 + 8 * 4, &helm, 4);
+        std::memcpy(q.data() + look + 8 + 19 * 4, &bare, 4);
+        std::vector<uint8_t> h(pullitems::kStainHead + q.size() + 11);
+        h.resize(pullitems::make_stain(head, q.data(), q.size(), h.data()));
+        char t[512];
+        pullitems::look_text(h.data(), h.size(), t, sizeof(t));
+        const std::string s = t;
+        check(s.find("protectors 10000 ") != std::string::npos && s.find(" -1, body") != std::string::npos,
+              "ghost's look line: slot 8 and slot 19 where the look has them");
+        pullitems::look_text(h.data(), h.size() - 1, t, sizeof(t));
+        check(t[0] == 0, "ghost's look line: none for a replay cut short");
+    }
     check(!pullitems::ghost_ok(g.data(), g.size() - 1, me), "ghost cut short refused");
     std::vector<uint8_t> no_time = g;
     no_time[pullitems::kGhostTimeAt] = 0;

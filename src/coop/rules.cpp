@@ -230,15 +230,24 @@ __declspec(naked) void hk_party_reset() {
 // to a summon sign that never existed (no map, no floor), and the save made on the way out put them there
 // again on the next load. In one's own world nobody else is the master, so the return home is not armed
 // there. A co-op guest is taken home by the session code and is not armed either.
+// An invader's game armed it for any player who left: every Prepare to Co-op player has type 0 (guests, blades of the
+// Darkmoon and invaders alike; none comes through a sign), and cross-play carries the type as it is. In xplay21f
+// (2026-12-03) the 6700k (PTDE) invaded a Remastered host's Firelink; five seconds after the blade tst left, the
+// invader's own OnLeave_Limit (WarpNextStageKick) sent it home. PTDE 2.8.0 does the same in its own sessions: a guest,
+// a blade or another invader who left the host's world took the invader home. In vanilla only the master's leaving
+// does that, so for an invader it is armed only when the player who left is the host (session::host_number, by the
+// record's player number +8, which ebp holds here). The host's leaving still takes the invader home the game's way.
 constexpr uint32_t kMasterLeftSite = 0x00D79481;  // test bl,bl ; je 0xD794E1 ; call 0xD6B2A0
 constexpr uint32_t kMasterLeftSave = 0x00D6B2A0;  // save request, the first call of the armed branch
 
-bool __cdecl arm_master_left() {
+bool __cdecl arm_master_left(int number) {
     const char* why = nullptr;
     if (game::own_world()) {
         why = "this is our own world";
     } else if (g_state.active && g_state.guest && !g_state.invader) {
         why = "the session takes a co-op guest home";
+    } else if (g_state.active && g_state.invader && !session::host_number(number)) {
+        why = "we invade, and the player who left is not the host";
     }
     if (!why) return true;
     static int lines = 0;
@@ -247,6 +256,7 @@ bool __cdecl arm_master_left() {
 }
 
 // Returns with ZF set when the armed branch must be skipped (the patched site jumps to the function's end).
+// ebp: the record's player number (0xD793A9).
 __declspec(naked) void hk_master_left() {
     __asm {
         test bl, bl
@@ -261,7 +271,9 @@ __declspec(naked) void hk_master_left() {
         movdqu xmmword ptr [esp + 0x50], xmm5
         movdqu xmmword ptr [esp + 0x60], xmm6
         movdqu xmmword ptr [esp + 0x70], xmm7
+        push ebp
         call arm_master_left
+        add esp, 4
         movdqu xmm0, xmmword ptr [esp]
         movdqu xmm1, xmmword ptr [esp + 0x10]
         movdqu xmm2, xmmword ptr [esp + 0x20]

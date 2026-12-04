@@ -1024,6 +1024,15 @@ bool remote(const char* line, char* reply, size_t size) {
         achievements::test(line, reply, size);
         return true;
     }
+    if (std::strcmp(cmd, "infohold") == 0) {
+        // infohold MS: as a guest, a fellow guest's Info is dropped until MS ms after the host says it arrived (the
+        // host's word comes first, xplay21b); 0 ends it. Set it before the other player joins.
+        int ms = 0;
+        sscanf_s(line, "%*s %d", &ms);
+        session::test_info_hold(ms);
+        std::snprintf(reply, size, "infohold %d", ms);
+        return true;
+    }
     if (std::strcmp(cmd, "msgtrace") == 0) {
         // msgtrace N: the next N new messages and bloodstains from linked games, raw, with their sender (netlog.cpp).
         int n = 40;

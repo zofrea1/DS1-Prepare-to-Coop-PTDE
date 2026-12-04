@@ -58,6 +58,9 @@
 
 namespace coop::session {
 
+// The Eye of Death's knocks (below, out of this file's own namespace): an answer from a knocked world.
+bool knock_answer(uint64_t from, unsigned minutes);
+
 namespace {
 
 // ---------------------------------------------------------------- wire format
@@ -713,11 +716,17 @@ struct CurseKnock {
     double since = 0;
     bool answered = false;
     int tried = 0, cursed = 0;
+    // 2.9.0: the worlds we moved on from with no answer yet (owner, until when it is awaited): a host's answer can
+    // come after kCurseKnockWait, while Steam still connects us (xplay21f: 5.5 s, the host cursed, the eye given
+    // back), so its session stays open and the eye's outcome waits for it, up to kCurseAnswerWait after the knock.
+    std::vector<std::pair<uint64_t, double>> waiting;
+    bool stopped = false;  // our world closed: no more worlds are knocked on
 };
 CurseKnock g_knock;
 int g_knock_gen = 0;
 constexpr size_t kCurseWorlds = 3;
-constexpr double kCurseKnockWait = 5.0;
+constexpr double kCurseKnockWait = 5.0;    // on to the next world after this (its answer is still taken later)
+constexpr double kCurseAnswerWait = 30.0;  // a knocked world that has not answered by then never will
 // When the last Humanity was added to it. Several invaders of one team lose together, each death message a moment after
 // the other: the host's two came 0.2 s apart and gave two rewards of one, each with its own item window and line, the
 // second over the first, so the host saw "Reward: 1 Humanity" for the two (2026-11-07 14:40:43). They are given as one
@@ -2461,8 +2470,11 @@ void reset_rules() {
 
 void note_invasion_over();  // below
 
+void test_forget(uint64_t id);  // below (infohold)
+
 void finish(const std::wstring& why) {
     note_invasion_over();
+    test_forget(0);
     if (!why.empty()) say(why);
     knell::left_session("the session ended");
     // A host closing its world over an invader: that invasion is over too (InvasionCooldown).
@@ -5092,6 +5104,73 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
     return line;
 }
 
+// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
+// host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
+// games whose Steam connection was still being made). The line waits for that Info, at most kTagWaitS, then shows
+// with the tag known by then.
+struct UntaggedArrival {
+    uint64_t who;
+    const wchar_t* line;
+    std::wstring name;
+    double until;
+};
+std::vector<UntaggedArrival> g_untagged_arrivals;
+constexpr double kTagWaitS = 2.0;
+
+void say_arrival(uint64_t who, const wchar_t* line, const std::wstring& name) {
+    const PeerInfo* p = find_peer(who);
+    if (g_role == Role::Guest && edition_tag(who).empty() && (!p || p->pos_at == 0)) {
+        g_untagged_arrivals.push_back({who, line, name, now() + kTagWaitS});
+        return;
+    }
+    say(fmt(line, name + edition_tag(who)));
+}
+
+// Every frame: the waiting lines whose player's game came, or whose wait is over (dropped once we left the session).
+void untagged_arrivals_tick() {
+    if (g_role == Role::None) g_untagged_arrivals.clear();
+    for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
+        const std::wstring tag = edition_tag(it->who);
+        if (tag.empty() && now() < it->until) {
+            ++it;
+            continue;
+        }
+        say(fmt(it->line, it->name + tag));
+        it = g_untagged_arrivals.erase(it);
+    }
+}
+
+// Test (stress "infohold MS"): as a guest, a fellow guest's Info is dropped until MS ms after the host says it arrived,
+// so the host's word comes first, as in xplay21b. Set it before the other player joins (a player who was there
+// before us never arrives: its Info stays held); 0, the default, holds nothing.
+std::atomic<int> g_test_info_hold_ms{0};
+std::map<uint64_t, double> g_test_arrived;  // game thread: when the host said each player arrived, while a hold is set
+std::set<uint64_t> g_test_held_told;        // the players whose hold was logged (once per stay)
+
+// A player who left (kLeft), or everyone (0, our session ended): their next join is held again (xplay21e: the first
+// join's arrival time let the second join's Info through).
+void test_forget(uint64_t id) {
+    if (!id) {
+        g_test_arrived.clear();
+        g_test_held_told.clear();
+        return;
+    }
+    g_test_arrived.erase(id);
+    g_test_held_told.erase(id);
+}
+
+bool test_info_held(uint64_t from) {
+    const int ms = g_test_info_hold_ms.load();
+    if (ms <= 0 || g_role != Role::Guest || from == g_host) return false;
+    const auto it = g_test_arrived.find(from);
+    const bool held = it == g_test_arrived.end() || now() < it->second + ms / 1000.0;
+    if (held && g_test_held_told.insert(from).second) {
+        LOG_INFO("[coop] Test (infohold %d): %s's Info is held back until %d ms after the host says it arrived", ms,
+                 steam::persona(from).c_str(), ms);
+    }
+    return held;
+}
+
 void guest_arrived() {
     set_step(Step::InWorld);
     // Our respawn in the host's world: the host's bonfire (or our own rest there), in the game's last bonfire from here
@@ -7104,7 +7183,10 @@ void group_invade() {
     g_group.leader_name = own_name();
     g_group.members.push_back(steam::self());
     g_group.members.insert(g_group.members.end(), guests.begin(), guests.end());
-    set_group_phase(GroupPhase::Searching, "the Chaos Eye Orb while hosting");
+    // The Dragon Eye goes this way too, as in PTDE 2.8.0: its user goes as a Dragon Spirit (g_dragon outlasts this
+    // world's finish while the group goes; own_look), the group's others as they would with the orb.
+    set_group_phase(GroupPhase::Searching, g_dragon ? "the Dragon Eye while hosting: we go as a Dragon Spirit"
+                                                    : "the Chaos Eye Orb while hosting");
     const int size = static_cast<int>(g_group.members.size());
     say(size > 1 ? fmt(kMsgGroupSearch, std::to_wstring(size)) : std::wstring(kMsgGroupSearchSolo));
     GroupSearchMsg m{};
@@ -7512,7 +7594,9 @@ std::vector<CrossOut> g_cross_out;     // frames the game sent off the game thre
 DWORD g_game_thread = 0;
 std::set<uint64_t> g_cross_peers;      // the Remastered players crossplay was told of (peer_game), game thread
 std::set<uint64_t> g_cross_joined;     // guest: other guests whose game joined (its frames came, or it arrived)
-std::set<uint64_t> g_cross_arrived;    // guest of a Remastered host: the PTDE players it told us arrived
+std::set<uint64_t> g_cross_arrived;    // guest of a Remastered host: the players it told us arrived
+// Both hold a player whatever its edition when it came; who is used is decided by remastered_peer when they are read,
+// so the player's newest word (Info, frames) routes it.
 
 bool remastered_peer(uint64_t id) {
     const auto it = g_peer_game.find(id);
@@ -8628,7 +8712,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         }
         case kInfo: {
             Info m;
-            if (!as(&m)) return;
+            if (!as(&m) || test_info_held(from)) return;
             PeerInfo* p = peer(from);
             m.name[sizeof(m.name) - 1] = 0;
             m.char_name[16] = 0;
@@ -8759,10 +8843,15 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             if (m.who == steam::self()) return;
             unmark_lost(m.who);
-            if (g_role == Role::Guest && remastered_peer(m.who)) {
+            if (g_role == Role::Guest) {
+                // Its game joined ours, whatever edition it runs: cross_play_peers takes it if it runs Remastered,
+                // sync_ptde_fellows (a Remastered host's world) if PTDE, each by the player's newest word when it
+                // runs. The host's word can beat the player's own first Info (xplay21b: a Remastered fellow, its
+                // game not yet known here, was filed as PTDE once and never made a member when its Info came; its
+                // game waited for ours and left the session 13 s later).
                 g_cross_joined.insert(m.who);
-            } else if (g_role == Role::Guest && remastered_peer(g_host)) {
-                g_cross_arrived.insert(m.who);  // a PTDE player in a Remastered host's world (sync_ptde_fellows)
+                if (remastered_peer(g_host)) g_cross_arrived.insert(m.who);
+                if (g_test_info_hold_ms.load() > 0) g_test_arrived[m.who] = now();
             }
             {
                 // 2.8.0: the covenants' arrivals are named (the host knows them from the hello, the others from the
@@ -8777,7 +8866,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 const wchar_t* line = m.invader ? (vengeance ? kMsgVengeance : forest ? kMsgForestInvaded : kMsgInvaded)
                                       : blade   ? (g_invade ? kMsgBladeHunts : kMsgBladeCame)
                                                 : kMsgJoined;
-                say(fmt(line, event_name(m) + edition_tag(m.who)));  // "Zofrea2 [Remastered] has joined!"
+                say_arrival(m.who, line, event_name(m));  // "Zofrea2 [Remastered] has joined!" (say_arrival)
             }
             break;
         }
@@ -9260,6 +9349,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             g_peers.erase(std::remove_if(g_peers.begin(), g_peers.end(),
                                          [who](const PeerInfo& q) { return q.id == who; }),
                           g_peers.end());
+            test_forget(who);
             // Their game is forgotten with them: if the account comes back, perhaps on the other edition, its Info
             // or its first Remastered frame says which (sync_cross_play_peers lets a Remastered one go next frame).
             g_peer_game.erase(who);
@@ -9470,24 +9560,13 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kCurse: {
             CurseMsg m{};
             if (!as(&m)) return;
-            // The answer to our own Eye of Death's knock (we host; that world's host is not in our session): minutes
-            // 0, refused, on to the next. The first world cursed keeps ours open (force_open).
-            if (g_knock.lobby && from == g_knock.owner) {
-                if (g_knock.answered) break;
-                g_knock.answered = true;
-                if (m.minutes) {
-                    ++g_knock.cursed;
-                    g_cursed_by_us[from] = now() + 4.0 * 60.0 * m.minutes;
-                    LOG_INFO("[coop] Eye of Death: %s's world is cursed for %u minute(s)", steam::persona(from).c_str(),
-                             m.minutes);
-                    if (g_knock.cursed == 1) {
-                        force_open(kMsgEyeMarked);
-                        g_gravelording = true;  // drawn as a dark spirit at home while it lasts (own_look)
-                        penalties_save();
-                    }
-                } else {
-                    LOG_INFO("[coop] Eye of Death: %s's world takes no curse now", steam::persona(from).c_str());
-                }
+            // The answer to our own Eye of Death's knock (we host; that world's host is not in our session), on time
+            // or after we moved on (2.9.0): minutes 0, refused. The first world cursed keeps ours open (force_open).
+            if (knock_answer(from, m.minutes)) break;
+            if (m.who == steam::self() && !admitted(from)) {
+                // An answer names us (a knock names its sender): never a knock on our own world.
+                LOG_INFO("[coop] Eye of Death: an answer from %s's world, which we no longer wait for (%u minute(s))",
+                         steam::persona(from).c_str(), m.minutes);
                 break;
             }
             if (g_role == Role::Host) {
@@ -10721,6 +10800,8 @@ std::mutex g_test_say_lock;
 std::vector<std::wstring> g_test_say;
 }  // namespace
 
+void test_info_hold(int ms) { g_test_info_hold_ms = ms > 0 ? ms : 0; }
+
 void test_say(const std::string& utf8) {
     std::lock_guard<std::mutex> lock(g_test_say_lock);
     g_test_say.push_back(text::widen(utf8));
@@ -10847,6 +10928,7 @@ void tick() {
     set_callbacks();
     steam::poll(on_message);
     pump_cross_play();
+    untagged_arrivals_tick();
     pump_extras();
     if (g_separation) {
         const int what = g_separation;
@@ -11627,28 +11709,96 @@ bool gravelord_curse() {
     return true;
 }
 
+// A knocked world's session ends, unless its player is with us now (we joined that world meanwhile).
+void knock_close(uint64_t owner) {
+    if (owner && owner != g_host && !admitted(owner)) steam::close(owner);
+}
+
+// The world we stand in now: left; its answer is still awaited if it has not come (2.9.0).
+void knock_leave() {
+    if (g_knock.lobby != g_lobby) steam::leave_lobby(g_knock.lobby);
+    if (g_knock.answered) {
+        knock_close(g_knock.owner);
+    } else {
+        g_knock.waiting.emplace_back(g_knock.owner, g_knock.since + kCurseAnswerWait);
+    }
+    g_knock.lobby = 0;
+    g_knock.owner = 0;
+}
+
+// The answer of a world we knocked on: the one we stand in, or one we moved on from whose answer is awaited (a late
+// answer counts as an answer in time would: the host is cursed either way). False: not an answer to our knocks.
+bool knock_answer(uint64_t from, unsigned minutes) {
+    bool late = false;
+    if (g_knock.lobby && from == g_knock.owner) {
+        if (g_knock.answered) return true;
+        g_knock.answered = true;
+    } else {
+        const auto it = std::find_if(g_knock.waiting.begin(), g_knock.waiting.end(),
+                                     [from](const std::pair<uint64_t, double>& w) { return w.first == from; });
+        if (it == g_knock.waiting.end()) return false;
+        g_knock.waiting.erase(it);
+        knock_close(from);
+        late = true;
+    }
+    const char* when = late ? " (its answer came after we moved on)" : "";
+    if (minutes) {
+        ++g_knock.cursed;
+        g_cursed_by_us[from] = now() + 4.0 * 60.0 * minutes;
+        LOG_INFO("[coop] Eye of Death: %s's world is cursed for %u minute(s)%s", steam::persona(from).c_str(), minutes,
+                 when);
+        if (g_knock.cursed == 1) {
+            force_open(kMsgEyeMarked);
+            g_gravelording = true;  // drawn as a dark spirit at home while it lasts (own_look)
+            penalties_save();
+        }
+    } else {
+        LOG_INFO("[coop] Eye of Death: %s's world takes no curse now%s", steam::persona(from).c_str(), when);
+    }
+    return true;
+}
+
 void curse_knock_tick() {
     if (!knock_active()) return;
-    if (!hosting()) {
-        // Our world closed (or we left it): the knocking ends where it is, and the eye is kept if no world was cursed
-        // yet (as when the knocks run out; up to the first review of 2.8.0 it was lost here).
-        if (g_knock.lobby && g_knock.lobby != g_lobby) steam::leave_lobby(g_knock.lobby);
-        LOG_INFO("[coop] Eye of Death: the knocking stops (%d world(s) cursed)%s", g_knock.cursed,
-                 g_knock.cursed > 0 ? "" : "; the eye is kept");
-        if (g_knock.cursed == 0) items::give(covenant::kEyeOfDeath, 1);
-        ++g_knock_gen;
-        g_knock = CurseKnock{};
-        return;
+    if (!hosting() && !g_knock.stopped) {
+        // Our world closed (or we left it): no more worlds are knocked on. The answers of those knocked on are still
+        // awaited, and the eye is kept only if none of them cursed its world (as when the knocks run out; up to the
+        // first review of 2.8.0 it was lost here, up to 2.9.0 an answer still on its way was).
+        g_knock.stopped = true;
+        ++g_knock_gen;  // a search or a join under way ends there
+        g_knock.searching = false;
+        g_knock.joining = false;
+        g_knock.worlds.clear();
+        if (g_knock.lobby) knock_leave();
+        LOG_INFO("[coop] Eye of Death: the knocking stops, our world is closed (%d world(s) cursed, %zu answer(s) "
+                 "awaited)", g_knock.cursed, g_knock.waiting.size());
     }
     if (g_knock.lobby) {
         if (!g_knock.answered && now() - g_knock.since < kCurseKnockWait) return;
-        steam::leave_lobby(g_knock.lobby);
-        steam::close(g_knock.owner);
-        g_knock.lobby = 0;
-        g_knock.owner = 0;
+        knock_leave();
+    }
+    for (auto it = g_knock.waiting.begin(); it != g_knock.waiting.end();) {
+        if (now() < it->second) {
+            ++it;
+            continue;
+        }
+        LOG_INFO("[coop] Eye of Death: no answer from %s's world in %.0f s", steam::persona(it->first).c_str(),
+                 kCurseAnswerWait);
+        knock_close(it->first);
+        it = g_knock.waiting.erase(it);
     }
     if (g_knock.searching || g_knock.joining) return;
     if (g_knock.worlds.empty()) {
+        if (!g_knock.waiting.empty()) return;  // the eye's outcome waits for their answers
+        // An eye given back goes to the character that used it: not at the title screen or in a load, where the
+        // inventory takes none (it waits for the game; a closed world's late answers can end there).
+        if (g_knock.cursed == 0 && (!game::in_game() || game::loading())) return;
+        if (g_knock.stopped && g_knock.tried == 0) {
+            LOG_INFO("[coop] Eye of Death: no world was knocked on; the eye is kept");
+            items::give(covenant::kEyeOfDeath, 1);
+            g_knock = CurseKnock{};
+            return;
+        }
         if (g_knock.tried > 0) {
             LOG_INFO("[coop] Eye of Death: %d of %d world(s) knocked on are cursed", g_knock.cursed, g_knock.tried);
             if (g_knock.cursed > 0) {
@@ -12068,6 +12218,22 @@ int remote_player_down(uint32_t chr, std::string* name) {
     if (!p) return -1;
     if (name) *name = p->name;
     return p->dead ? 1 : 0;
+}
+
+bool host_number(int number) {
+    if (g_role == Role::None || !g_host) return true;
+    constexpr uint32_t kChrPgd = 0x414;   // PlayerIns -> its PlayerGameData (a remote player's record)
+    constexpr uint32_t kPgdNumber = 0x8;  // the player number (party.cpp)
+    bool other = false;
+    for (const auto& [chr, id] : g_chr_peer) {
+        uint32_t pgd = 0;
+        uint32_t n = 0;
+        if (!read32(chr + kChrPgd, &pgd) || !pgd || !read32(pgd + kPgdNumber, &n)) continue;
+        if (static_cast<int>(n) != number) continue;
+        if (id == g_host) return true;
+        other = true;
+    }
+    return !other && number == 1;
 }
 
 void remember_rest_point() {

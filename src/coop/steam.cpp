@@ -173,6 +173,7 @@ std::function<void(uint64_t, uint64_t, bool)> g_member_fn;
 std::function<void(uint64_t, int)> g_fail_fn;
 std::set<uint64_t> g_accepted;
 std::function<bool(uint64_t)> g_accept_check;
+std::function<void(uint64_t)> g_wait_fn;
 // Session requests that came before Steam's word that their player entered our lobby: accepted the moment that word
 // comes (LobbyChatUpdate), not when Steam asks again 3.4 s later. A group's ask came that way to a host (DarKevin,
 // 2026-11-25: 8 of 9 asks unanswered within the asker's 4 s while a lone invader's knocks, sent again, got in).
@@ -282,6 +283,7 @@ void register_callbacks() {
                 LOG_INFO("[coop] Steam: a session request from %s (%016llx) not accepted yet (not in our lobby; their "
                          "next ones are not logged)", persona(peer).c_str(), static_cast<unsigned long long>(peer));
             }
+            if (g_wait_fn) g_wait_fn(peer);
         }
     });
     g_cb_p2p_fail = new Callback<P2PSessionConnectFail_t>([](const P2PSessionConnectFail_t& f) {
@@ -928,6 +930,32 @@ int reconnects() { return g_reconnects; }
 void on_lobby_member(std::function<void(uint64_t, uint64_t, bool)> fn) { g_member_fn = std::move(fn); }
 void on_p2p_failed(std::function<void(uint64_t, int)> fn) { g_fail_fn = std::move(fn); }
 void set_accept_check(std::function<bool(uint64_t)> fn) { g_accept_check = std::move(fn); }
+void on_request_waits(std::function<void(uint64_t)> fn) { g_wait_fn = std::move(fn); }
+
+// Where Steam's callbacks run (the game's SteamAPI_RunCallbacks), as the requests do.
+void accept_waiting() {
+    static int lines = 0;
+    const ULONGLONG t = GetTickCount64();
+    for (auto it = g_waiting_requests.begin(); it != g_waiting_requests.end();) {
+        const uint64_t peer = it->first;
+        const ULONGLONG waited = t - it->second;
+        if (waited >= 30000 || g_accepted.count(peer)) {
+            it = g_waiting_requests.erase(it);
+            continue;
+        }
+        if (!g_accept_check || !g_accept_check(peer)) {
+            ++it;
+            continue;
+        }
+        g_accepted.insert(peer);
+        queue_accept(peer);
+        it = g_waiting_requests.erase(it);
+        if (++lines <= 40) {
+            LOG_INFO("[coop] Steam: %s's session accepted (its request came %.1f s before)", persona(peer).c_str(),
+                     waited / 1000.0);
+        }
+    }
+}
 
 // Sends what the game thread queued (in order, at once when woken) and reads what arrived (every 4 ms, about as
 // often as the game thread did at 225 FPS). A Steam pause holds this thread, not a frame.

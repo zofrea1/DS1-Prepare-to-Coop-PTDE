@@ -139,6 +139,8 @@ std::atomic<bool> g_movie_refused{false};                // something did not ma
 std::atomic<bool> g_texture_hooked{false};
 std::atomic<LONG> g_patched{0};
 volatile LONG g_title_entries = 0;
+std::atomic<bool> g_off{false};                // title_set_off: the game's own logo and movie
+std::atomic<bool> g_logo_made{false};          // a logo texture was made with the co-op's art
 
 // ---------------------------------------------------------------- imports
 // The game's import slot of `name` from `dll`, or null.
@@ -238,6 +240,9 @@ const TexturePatch* find_patch(const D3D11_TEXTURE2D_DESC& d, const D3D11_SUBRES
     uint64_t hash = 0;
     bool hashed = false;
     for (const TexturePatch* p : kAll) {
+#ifdef PTC_TITLE_ART
+        if ((p == &kTitleLocal || p == &kTitleMenu0) && g_off.load()) continue;  // the icons and the death text stay
+#endif
         if (!desc_fits(*p, d)) continue;
         if (!hashed) {
             if (!hash_first_level(d, data[0], &hash)) return nullptr;
@@ -422,6 +427,7 @@ HRESULT STDMETHODCALLTYPE hk_create_texture(ID3D11Device* dev, const D3D11_TEXTU
     }
     const HRESULT hr = g_create_texture(dev, desc, patched.data.data(), out);
     if (SUCCEEDED(hr)) {
+        if (p != &kIcon21) g_logo_made = true;
         if (g_patched.fetch_add(1) < 16) coop::startlog::info("[coop] Textures: %s has the co-op's art", p->name);
         return hr;
     }
@@ -576,7 +582,7 @@ void* __cdecl hk_bink_open(const char* path, uint32_t flags) {
     const bool title = path && !(flags & kFileHandle) && is_title_movie(path);
     if (title) InterlockedIncrement(&g_title_entries);  // the title screen begins (session.cpp ends a session there)
     void* bink = g_bink_open(path, flags);
-    if (title && bink) {
+    if (title && bink && !g_off.load()) {
         g_title_fb = nullptr;
         g_title_bink = bink;
     }
@@ -683,6 +689,14 @@ bool title_install(bool coop) {
 
 unsigned title_entries() { return static_cast<unsigned>(g_title_entries); }
 bool title_watched() { return g_movie_hooked; }
+
+void title_set_off() {
+    if (g_off.exchange(true)) return;
+    LOG_INFO("Title: the game's own logo and title movie from here on (Prepare to Co-op is off for this run)%s",
+             g_logo_made.load() || g_movie_painted.load()
+                 ? "; the logo or movie it already made keeps PREPARE TO CO-OP EDITION"
+                 : "");
+}
 
 int title_death_band(bool team) {
     std::lock_guard<std::mutex> lock(g_band_mutex);

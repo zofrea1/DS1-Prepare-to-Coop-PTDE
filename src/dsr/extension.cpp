@@ -138,7 +138,8 @@ bool wait_patching() {
     if (!g_coop_mode) return false;
     // The callback comes at the game's entry point, right after this DLL's DllMain; a minute is far more than it takes.
     if (WaitForSingleObject(g_patch_ok, 60000) != WAIT_OBJECT_0) {
-        LOG_ERROR("[coop] dearxan's callback has not come after a minute: the FPS Unlock patches as with Arxan on");
+        g_refusal = "dearxan's callback has not come after a minute: the FPS Unlock patches as with Arxan on";
+        LOG_ERROR("[coop] %s", g_refusal.c_str());
         return false;
     }
     return coop::arxan::neutered();

@@ -22,11 +22,14 @@ namespace {
 const char* g_why = "";
 std::atomic<int> g_lookups{0};
 std::atomic<int> g_logins{0};
+// Set once install_before_neuter has passed every check (RC2 review): until then the name lookup hooks refuse nothing,
+// so a check that fails after some hooks landed leaves the game plain Remastered (the Steam app is set last too).
+std::atomic<bool> g_armed{false};
 
 // ------------------------------------------------------------------ 2. name lookups
 // Refused: any FromSoftware name, and the .invalid names (RFC 6761: never resolve) the login is pointed at below.
 bool refused(const char* name) {
-    if (!name) return false;
+    if (!name || !g_armed.load()) return false;
     char low[256];
     size_t n = 0;
     for (; name[n] && n + 1 < sizeof(low); ++n) {
@@ -339,21 +342,13 @@ void install_launch_step() {
 
 bool install_before_neuter(uint32_t app_id) {
     g_why = "";
-    // 1. Steam: before the game starts it (SteamAPI_Init in WinMain, after the entry point).
+    // 1. The Steam app, checked here and set last (4.): before the game starts Steam (SteamAPI_Init in WinMain).
     if (app_id == 0 || app_id == 570940) {
         g_why = "SteamAppId must be another app than Dark Souls Remastered's own (480, Spacewar)";
         return false;
     }
-    wchar_t id[16];
-    _snwprintf_s(id, _TRUNCATE, L"%u", app_id);
-    if (!SetEnvironmentVariableW(L"SteamAppId", id) || !SetEnvironmentVariableW(L"SteamGameId", id)) {
-        g_why = "the Steam app id could not be set";
-        return false;
-    }
-    wchar_t check[16] = {};
-    GetEnvironmentVariableW(L"SteamAppId", check, 16);
-    startlog::info("[coop] FromSoftware server cut-off: Steam app %ls (SteamAppId and SteamGameId)", check);
-    // 2. Name lookups. ws2_32.dll is one of the game's imports, so it is loaded before this DLL starts.
+    // 2. Name lookups (refusing nothing until g_armed, below). ws2_32.dll is one of the game's imports, so it is
+    // loaded before this DLL starts.
     HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
     if (!ws2) ws2 = LoadLibraryW(L"ws2_32.dll");
     if (!ws2) {
@@ -384,6 +379,19 @@ bool install_before_neuter(uint32_t app_id) {
         return false;
     }
     startlog::info("[coop] FromSoftware server cut-off: the game's login code is the expected one (0x7F67C0)");
+    // 4. The Steam app last, once every check has passed: a failure above leaves the game on its own app.
+    wchar_t id[16];
+    _snwprintf_s(id, _TRUNCATE, L"%u", app_id);
+    if (!SetEnvironmentVariableW(L"SteamAppId", id) || !SetEnvironmentVariableW(L"SteamGameId", id)) {
+        SetEnvironmentVariableW(L"SteamAppId", nullptr);
+        SetEnvironmentVariableW(L"SteamGameId", nullptr);
+        g_why = "the Steam app id could not be set";
+        return false;
+    }
+    wchar_t check[16] = {};
+    GetEnvironmentVariableW(L"SteamAppId", check, 16);
+    startlog::info("[coop] FromSoftware server cut-off: Steam app %ls (SteamAppId and SteamGameId)", check);
+    g_armed = true;
     return true;
 }
 

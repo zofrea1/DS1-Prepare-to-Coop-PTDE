@@ -22,10 +22,15 @@
 //  * Others' messages: every +0xD0 s (param 0x23 +0x54, else 120 s; 0x7975E0) the game asks the server for a list
 //    (0x79A450 -> 0x79A5B0, only while connected) with per-area counts (0x79B220: param +0xB8 "best" 3, +0xBC 2,
 //    an area's cap +0xC0 10, the reply's total +0x50 40; an area that already has messages asks for fewer, to its
-//    cap), and each message of the reply goes in through 0x7984E0 (db, record): the game's own checks (0x7985F0: an
-//    author, an id, a map, a finite place; 0x79CF10: the place's range), its item, the same-author-and-id merge and
-//    the drop of our own (0x797660), and its placement when its map is loaded. Its list keeps +0x38 (0x80): the update
-//    0x796E80 drops others' oldest above it, to 0x60.
+//    cap). The areas: the one we are in ([0x1C8B038] +0x154, which 0x7F6510 copies from [[0x1C77E50] +0x68] +0x358
+//    only while online, else 0) and those of [[0x1C8B038] +0x28] +0x398, at most 8. Its ids are those the map's
+//    collisions carry in the MSB (type data +0x38: seven in m10_01, 101000 to 101210; 0x414EC0 tests 151000, one of
+//    m15_01's), so a map holds several. An area's count (0x7977A0) is every item whose +0x44 is that area, ours too:
+//    our write's request takes the area we are in (+0x3C, 0x797BC0) and its item keeps it (0x79CCF0). Each message
+//    of the reply goes in through 0x7984E0 (db, record): the game's own checks (0x7985F0: an author, an id, a map, a
+//    finite place; 0x79CF10: the place's range), its item, the same-author-and-id merge and the drop of our own
+//    (0x797660), and its placement when its map is loaded. Its list keeps +0x38 (0x80): the update 0x796E80 drops
+//    others' oldest above it, to 0x60.
 //  * Placing others' messages when their map loads: 0x7994E0 (db, block) places every item of the block's map while
 //    FrpgNetManImp +8 is set (and +0x9EB, +0x9E9 are not 1), else only our own; offline, others' messages vanished
 //    once their map was left and loaded again. The same three tests go there (a jump past them).
@@ -120,7 +125,7 @@ constexpr uintptr_t kMsgOwnHead = 0x48;    // our write requests (0x50 bytes; 0x
 constexpr uintptr_t kMsgListEvery = 0xD0;  // float: seconds between list requests
 // An item: +0x08 author (16), +0x18 id, +0x20 map, +0x4C flags (2 ours, 4 dropped).
 constexpr uintptr_t kItemAuthor = 0x08, kItemId = 0x18, kItemMap = 0x20, kItemFlags = 0x4C;
-constexpr uint32_t kItemDropped = 4;
+constexpr uint32_t kItemOurs = 2;
 // A write request: +0x00 author (FrpgNetManImp +0xA08, all zero offline), +0x10 id (0x77E7C0), +0x18 map, +0x1C u32,
 // +0x20 place, +0x2C facing, +0x30 template, +0x32 word, +0x34 / +0x36 ratings.
 using pullitems::kRequestRead;
@@ -341,9 +346,6 @@ bool add_record(uintptr_t db, const uint8_t* record) {
     return true;
 }
 
-// One list round: for each map with messages kept, the map we are in first, as many as the game's request would ask
-// for there (its "best" and "more" counts, fewer when the map already holds messages, to its cap), at most the
-// reply's total in all. Returns how many went in; -1 if nothing was kept for any map.
 struct KeptStain {
     std::vector<uint8_t> record;  // kStainRecordHead bytes and the stored replay in Remastered's form
     uint32_t map;
@@ -562,6 +564,13 @@ int deliver_stains(uintptr_t db) {
     return added;
 }
 
+// One list round: for each map with messages kept, the map we are in first, as many as the game's request would ask
+// for there (its "best" and "more" counts, fewer when the map already holds messages, to its cap), at most the
+// reply's total in all. Returns how many went in; -1 if nothing was kept for any map. The map stands in for the
+// game's area: a carried message has none (the node packet carries none, and offline every area is 0). Every item of
+// others counts, as in the game's count; our own do not, as each counts in the game only for the area it was written
+// in and a map holds several. Up to 2026-12-04 ours counted for the whole map: from 00:55 in found's xplay21 round on
+// 324725d Chimpkusha's own messages in m10_01 held back every one of Warpage's there.
 int deliver(uintptr_t db) {
     std::map<uint32_t, std::vector<const Kept*>> by_map;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -575,7 +584,7 @@ int deliver(uintptr_t db) {
             return;
         }
         have.insert({pullitems::author_id(author), id});
-        if (!(flags & kItemDropped)) ++count[map];
+        if (!(flags & kItemOurs)) ++count[map];
     });
     if (g_kept.empty()) return -1;
     for (const auto& k : g_kept) {

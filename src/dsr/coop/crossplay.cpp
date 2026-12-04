@@ -820,6 +820,18 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
         std::memcpy(f.data.data(), d.data(), 4);
         break;
     }
+    // 12, a Lua event run in every game (LuaCallStart and the like), 0x14: {kind, event, param, value, the sender's
+    // player number}. PTDE's sender 0xD66130 writes its number (PlayerGameData+8) last, and its receiver 0xD65CA0 runs
+    // the event for the player of that number (0xD3F510). Remastered's sender 0x140506E20 writes -1 there, and its
+    // receiver 0x140506E70 takes the sender's character (+0x570) instead. With -1, a PTDE game ran a Remastered
+    // player's events for nobody: the summon arrival (global_event.lua SummonMotion_wait: 6951, which fades the
+    // character in) never played on the copy of a Remastered phantom. The game makes such a copy hidden (0xEE2B10:
+    // chr types 1, 2 and 12 lose chr+0x1FE bit 7), so a Remastered invader showed only its health bar (xplay21m,
+    // 2026-12-03). Toward PTDE our number goes there; toward Remastered nothing changes (it is not read).
+    case 12:
+        if (d.size() != 0x14) return drop(why, "type 12 size");
+        if (local.number > 0 && local.number <= 0xFFFF) wr32(f.data, 0x10, static_cast<uint32_t>(local.number));
+        break;
     case 75: {  // a joiner's list check: a PTDE member never answers, so answer for it: "not in my list" (4.1)
         Frame a = make(74, 8);
         out.replies.push_back(std::move(a));

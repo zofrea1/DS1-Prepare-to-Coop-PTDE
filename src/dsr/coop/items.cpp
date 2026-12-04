@@ -248,6 +248,12 @@ constexpr size_t kGoodsRowSize = 0x5C;     // EquipParamGoods' row
 constexpr uint8_t kDisableOffline = 0x40;  // +0x44 bit 6
 thread_local int32_t t_offline_ok = 0;     // the goods whose check runs without the bit, on this thread
 thread_local uint8_t t_offline_row[kGoodsRowSize];
+// Answer 4: answer 3's copy also with enable_multi (+0x44 bit 4) set, so the check's multiplayer test (0x2E0830 /
+// 0x2E0845: an item without it is held while the session or the summon counts hold another player) passes and every
+// other rule of the row stands: its covenant, the forms that may use it, the play region and floor. As PTDE's answer
+// 4 (items.cpp, multi_row).
+constexpr uint8_t kEnableMulti = 0x10;     // +0x44 bit 4
+thread_local bool t_multi_ok = false;      // t_offline_ok's check also runs with enable_multi set
 // The check's other rule for the signs, the orbs and the Eye of Death (100-102, 109, 111, 113, 114; PTDE's list
 // 0x4684D0 adds 103, whose own test follows in both), the same in both games (PTDE 0xEADCA0): for the player, the
 // local player must stand in a play region (0x371510: [WorldChrMan+0x68]+0x354 below 1000000; PTDE 0xE3D540, +0x284)
@@ -274,6 +280,7 @@ void hk_goods_row(GoodsRow* out, int32_t id) {
     if (t_offline_ok && id == t_offline_ok && out->row && out->id == id) {
         std::memcpy(t_offline_row, reinterpret_cast<const void*>(out->row), kGoodsRowSize);
         t_offline_row[0x44] = static_cast<uint8_t>(t_offline_row[0x44] & ~kDisableOffline);
+        if (t_multi_ok) t_offline_row[0x44] = static_cast<uint8_t>(t_offline_row[0x44] | kEnableMulti);
         out->row = reinterpret_cast<uintptr_t>(t_offline_row);
     }
 }
@@ -368,10 +375,12 @@ char hk_can_use(int32_t goods, uintptr_t chr, uintptr_t p3, int type, int weapon
         const int decision = g_can_use_fn(goods);
         if (decision == 0 || decision == 1) return static_cast<char>(decision);
         if (decision == 2) return orig(goods, chr, p3, type, weapon, flag);
-        if (decision == 3) {
+        if (decision == 3 || decision == 4) {
             t_offline_ok = goods;
+            t_multi_ok = decision == 4;
             const char ok = orig(goods, chr, p3, type, weapon, flag);
             t_offline_ok = 0;
+            t_multi_ok = false;
             if (chr) log_refused(goods, chr, ok != 0);
             return ok;
         }

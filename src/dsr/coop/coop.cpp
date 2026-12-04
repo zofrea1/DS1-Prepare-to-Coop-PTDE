@@ -146,12 +146,13 @@ int can_use(int32_t id) {
         case items::kInvade:  // 1.6.0: also while hosting, with no invader in the world (the party invades together)
             return (!in_session || session::group_invade_open()) && area_allows(id) ? 1 : 0;
         // The Red Eye Orb, the Cracked Red Eye Orb and the Dragon Eye invade as the Chaos Eye Orb does (CovenantItems,
-        // 2.8.0), so in a session they answer as it does: while hosting the party invades together (use_item). As on
-        // PTDE (coop.cpp), whose own rule refused them in our hosted world (xplay21o). Here the game's rule let the
-        // Dragon Eye through to a host alone (xplay21f); now both editions answer the same, whoever is in the world.
-        // Out of a session the game's rule stands, without the offline bit (D64).
+        // 2.8.0), so while hosting with no invader in the world they start the group invasion as it does (use_item).
+        // As on PTDE (coop.cpp): the game's rule without its multiplayer test (answer 4, which also drops the offline
+        // bit as 3 does), so the covenant, the forms, the play region and floor still hold; in a session otherwise not
+        // usable, as the Chaos Eye Orb. The game's rule let the Dragon Eye through to a host alone (xplay21f); its
+        // multiplayer test holds these with another player or an NPC summon in the session. Out of one: answer 3 (D64).
         case 102: case 111: case 114:
-            if (g_cfg.covenant_items && in_session) return session::group_invade_open() && area_allows(id) ? 1 : 0;
+            if (g_cfg.covenant_items && in_session) return session::group_invade_open() && area_allows(id) ? 4 : 0;
             return 3;
         case items::kHost:
         case items::kJoin:

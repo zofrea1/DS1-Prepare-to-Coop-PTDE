@@ -12715,6 +12715,15 @@ bool heard_across(uint64_t from, uint8_t type, const uint8_t* data, uint32_t siz
         case kGroupHere:
             // A player of our group still out, until back in our world.
             return g_group.lead && g_group.phase != GroupPhase::None && in_group(from);
+        case kHello:
+        case kGroupAsk:
+            // A knock on our open world (a join or an invasion, a blade's or a Forest Hunter's: each is a hello) and a
+            // group's ask for places, while we host. From a game linked with ours for the online extras they come
+            // before Steam's word that it entered our lobby: the link's session is open already, where a stranger's
+            // waits for that word (steam.cpp). xplay21p: the PTDE host dropped a Remastered group's ask (it goes once)
+            // that came 25 ms before "entered the lobby", and lost each cross invader's first hello the same way (it
+            // was heard when sent again, kHelloWait later). Both handlers check the version, edition and CrossPlay.
+            return hosting();
         default:
             return false;
     }

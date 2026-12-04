@@ -67,4 +67,23 @@ bool enter_remastered_session(uint64_t host, uint64_t lobby, const std::vector<u
 // host see each other).
 void set_ptde_fellows(const std::vector<std::pair<uint64_t, bool>>& fellows);
 
+// ---- Remastered's own bonfire (crossplay-design.md section 8). Remastered has one bonfire our maps lack: the
+// Catacombs' third, in Vamos's forge. A Remastered player names it by its warp id 1302962 (Welcome, kHomeward,
+// kCutFollow: where to stand and respawn) or by its warp point 1300982 (the bonfire's Player part, the argument of
+// WarpNextStage_Bonfire: kBonfireWarp, kTravel), and the Remastered build passes both on as they are. Our game, told
+// either, would load m13_00 and find no such spot (it stands the player at the map's default start, a fall to death).
+// It is given an id of its own instead (the Catacombs' first bonfire 1302960 as a respawn, the map's start 1300999 as
+// a warp point) and the player is stood where a Remastered player arrives at that bonfire: its Player part's place
+// (21.60, -157.30, 252.70), facing 0. That floor is ours too: m13_00's collisions, map pieces and navmesh are the same
+// in both games. Only a Remastered player names these ids, so PTDE<->PTDE play never meets them.
+struct StandIn {
+    int32_t own;  // what our game is given instead: a bonfire (warp id) or a warp point
+    int32_t map;  // the map it is in (area and block)
+    float x, y, z, angle;
+};
+// `id` (a warp id or a warp point) is Remastered's own: true, and its stand-in in `out`.
+bool stand_in(int32_t id, StandIn* out);
+// What our game is given for `id`: its stand-in's own id, else `id` itself.
+int32_t own_bonfire(int32_t id);
+
 }  // namespace coop::crossplay

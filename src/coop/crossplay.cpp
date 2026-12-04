@@ -1603,4 +1603,27 @@ bool is_remastered_peer(uint64_t peer) {
     return yes;
 }
 
+namespace {
+// Remastered's m13_00 (MSB): bonfire object o0200_0003 1301962 at (21.40, -157.50, 250.67), its character c1000_0003
+// 1300962, its Player part c0000_0003 1300982 at (21.60, -157.30, 252.70), rotation 0, which the warp list's 21st
+// entry {220, 1301962, 2020} travels to. Ours: the Catacombs' first bonfire 1302960 (object at (43.90, -119.08,
+// 202.85), 67 m away and 38 m up, the nearest of our two there) and the map's start, Player part c0000_0001 1300999
+// at (45.26, -112.00, 180.06).
+constexpr StandIn kVamos[] = {
+    {1302960, 0x0D000000, 21.60f, -157.30f, 252.70f, 0.0f},  // for the warp id 1302962
+    {1300999, 0x0D000000, 21.60f, -157.30f, 252.70f, 0.0f},  // for the warp point 1300982
+};
+}  // namespace
+
+bool stand_in(int32_t id, StandIn* out) {
+    const StandIn* s = id == 1302962 ? &kVamos[0] : id == 1300982 ? &kVamos[1] : nullptr;
+    if (s && out) *out = *s;
+    return s != nullptr;
+}
+
+int32_t own_bonfire(int32_t id) {
+    StandIn s;
+    return stand_in(id, &s) ? s.own : id;
+}
+
 }  // namespace coop::crossplay

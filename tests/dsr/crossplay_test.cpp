@@ -614,15 +614,103 @@ void test_misc() {
     Out o3;
     check(r.to_ptde(t3, o3) == Verdict::Ok && u32(o3.frames[0], 0) == 0xFFFFFFFFu && u32(o3.frames[0], 12) == ((3u << 11) | 6u),
           "type 3: Remastered-only enemy entry blanked, place 7 -> 6");
-    // Types whose handles are not decoded: pass unless a remapped map is loaded (m13_00 is).
-    Out o53;
-    check(r.to_dsr(frame(53, 8), o53) == Verdict::Drop, "type 53 dropped while m13_00 (remapped) is loaded");
     Run plain;
     plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
+    Frame t53 = frame(53, 8);
+    put32(t53, 0, 2);  // kind 2, the host's clock
     Out o53b;
-    check(plain.to_dsr(frame(53, 8), o53b) == Verdict::Ok, "type 53 passes in a map without remaps");
+    check(plain.to_dsr(t53, o53b) == Verdict::Ok && o53b.frames[0].data == t53.data,
+          "type 53 passes unchanged in a map without remaps");
     check(Translator::remap_index(0x0A010000u, 2, 73, true) == 74 && Translator::remap_index(0x0A010000u, 2, 72, true) == 72 &&
               Translator::remap_index(0x0A010000u, 2, 73, false) == -1, "collision index m10_01");
+}
+
+// Types 20/21 (the enemy control lists), 48/49 (NPC summons) and 53 (a host's enemy SpEffects), decoded 2026-12-04:
+// remapped in m13_00 (block 3) both ways instead of dropped while a remapped map is in use.
+void test_handles_20_21_48_49_53() {
+    Run r;
+    const uint32_t ptde6 = (3u << 11) | 6u, dsr7 = (3u << 11) | 7u, dsr4 = (3u << 11) | 4u, burg = (1u << 11) | 9u;
+    for (uint32_t type : {20u, 21u}) {
+        Frame l = frame(type, 4 + 3 * 4, 0);
+        put32(l, 0, 3);
+        put32(l, 4, ptde6);
+        put32(l, 8, burg);
+        put32(l, 12, (3u << 11) | 2u);
+        Out a;
+        check(r.to_dsr(l, a) == Verdict::Ok && a.frames.size() == 1 && a.frames[0].data.size() == 16 &&
+                  u32(a.frames[0], 0) == 3 && u32(a.frames[0], 4) == dsr7 && u32(a.frames[0], 8) == burg &&
+                  u32(a.frames[0], 12) == ((3u << 11) | 2u),
+              "types 20/21 PTDE -> Remastered in m13_00: place 6 -> 7, others kept");
+        Frame d = frame(type, 4 + 3 * 4, 0);
+        put32(d, 0, 3);
+        put32(d, 4, dsr4);
+        put32(d, 8, dsr7);
+        put32(d, 12, burg);
+        Out b;
+        check(r.to_ptde(d, b) == Verdict::Ok && b.frames[0].data.size() == 12 && u32(b.frames[0], 0) == 2 &&
+                  u32(b.frames[0], 4) == ptde6 && u32(b.frames[0], 8) == burg,
+              "types 20/21 Remastered -> PTDE: the Remastered-only enemy left out, n 3 -> 2");
+        Frame only = frame(type, 8, 0);
+        put32(only, 0, 1);
+        put32(only, 4, dsr4);
+        Out c;
+        check(r.to_ptde(only, c) == Verdict::Ok && c.frames[0].data.size() == 4 && u32(c.frames[0], 0) == 0,
+              "types 20/21 with only a Remastered-only enemy: an empty list");
+        Out e;
+        check(r.to_dsr(frame(type, 7), e) == Verdict::Drop, "types 20/21 of a size that does not read dropped");
+    }
+    // 48 / 49: the NPC's character handle first (0x10000000 | block << 14 | place).
+    const uint32_t chr_p6 = 0x10000000u | (3u << 14) | 6u, chr_d7 = 0x10000000u | (3u << 14) | 7u;
+    Frame s48 = frame(48, 0x14);
+    put32(s48, 0, chr_p6);
+    Out o48;
+    check(r.to_dsr(s48, o48) == Verdict::Ok && u32(o48.frames[0], 0) == chr_d7 &&
+              std::memcmp(o48.frames[0].data.data() + 4, s48.data.data() + 4, 0x10) == 0,
+          "type 48 PTDE -> Remastered: the NPC's handle place 6 -> 7, the rest kept");
+    Frame s49 = frame(49, 8);
+    put32(s49, 0, 0x10000000u | (3u << 14) | 4u);
+    Out o49;
+    check(r.to_ptde(s49, o49) == Verdict::Drop, "type 49 for the Remastered-only c1000_0003 dropped toward PTDE");
+    put32(s49, 0, 0x10044001u);  // a player's character: block 17, no map
+    Out o49b;
+    check(r.to_ptde(s49, o49b) == Verdict::Ok && u32(o49b.frames[0], 0) == 0x10044001u,
+          "type 49 for a player's character unchanged");
+    Out o48b;
+    check(r.to_dsr(frame(48, 8), o48b) == Verdict::Drop, "type 48 of another size dropped");
+    // 53: kind 1 names the enemy (bits 14-29 of word 1), kind 0 a SpEffect for it (id bits 13-29).
+    Frame k1 = frame(53, 8, 0);
+    put32(k1, 0, 1);
+    put32(k1, 4, 0xC0000000u | ptde6 << 14 | 0x1234u);
+    Out o1;
+    check(r.to_dsr(k1, o1) == Verdict::Ok && u32(o1.frames[0], 4) == (0xC0000000u | dsr7 << 14 | 0x1234u),
+          "type 53 kind 1: place 6 -> 7, the other bits kept");
+    put32(k1, 4, dsr4 << 14);
+    Out o2;
+    check(r.to_ptde(k1, o2) == Verdict::Ok && ((u32(o2.frames[0], 4) >> 14) & 0xFFFF) == 0xFFFF,
+          "type 53 kind 1 for a Remastered-only enemy: names no block toward PTDE");
+    Frame k0 = frame(53, 8, 0);
+    put32(k0, 0, 0);
+    put32(k0, 4, 7502u << 13 | 100u);  // Remastered-only SpEffect
+    Out o3;
+    check(r.to_ptde(k0, o3) == Verdict::Drop, "type 53 kind 0 with a Remastered-only SpEffect dropped toward PTDE");
+    put32(k0, 4, 100u << 13 | 100u);
+    Out o4;
+    check(r.to_ptde(k0, o4) == Verdict::Ok && o4.frames[0].data == k0.data, "type 53 kind 0 passes");
+    // 54, the end of a throw: {u16 the other character (0xFFFF none), u16 the character}, both remapped.
+    Frame t54 = frame(54, 4);
+    put16(t54, 0, static_cast<uint16_t>(ptde6));
+    put16(t54, 2, static_cast<uint16_t>(ptde6 + 1));
+    Out o54;
+    check(r.to_dsr(t54, o54) == Verdict::Ok && u16(o54.frames[0], 0) == dsr7 && u16(o54.frames[0], 2) == dsr7 + 1,
+          "type 54 PTDE -> Remastered: both handles remapped");
+    put16(t54, 0, static_cast<uint16_t>(dsr4));
+    put16(t54, 2, static_cast<uint16_t>(dsr7));
+    Out o54b;
+    check(r.to_ptde(t54, o54b) == Verdict::Ok && u16(o54b.frames[0], 0) == 0xFFFF && u16(o54b.frames[0], 2) == ptde6,
+          "type 54 toward PTDE: a Remastered-only other character becomes none");
+    put16(t54, 2, static_cast<uint16_t>(dsr4));
+    Out o54c;
+    check(r.to_ptde(t54, o54c) == Verdict::Drop, "type 54 for a Remastered-only character dropped toward PTDE");
 }
 
 // Types 19, 39 and 50: enemy net handles remapped as type 4's, both ways, and left alone in a map without remaps.
@@ -717,7 +805,7 @@ uint16_t at16(const std::vector<uint8_t>& v, size_t at) {
 void test_ptc_messages() {
     Run r;
     Run plain;
-    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }, nullptr});
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
     const uint32_t ptde6 = (3u << 11) | 6u, dsr7 = (3u << 11) | 7u, dsr4 = (3u << 11) | 4u, same2 = (3u << 11) | 2u;
     const uint32_t player = (27u << 11) | 1u;  // a player's block (none in the world): never remapped
     const size_t head = sizeof(protocol::Header);
@@ -909,7 +997,7 @@ void test_ptc_messages() {
 void test_ptc_entities_bullets_floors() {
     Run r;
     Run plain;
-    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }, nullptr});
+    plain.t.set_world(World{[](int) -> uint32_t { return 0x0B000000u; }});
     const uint32_t same2 = (3u << 11) | 2u;
     int left = 0;
 
@@ -1333,6 +1421,7 @@ int main() {
     test_type12();
     test_misc();
     test_handles_19_39_50();
+    test_handles_20_21_48_49_53();
     test_ptc_messages();
     test_ptc_entities_bullets_floors();
     test_stains();

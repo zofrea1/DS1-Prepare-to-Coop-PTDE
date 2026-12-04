@@ -35,8 +35,6 @@ struct World {
     // Map id (area << 24 | block << 16) of world block `block` (the world's block list: net handles carry it,
     // (handle >> 11) & 0x1F), or 0 when unknown or not a map block. Null: unknown for every block.
     std::function<uint32_t(int block)> map_of_block;
-    // True while map `map` is loaded in our game (its block in use). Null: every map of the world counts as loaded.
-    std::function<bool(uint32_t map)> map_loaded;
 };
 
 // What the Remastered build keeps per PTDE peer.
@@ -119,10 +117,12 @@ public:
     };
 
 private:
-    bool enemy_remap_active() const;
     Verdict handles_u32(Frame& f, uint32_t first, uint32_t stride, bool to_dsr, const char** why) const;
     Verdict handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required, const char** why) const;
     uint32_t floor_item_id(uint32_t id, bool to_dsr) const;
+    Verdict control_list(Frame& f, bool to_dsr, const char** why) const;
+    Verdict npc_summon(Frame& f, bool to_dsr, const char** why) const;
+    Verdict type53(Frame& f, bool to_dsr, const char** why) const;
     Verdict type15(Frame& f, bool to_dsr, const char** why) const;
     Verdict type40(Frame& f, bool to_dsr, const char** why) const;
     Verdict type41(Frame& f, bool to_dsr, const char** why) const;

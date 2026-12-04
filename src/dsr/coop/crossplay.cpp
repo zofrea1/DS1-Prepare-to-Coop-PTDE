@@ -88,12 +88,6 @@ const MsbRemap* find_remap(uint32_t map, int kind) {
     return nullptr;
 }
 
-// Types whose net handles sit where this build has not decoded them (20/21 the enemy control table, 48/49 NPC
-// summons, 53 the enemy table message): they pass only while no map with an enemy remap is loaded.
-bool handle_layout_unknown(uint32_t type) {
-    return type == 20 || type == 21 || type == 48 || type == 49 || type == 53;
-}
-
 // Type 18, a hit on another member's player (section 3.4, D36). Both games build it from the attacker's hit record
 // (PTDE 0xE519D0, Remastered 0x14035A840 behind Arxan stubs, traced in the unwrapped image) and the same fields sit at
 // the same offsets up to +0x4C: position +0x00, the four damage shorts x factors +0x10, +0x18, the attack param id
@@ -186,15 +180,6 @@ bool bullet_in_dsr(uint32_t id) { return id == 0xFFFFFFFFu || !in_sorted(kPtdeOn
 
 bool Translator::entity_in_ptde(int32_t id) { return id < 0 || !in_sorted(kDsrOnlyEntity, static_cast<uint32_t>(id)); }
 
-bool Translator::enemy_remap_active() const {
-    if (!world_.map_of_block) return false;  // unknown world: remaps off (crossplay.h set_world)
-    for (int b = 0; b < 32; ++b) {
-        const uint32_t map = world_.map_of_block(b);
-        if (map && find_remap(map, 0) && (!world_.map_loaded || world_.map_loaded(map))) return true;
-    }
-    return false;
-}
-
 bool Translator::remap_net(uint32_t* handle, bool to_dsr) const {
     const uint32_t v = *handle;
     if (v == 0xFFFFFFFFu || (v & 0xFFFF) == 0xFFFF) return true;
@@ -262,6 +247,62 @@ Verdict Translator::handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required
         h = 0xFFFF;
     }
     wr16(f.data, at, static_cast<uint16_t>(h));
+    return Verdict::Ok;
+}
+
+// Types 20 and 21, the game's enemy control (2026-12-04): a guest's bids, every 5 s to the host (PTDE 0xE57DD0 ->
+// 0xD2E3F0, Remastered in 0x140351800), and the host's list of the enemies each member's game moves, every 3 s to that
+// member (PTDE 0xE57850, Remastered 0x140351800). Both {u32 n, n x u32 net handle (the low 16 bits)}, 4 + 4n bytes,
+// in both games (Remastered's readers take 0 < n < 0x400; PTDE's guest takes n = 0 too, as "move none"). Each
+// handle is remapped; one the other game lacks is left out (the rest move up, n lowered). Until now they were
+// dropped while m12_01 or m13_00 was in use, so a guest of the other edition there was never handed an enemy: its
+// game moved none near it, and the host's game moved them only within its own reach.
+Verdict Translator::control_list(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() < 4) return drop(why, "enemy control list too short");
+    const uint32_t n = rd32(f.data, 0);
+    if (n >= 0x400 || f.data.size() != 4 + n * 4) return drop(why, "enemy control list size");
+    std::vector<uint8_t> out(4);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t h = rd32(f.data, 4 + i * 4);
+        if (!remap_net(&h, to_dsr)) continue;
+        out.resize(out.size() + 4);
+        wr32(out, out.size() - 4, h);
+        ++kept;
+    }
+    wr32(out, 0, kept);
+    f.data.swap(out);
+    return Verdict::Ok;
+}
+
+// Types 48 and 49, an NPC phantom summoned (0x14: {u32 character handle, u32, u32, u32 chr type, i32}; PTDE
+// 0xDB3BF0 / 0xEA28C0, Remastered 0x1402E9C80) and leaving (8: {u32 character handle, u32}; PTDE 0xEA2890 /
+// 0xEA2E90, Remastered 0x1402E9CD0 / 0x1402EA350 / 0x1402EA5B0), the handle first in both games (2026-12-04). It
+// names the NPC's character (0x10000000 | block << 14 | place) and is remapped; for an NPC the other game lacks
+// (m12_01's c1000_0006..0011, m13_00's c1000_0003) the frame is dropped.
+Verdict Translator::npc_summon(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() != (f.type == 48 ? 0x14u : 8u)) return drop(why, "NPC summon size");
+    uint32_t h = rd32(f.data, 0);
+    if (!remap_chr(&h, to_dsr)) return drop(why, "NPC summon of a character the other game lacks");
+    wr32(f.data, 0, h);
+    return Verdict::Ok;
+}
+
+// Type 53, a host's enemy SpEffects to a joiner (PTDE 0xE56E90, Remastered 0x140352350; 8 bytes, the same in both
+// games, 2026-12-04): word 0 bits 0-1 the kind; word 1 (30 bits): kind 1 an enemy (its net handle in bits 14-29),
+// kind 0 one SpEffect for the enemy last named (id bits 13-29, time left bits 0-12), kind 2 the host's clock. Kind 1's
+// handle is remapped; an enemy the other game lacks becomes 0xFFFF, which names no block in either reader, so the
+// kind-0 frames after it are taken for nobody. Toward PTDE a SpEffect only Remastered has is dropped.
+Verdict Translator::type53(Frame& f, bool to_dsr, const char** why) const {
+    if (f.data.size() != 8) return drop(why, "type 53 size");
+    const uint32_t kind = rd32(f.data, 0) & 3, w = rd32(f.data, 4);
+    if (kind == 1) {
+        uint32_t h = (w >> 14) & 0xFFFF;
+        if (!remap_net(&h, to_dsr)) h = 0xFFFF;
+        wr32(f.data, 4, (w & ~0x3FFFC000u) | (h & 0xFFFF) << 14);
+    } else if (kind == 0 && !to_dsr && !speffect_in_ptde((w >> 13) & 0x1FFFF)) {
+        return drop(why, "Remastered-only SpEffect");
+    }
     return Verdict::Ok;
 }
 
@@ -721,13 +762,28 @@ Verdict Translator::to_dsr(const Frame& in, Peer& peer, const Local& local, Out&
         break;
     case 17:
     case 46:
-    case 54:
         if (handle_u16(f, 0, true, true, why) == Verdict::Drop) return Verdict::Drop;
         break;
-    default:
-        if (handle_layout_unknown(in.type) && enemy_remap_active()) {
-            return drop(why, "handles not decoded while a remapped map is loaded");
+    // 54, the end of a throw, 4 bytes: {u16 net handle of the other character of the throw (0xFFFF none), u16 of the
+    // character} (PTDE 0xE0D380, Remastered 0x1403A8B00, 2026-12-04). Until now only the first was remapped.
+    case 54:
+        if (d.size() != 4) return drop(why, "type 54 size");
+        if (handle_u16(f, 2, true, true, why) == Verdict::Drop || handle_u16(f, 0, true, false, why) == Verdict::Drop) {
+            return Verdict::Drop;
         }
+        break;
+    case 20:
+    case 21:
+        if (control_list(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 48:
+    case 49:
+        if (npc_summon(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 53:
+        if (type53(f, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    default:
         break;
     }
     out.frames.push_back(std::move(f));
@@ -890,14 +946,28 @@ Verdict Translator::to_ptde(const Frame& in, Peer& peer, const Local& local, Out
         break;
     case 17:
     case 46:
-    case 54:
         if (handle_u16(f, 0, false, true, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 54:  // the end of a throw (to_dsr above)
+        if (d.size() != 4) return drop(why, "type 54 size");
+        if (handle_u16(f, 2, false, true, why) == Verdict::Drop ||
+            handle_u16(f, 0, false, false, why) == Verdict::Drop) {
+            return Verdict::Drop;
+        }
+        break;
+    case 20:
+    case 21:
+        if (control_list(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 48:
+    case 49:
+        if (npc_summon(f, false, why) == Verdict::Drop) return Verdict::Drop;
+        break;
+    case 53:
+        if (type53(f, false, why) == Verdict::Drop) return Verdict::Drop;
         break;
     default:
         if (in.type > kHighestPtdeType) return drop(why, "Remastered-only type (section 4)");
-        if (handle_layout_unknown(in.type) && enemy_remap_active()) {
-            return drop(why, "handles not decoded while a remapped map is loaded");
-        }
         break;
     }
     out.frames.push_back(std::move(f));
@@ -1184,7 +1254,6 @@ constexpr size_t kMaxQueued = 4096;
 World game_world() {
     World w;
     w.map_of_block = [](int block) { return rules::block_map_id(block); };
-    w.map_loaded = [](uint32_t map) { return rules::map_in_use(static_cast<int>(map)); };
     return w;
 }
 Translator g_xlate{game_world()};

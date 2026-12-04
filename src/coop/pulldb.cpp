@@ -10,6 +10,13 @@
 //    not hooked, and each request is put into the node packet's layout (pullitems.h) as the item 0xBDBB60 reads it.
 //    Up to the 2026-12-03 fix the request's first 0x34 bytes went as the packet, so the place, facing and text were
 //    read 4 bytes off and no own message passed the check (xplay21h: Warpage's never reached Remastered).
+//    Each request's item (request +0x38: 0xBDDF50 -> 0xBDBBF0, the request's fields; its flags +0x40 | 2: ours) is
+//    the one the map places; the update (0xBDD930) makes one for a request without one and lets a dropped request's
+//    go (| 4). The only write is 0xE50930 -> 0xBDE240 -> 0xBDE150 (the gate: FrpgNetManImp +8 set, +0x9DF and +0x9DD
+//    clear, as the bloodstain's 0xBDB7F0); vfuncs 6 and 7 (0xBDC460, 0xBDE290) write the requests out and read them
+//    back as ours. An item with our author from a packet is refused (0xBDD720). So our items marked ours and not let
+//    go are read too, each id once (xplay21k, 2026-12-03: Warpage's message was on the ground and nothing was read
+//    from the list), and own_messages_state logs what both hold.
 //  * A linked game's message: slot 1 (0xBDDF30, thiscall(db, from, packet), ret 8) takes a FrpgNetDbPacket of kind 0
 //    (+4) and hands its data (+8) to 0xBDDE70: the item (0xBDBB60), its add with the same-author-and-id merge
 //    (0xBDD720, db + 0x24, at most +0x2C = 0x80), its placement when its map is loaded. `from` is not read. Called at
@@ -63,6 +70,7 @@
 #include <cmath>
 #include <cstring>
 #include <set>
+#include <string>
 
 namespace coop::pulldb {
 namespace {
@@ -72,7 +80,17 @@ using pullitems::kMessageSize;
 constexpr uint32_t kNetManVar = 0x0137E204;
 constexpr uint32_t kMessageDbOffset = 0xB40;      // Remastered 0xB58
 constexpr uint32_t kMsgOwnHead = 0x3C;            // the own requests' list: its head node (node +8 the request)
+constexpr uint32_t kMsgOwnCount = 0x40;           // its count (at most +0x58, 6)
 using pullitems::kRequestRead;
+constexpr uint32_t kMsgItemsHead = 0x24;          // the items' list: its head node (node +8 the item); +0x28 its count
+// An item (FrpgNetBloodMessageDbItem, 0x48 bytes; ours from the request by 0xBDBBF0, a linked game's from the node
+// packet by 0xBDBB60): +0x04 the packet's first 0x1C bytes (author, id, map), +0x20 the request's +0x1C (-1 from a
+// packet), +0x24 the packet's next 0x18 (place, facing, template, word, ratings), +0x3C the seconds it lasts, +0x40
+// the flags (| 2 ours, | 4 let go). 0xBDC460 writes a linked game's into the packet's layout so.
+constexpr uint32_t kMsgItemHead = 0x04, kMsgItemRest = 0x24, kMsgItemFlags = 0x40, kMsgItemSize = 0x48;
+constexpr uint32_t kMsgItemOurs = 2, kMsgItemGone = 4;
+// The write's gate (0xBDE240): FrpgNetManImp +8 set, +0x9DD and +0x9DF clear (bytes).
+constexpr uint32_t kNetOnline = 0x8, kNetOffA = 0x9DD, kNetOffB = 0x9DF;
 constexpr uint32_t kMessageReceive = 0x00BDDF30;  // slot 1
 constexpr uint32_t kStainDbOffset = 0xB44;        // Remastered 0xB60
 constexpr uint32_t kStainOwnHead = 0x3C;          // the own list: its head node (node +8 a holder, holder +0 the item)
@@ -174,6 +192,38 @@ bool inflate_ghost(uint32_t item, uint8_t* out) {
     return true;
 }
 
+// Our message items: those marked ours and not let go, each in the node packet's layout: fn(item, packet). Their
+// number.
+template <typename Fn>
+int each_own_item(uint32_t db, Fn fn) {
+    uint32_t head = 0, node = 0;
+    int n = 0;
+    if (!read32(db + kMsgItemsHead, &head) || !head || !read32(head, &node)) return 0;
+    for (int i = 0; node && node != head && i < 1024; ++i) {
+        uint32_t item = 0, flags = 0;
+        uint8_t m[kMessageSize];
+        if (read32(node + 8, &item) && item && read32(item + kMsgItemFlags, &flags) && (flags & kMsgItemOurs) &&
+            !(flags & kMsgItemGone) && read_bytes(item + kMsgItemHead, m, pullitems::kPosAt) &&
+            read_bytes(item + kMsgItemRest, m + pullitems::kPosAt, kMessageSize - pullitems::kPosAt)) {
+            ++n;
+            fn(item, m);
+        }
+        if (!read32(node, &node)) break;
+    }
+    return n;
+}
+
+std::string hex(const uint8_t* p, size_t n) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string s;
+    for (size_t i = 0; i < n; ++i) {
+        if (i && i % 4 == 0) s += ' ';
+        s += kHex[p[i] >> 4];
+        s += kHex[p[i] & 15];
+    }
+    return s;
+}
+
 bool receive(uint32_t slot1, uint32_t db, Packet* p) {
     __try {
         reinterpret_cast<ReceiveFn>(slot1)(db, 0, 0, p);
@@ -203,45 +253,96 @@ std::vector<std::vector<uint8_t>> own_messages() {
     std::vector<std::vector<uint8_t>> out;
     const uint32_t db = message_db();
     const uint64_t me = steam::self();
-    uint32_t head = 0, node = 0;
-    if (!db || !me || !read32(db + kMsgOwnHead, &head) || !head || !read32(head, &node)) return out;
-    static std::set<uint64_t> told;  // the requests whose reason not to send them was logged (game thread)
-    for (int i = 0; node && node != head && i < 64; ++i) {
-        uint32_t req = 0;
-        uint8_t r[kRequestRead];
-        if (read32(node + 8, &req) && req && read_bytes(req, r, sizeof(r))) {
-            uint64_t rid = 0;
-            std::memcpy(&rid, r + 0x10, sizeof(rid));
-            std::vector<uint8_t> m(kMessageSize);
-            pullitems::message_from_request(r, m.data());
-            const uint64_t author = pullitems::author_id(r);
-            if (pullitems::message_ok(m.data(), m.size(), me)) {
-                out.push_back(std::move(m));
-            } else if (told.size() < 64 && told.insert(rid).second) {
-                // A save from the Games for Windows LIVE years keeps requests a gamertag wrote: not a Steam id.
-                char text[17] = {};
-                std::memcpy(text, r, 16);
-                uint32_t map = 0;
-                uint16_t tmpl = 0, word = 0;
-                float pos[3] = {}, angle = 0;
-                std::memcpy(&map, r + 0x18, 4);
-                std::memcpy(pos, r + 0x20, 12);
-                std::memcpy(&angle, r + 0x2C, 4);
-                std::memcpy(&tmpl, r + 0x30, 2);
-                std::memcpy(&word, r + 0x32, 2);
-                if (author != me) {
-                    LOG_INFO("[net] A message in our game's own list has another author (\"%.16s\", ours %016llx): "
-                             "not sent to Remastered games", text, static_cast<unsigned long long>(me));
-                } else {
-                    LOG_INFO("[net] A message in our game's own list fails our check, not sent to Remastered games: "
-                             "id %016llx, map %08X, at (%.1f, %.1f, %.1f) facing %.2f, text %u word %u",
-                             static_cast<unsigned long long>(rid), map, pos[0], pos[1], pos[2], angle, tmpl, word);
-                }
-            }
+    if (!db || !me) return out;
+    std::set<uint64_t> seen;
+    static std::set<uint64_t> told;  // the messages whose reason not to send them was logged (game thread)
+    const auto take = [&](const uint8_t* m) {
+        uint64_t id = 0;
+        std::memcpy(&id, m + pullitems::kIdAt, sizeof(id));
+        if (!seen.insert(id).second) return;
+        if (pullitems::message_ok(m, kMessageSize, me)) {
+            out.emplace_back(m, m + kMessageSize);
+            return;
         }
-        if (!read32(node, &node)) break;
+        if (told.size() >= 64 || !told.insert(id).second) return;
+        // A save from the Games for Windows LIVE years keeps requests a gamertag wrote: not a Steam id.
+        char text[17] = {};
+        std::memcpy(text, m, 16);
+        uint32_t map = 0;
+        uint16_t tmpl = 0, word = 0;
+        float pos[3] = {}, angle = 0;
+        std::memcpy(&map, m + pullitems::kMapAt, 4);
+        std::memcpy(pos, m + pullitems::kPosAt, 12);
+        std::memcpy(&angle, m + pullitems::kAngleAt, 4);
+        std::memcpy(&tmpl, m + pullitems::kTemplateAt, 2);
+        std::memcpy(&word, m + pullitems::kWordAt, 2);
+        if (pullitems::author_id(m) != me) {
+            LOG_INFO("[net] A message of our game's own has another author (\"%.16s\", ours %016llx): not sent to "
+                     "Remastered games", text, static_cast<unsigned long long>(me));
+        } else {
+            LOG_INFO("[net] A message of our game's own fails our check, not sent to Remastered games: id %016llx, "
+                     "map %08X, at (%.1f, %.1f, %.1f) facing %.2f, text %u word %u",
+                     static_cast<unsigned long long>(id), map, pos[0], pos[1], pos[2], angle, tmpl, word);
+        }
+    };
+    uint32_t head = 0, node = 0;
+    if (read32(db + kMsgOwnHead, &head) && head && read32(head, &node)) {
+        for (int i = 0; node && node != head && i < 64; ++i) {
+            uint32_t req = 0;
+            uint8_t r[kRequestRead], m[kMessageSize];
+            if (read32(node + 8, &req) && req && read_bytes(req, r, sizeof(r))) {
+                pullitems::message_from_request(r, m);
+                take(m);
+            }
+            if (!read32(node, &node)) break;
+        }
     }
+    each_own_item(db, [&](uint32_t, const uint8_t* m) { take(m); });  // each request's own: most were seen
     return out;
+}
+
+void own_messages_state(size_t carried) {
+    static ULONGLONG last = 0;
+    static int lines = 0;
+    static uint32_t was_requests = ~0u;
+    static int was_ours = -1;
+    const uint32_t db = message_db();
+    uint32_t nm = 0, head = 0, count = 0, node = 0, req = 0, items = 0, item0 = 0;
+    uint8_t on = 0, off_a = 0, off_b = 0;
+    uint8_t first_node[12] = {}, first_req[0x40] = {}, first_item[kMsgItemSize] = {};
+    bool have_node = false, have_req = false;
+    int ours = 0;
+    if (read32(kNetManVar, &nm) && nm) {
+        read_bytes(nm + kNetOnline, &on, 1);
+        read_bytes(nm + kNetOffA, &off_a, 1);
+        read_bytes(nm + kNetOffB, &off_b, 1);
+    }
+    if (db) {
+        read32(db + kMsgOwnHead, &head);
+        read32(db + kMsgOwnCount, &count);
+        read32(db + kMsgItemsHead + 4, &items);
+        if (head && read32(head, &node) && node && node != head &&
+            read_bytes(node, first_node, sizeof(first_node))) {
+            have_node = true;
+            std::memcpy(&req, first_node + 8, sizeof(req));
+            have_req = req && read_bytes(req, first_req, sizeof(first_req));
+        }
+        ours = each_own_item(db, [&](uint32_t item, const uint8_t*) {
+            if (!item0 && read_bytes(item, first_item, sizeof(first_item))) item0 = item;
+        });
+    }
+    const ULONGLONG t = GetTickCount64();
+    const bool changed = count != was_requests || ours != was_ours;
+    if (!changed && (t - last < 60000 || lines >= 60)) return;
+    if (!changed) ++lines;
+    last = t;
+    was_requests = count;
+    was_ours = ours;
+    LOG_INFO("[net] Our messages (diagnostic): database %08X, write gate +8 %u +0x9DD %u +0x9DF %u; requests %u "
+             "(head %08X, first node %08X: %s; its request %08X: %s); items %u, ours %d (first %08X: %s); %u carried",
+             db, on, off_a, off_b, count, head, node, have_node ? hex(first_node, sizeof(first_node)).c_str() : "-",
+             req, have_req ? hex(first_req, sizeof(first_req)).c_str() : "-", items, ours, item0,
+             item0 ? hex(first_item, sizeof(first_item)).c_str() : "-", static_cast<unsigned>(carried));
 }
 
 bool add_message(const uint8_t* data) {

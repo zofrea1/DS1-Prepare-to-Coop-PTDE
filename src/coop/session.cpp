@@ -8225,6 +8225,7 @@ void carry_messages(const std::set<uint64_t>& targets) {
     last = now();
     if (targets.empty()) return;  // PTDE players only: the node network carries them
     const std::vector<std::vector<uint8_t>> own = pulldb::own_messages();
+    pulldb::own_messages_state(own.size());
     std::set<uint64_t> ids;
     const uint64_t me = steam::self();
     for (const auto& m : own) {
@@ -8311,12 +8312,26 @@ void carry_ghosts(const std::set<uint64_t>& targets) {
                    g.size());
         ++n;
     }
+    // A line for each of the first 20, then their count every 5 minutes (the game makes one every 25 s): up to
+    // 2026-12-03 nothing followed the 20th line and the sends looked stopped (xplay21i).
     static int lines = 0;
+    static unsigned more = 0, more_sends = 0;
+    static double told = 0;
+    uint32_t map = 0;
+    std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
     if (n && ++lines <= 20) {
-        uint32_t map = 0;
-        std::memcpy(&map, g.data() + pullitems::kMapAt, sizeof(map));
         LOG_INFO("[net] Our wandering ghost in m%02u_%02u went to %u Remastered game(s) too (%u bytes with its "
                  "replay)", map >> 24, (map >> 16) & 0xFF, static_cast<unsigned>(n), static_cast<unsigned>(g.size()));
+        told = now();
+    } else if (n) {
+        ++more;
+        more_sends += static_cast<unsigned>(n);
+    }
+    if (more && now() - told >= 300.0) {
+        LOG_INFO("[net] Our wandering ghosts: %u more went to Remastered games in the last %.0f s (%u sends), the "
+                 "newest in m%02u_%02u", more, now() - told, more_sends, map >> 24, (map >> 16) & 0xFF);
+        told = now();
+        more = more_sends = 0;
     }
 }
 

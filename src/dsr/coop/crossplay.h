@@ -35,8 +35,6 @@ struct World {
     // Map id (area << 24 | block << 16) of world block `block` (the world's block list: net handles carry it,
     // (handle >> 11) & 0x1F), or 0 when unknown or not a map block. Null: unknown for every block.
     std::function<uint32_t(int block)> map_of_block;
-    // True while map `map` is loaded in our game (its block in use). Null: every map of the world counts as loaded.
-    std::function<bool(uint32_t map)> map_loaded;
 };
 
 // What the Remastered build keeps per PTDE peer.
@@ -104,11 +102,15 @@ public:
     // PTC's own messages that name enemies by their place in their block or floors by their place among its
     // collisions (crossplay-design.md section 8): kNear, kHurtList, kDeadList, kEventLead, kNpcPhantoms, kNpcSummons,
     // kBulletAim, the floor of kInfo (InfoMore5), kSign (SignFloorMsg) and kItemDrop (its entry's), and the ones that
-    // name a part or a bullet only Remastered has (kAnimDone, kEventLead, the NPC lists, kBulletAim). ptc_remaps: the
+    // name a part or a bullet only Remastered has (kAnimDone, kEventLead, the NPC lists, kBulletAim), and those that
+    // name a bonfire (kWelcome, kState, kBonfireWarp, kHomeward, kTravel, kCutFollow: ptde_bonfire). ptc_remaps: the
     // message type is one. ptc_message: `msg` (the whole message, protocol.h Header first) rewritten in place for
     // the other game; a list leaves out the enemies that game lacks (counted in `left_out`), a floor it lacks becomes
     // none. Drop: the message's one enemy (or bullet) is one the other game lacks, or the message does not read.
     static bool ptc_remaps(uint8_t type);
+    // A bonfire (warp id) as a PTDE game knows it: Remastered's own Catacombs bonfire 1302962 is named as 1302960
+    // (ptc_message does this toward PTDE for every PTC message that names a bonfire); any other id is returned.
+    static int32_t ptde_bonfire(int32_t bonfire);
     Verdict ptc_message(std::vector<uint8_t>& msg, bool to_dsr, const char** why, int* left_out = nullptr) const;
 
     // Floor item entries seen (type 42 subtypes 3/4) by handle: the PTDE layout's 0x90 bytes and Remastered's 12 more.
@@ -119,10 +121,12 @@ public:
     };
 
 private:
-    bool enemy_remap_active() const;
     Verdict handles_u32(Frame& f, uint32_t first, uint32_t stride, bool to_dsr, const char** why) const;
     Verdict handle_u16(Frame& f, uint32_t at, bool to_dsr, bool required, const char** why) const;
     uint32_t floor_item_id(uint32_t id, bool to_dsr) const;
+    Verdict control_list(Frame& f, bool to_dsr, const char** why) const;
+    Verdict npc_summon(Frame& f, bool to_dsr, const char** why) const;
+    Verdict type53(Frame& f, bool to_dsr, const char** why) const;
     Verdict type15(Frame& f, bool to_dsr, const char** why) const;
     Verdict type40(Frame& f, bool to_dsr, const char** why) const;
     Verdict type41(Frame& f, bool to_dsr, const char** why) const;

@@ -190,6 +190,8 @@ bool in_session();
 uint64_t world_owner();
 bool hosting();
 bool guest();
+// A guest whose host plays Prepare to Die Edition (cross-play, 2.9.0).
+bool host_ptde();
 // Summon signs (1.5.0): a co-op player's Vigil Soapstone in a session leaves one where they stand, one per player
 // (a new one replaces the last); the Death Knell can take anyone else there (knell.cpp).
 struct SummonSign {

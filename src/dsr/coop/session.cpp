@@ -13410,6 +13410,8 @@ bool seal_boss_fogs() {
 }
 
 bool guest() { return g_role == Role::Guest; }
+
+bool host_ptde() { return g_role == Role::Guest && g_host != 0 && game_of_peer(g_host) != kGameRemastered; }
 bool coop_guest_in_world() {
     return g_role == Role::Guest && g_step == Step::InWorld && !g_invade && !game::own_world();
 }

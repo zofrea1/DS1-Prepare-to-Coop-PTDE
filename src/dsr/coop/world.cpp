@@ -7,6 +7,7 @@
 // map-world.md (and map-rules*.md, map-feat.md, map-ui.md for the fields they verified). Not ported yet: the air-pose
 // diagnostic and the death state in the low-HP line (fields not mapped); each says so where it was.
 
+#include "crossplay.h"
 #include "deadlist.h"
 #include "farenemies.h"
 #include "game.h"
@@ -2695,6 +2696,10 @@ void mirror_host_bonfires() {
     }
     for (const auto& [object, entry] : ours) {
         if (g_host_bonfires.count(object)) continue;
+        // Remastered's own bonfire (Vamos's forge, object 1301962; crossplay.cpp kLitBonfire) is in no PTDE host's
+        // table: its light and Kindle are left out toward PTDE. Our own light of it stands while we are in that world.
+        // Set aside, each light went 2 s later, the next press lit it again, and the rest never came (RC8 test, xd X2).
+        if (session::host_ptde() && !crossplay::Translator::entity_in_ptde(object)) continue;
         // (A bonfire we have just lit is not in the host's list until the host's game has lit it too.)
         if (const auto hold = g_bonfire_hold.find(object); hold != g_bonfire_hold.end() && now() < hold->second) continue;
         const BonfireState st = read_bonfire(entry);

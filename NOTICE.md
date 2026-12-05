@@ -16,10 +16,10 @@ file `LICENSE`). If not, see <https://www.gnu.org/licenses/>.
 ### Additional permission under GNU GPL version 3 section 7
 
 If you modify this Program, or any covered work, by linking or combining it with Dark Souls: Prepare to Die
-Edition (or a modified version of that game) or any of the libraries and components it loads (including the
-Steamworks API, Direct3D 9 and the DirectX libraries, FMOD, DSfix and DXVK), containing parts covered by the
-terms of their respective licenses, the licensors of this Program grant you additional permission to convey
-the resulting work. The Corresponding Source of such a combination need not include the source code of those
+Edition or Dark Souls: Remastered (or a modified version of either game) or any of the libraries and components
+they load (including the Steamworks API, Direct3D 9, Direct3D 11, DXGI and the DirectX libraries, FMOD, DSfix
+and DXVK), containing parts covered by the terms of their respective licenses, the licensors of this Program
+grant you additional permission to convey the resulting work. The Corresponding Source of such a combination need not include the source code of those
 works.
 
 ## Included works under other terms

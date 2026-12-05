@@ -68,7 +68,7 @@ It is inspired by Yui's **Seamless Co-op** for Dark Souls Remastered. Nothing of
 - **Includes the DS1 PTDE FPS Unlock 3.3.0** (the settings key fix above) and, in the Remastered download, **the DS1 Remastered FPS Unlock 3.3.0**. New for Remastered: the online code counts real time at any frame rate (`FixNetworkTimers`), no crash as the game closes (`FixExitCrash`; the game's own physics crash on its way out), no "Framerate is insufficient for Online play" kick after a long pause or a slow stretch (`FixFramerateKick`, as on Prepare to Die Edition), and `FixCamera` and `FixStaminaTick` no longer undone by the game's protection with `PrepareToCoop = false`.
 - **Plays with 1.5.0 to 2.8.0** on Prepare to Die Edition (the same co-op protocol). Cross-play needs 2.9.0 in every game of the session. The new arrivals need 2.9.0 on the host (a 2.8.0 joiner arrives at the host's rest point at that bonfire when the host has one, else beside the host). The enemies' current actions need 2.9.0 on the game that moves them, and the lifts on the guest's game.
 
-The details are in the [2.9.0 release notes](release-notes/v2.9.0.md) and the FPS Unlock's 3.3.0 release notes ([Prepare to Die Edition](https://github.com/zofrea1/DS1-FPS-Unlock-PTDE-Remastered/releases/tag/v3.3.0-PTDE-DX9), [Remastered](https://github.com/zofrea1/DS1-FPS-Unlock-PTDE-Remastered/releases/tag/v3.3.0-REMASTERED-DX11)).
+The details are in the [2.9.0 release notes](release-notes/v2.9.0.md) and the FPS Unlock's [3.3.0 release notes](https://github.com/zofrea1/DS1-FPS-Unlock-PTDE-Remastered/releases/tag/v3.3.0) (both editions).
 
 ## What's new in 2.8.0
 

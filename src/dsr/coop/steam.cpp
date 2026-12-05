@@ -87,6 +87,13 @@ ISteamFriends014* g_friends = nullptr;  // SteamFriends015
 ISteamUtils006* g_utils = nullptr;      // SteamUtils009
 uint32_t g_app_id = 0;
 void (*g_tick)() = nullptr;
+// The co-op finished installing (activate). The import hooks go in from dearxan's callback, before the game's WinMain,
+// and the co-op's own install runs later on the FPS Unlock's start-up thread, beside the game's start; it can still fail
+// (the rules', world's or summons' hooks), and a co-op that is off must leave the game's Steam calls alone (RC review,
+// platform #4). Until this is set they pass straight to Steam (hk_run_callbacks, hk_context_init, hk_steam_shutdown).
+// The game asks its context (SteamInternal_ContextInit) at each interface use, about 75 call sites, so the first call
+// after this hooks its objects as the first call ever did.
+std::atomic<bool> g_active{false};
 bool g_ready = false;
 bool g_in_tick = false;
 
@@ -409,7 +416,7 @@ bool lobby_log_once(const std::string& kind) { return g_lobby_log_counts.size() 
 // (one held 46 of Steam's 50 results on 2026-11-26), while the game is linked with fewer than 15.
 // The neighbour searches keep the tag. Co-op and invasions do not use these links (they have their own lobbies).
 bool g_link_unmodded = false;
-bool g_cross_play = true;  // CrossPlay (D72)
+bool g_cross_play = true;  // D72; always on since U1 (config.h kCrossPlaySetting)
 int (*g_link_count)() = nullptr;
 std::vector<std::string> g_flooding;  // 2000000f values
 int g_open_searches = 0;
@@ -693,7 +700,7 @@ void hook_networking_instance(void* net);  // below
 
 void* hk_context_init(void* data) {
     void* ctx = g_api.context_init(data);
-    if (!ctx) return ctx;
+    if (!ctx || !g_active.load(std::memory_order_acquire)) return ctx;  // not installed: the game's call as it is
     void* mm = *reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) + kContextMatchmaking);
     void* net = *reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) + kContextNetworking);
     if (mm && g_game_mm.load(std::memory_order_relaxed) != mm) {
@@ -779,6 +786,10 @@ void pump_searches() {
 // (PTDE hk_restart: Remastered does not import SteamAPI_RestartAppIfNecessary.)
 
 void hk_run_callbacks() {
+    if (!g_active.load(std::memory_order_acquire)) {  // not installed: the game's call as it is
+        g_api.run_callbacks();
+        return;
+    }
     static int64_t last = 0;
     if (steamguard_frame_call(&last)) {  // otherwise Steam keeps the callbacks for a later frame
         Timed timed("the game's SteamAPI_RunCallbacks");
@@ -1021,6 +1032,12 @@ bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag,
                               "call Steam as the game closes", coop::last_error());
     }
     return ok;
+}
+
+void activate() {
+    if (!g_active.exchange(true, std::memory_order_acq_rel)) {
+        LOG_INFO("[coop] Steam: the game's Steam calls now go through the co-op (until now passed straight to Steam)");
+    }
 }
 
 DWORD WINAPI net_thread(void*);  // below
@@ -1346,6 +1363,10 @@ DWORD WINAPI net_thread(void*) {
 // PCs). So every thread of ours that calls Steam stops first: the network thread here, SteamPauseGuard's canary and
 // queue (steamguard.cpp). PTDE's game never shuts its Steam API down.
 void hk_steam_shutdown() {
+    if (!g_active.load(std::memory_order_acquire)) {  // not installed: nothing of ours calls Steam
+        if (g_api.shutdown) g_api.shutdown();
+        return;
+    }
     g_steam_down = true;
     bool stopped = true;
     if (g_net_thread) {

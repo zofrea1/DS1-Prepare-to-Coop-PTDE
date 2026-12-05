@@ -347,12 +347,13 @@ bool install_before_neuter(uint32_t app_id) {
         g_why = "SteamAppId must be another app than Dark Souls Remastered's own (480, Spacewar)";
         return false;
     }
-    // 2. Name lookups (refusing nothing until g_armed, below). ws2_32.dll is one of the game's imports, so it is
-    // loaded before this DLL starts.
+    // 2. Name lookups (refusing nothing until g_armed, below). ws2_32.dll is one of the game's imports and one of this
+    // DLL's (WSASetLastError, above), so the loader has it in before any DllMain runs. This runs on the loader lock
+    // (attach, from DllMain), where LoadLibrary must not be called (RC review, platform suggestion 1): not loaded,
+    // the cut-off refuses as for any other failure.
     HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll");
-    if (!ws2) ws2 = LoadLibraryW(L"ws2_32.dll");
     if (!ws2) {
-        g_why = "ws2_32.dll is not loaded";
+        g_why = "ws2_32.dll is not loaded (the game and this DLL import it, so something is wrong with this install)";
         return false;
     }
     if (!hook_export(ws2, "getaddrinfo", reinterpret_cast<void*>(&hk_getaddrinfo), &g_getaddrinfo) ||

@@ -26,9 +26,13 @@ namespace coop::updates {
 namespace {
 
 // GitHub's REST API: the newest release that is not a draft or a pre-release. Its tag is "v" and the version.
+// The repository is DS1-Prepare-to-Coop-PTDE-Remastered from 2.9.0 (U3; DS1-Prepare-to-Coop-PTDE up to 2.8.0).
+// GitHub answers the old name's address with a 301 to the renamed repository and WinHTTP follows it (its default
+// redirect policy), so 2.8.0 and older still find the new releases. Until the rename the new address answers 404:
+// one log line, no notice.
 constexpr wchar_t kHost[] = L"api.github.com";
-constexpr wchar_t kPath[] = L"/repos/zofrea1/DS1-Prepare-to-Coop-PTDE/releases/latest";
-constexpr wchar_t kReleasesPage[] = L"github.com/zofrea1/DS1-Prepare-to-Coop-PTDE/releases";
+constexpr wchar_t kPath[] = L"/repos/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered/releases/latest";
+constexpr wchar_t kReleasesPage[] = L"github.com/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered/releases";
 constexpr wchar_t kNexusPage[] = L"nexusmods.com/darksouls/mods/1980";
 // This game's zip, after the version (package_release.bat). From v2.9.0 one release holds both games' zips (D76): a
 // newer release counts only when it carries this game's, so one made for Remastered alone announces nothing here
@@ -111,6 +115,7 @@ bool fetch(std::string* body, std::string* why) {
                             &status, &size, WINHTTP_NO_HEADER_INDEX);
         if (status != 200) {
             *why = "HTTP " + std::to_string(status);
+            if (status == 404) *why += ": no release here (the repository not renamed yet, or none published)";
         } else {
             DWORD avail = 0;
             while (WinHttpQueryDataAvailable(request, &avail) && avail > 0 && body->size() < kMaxBody) {

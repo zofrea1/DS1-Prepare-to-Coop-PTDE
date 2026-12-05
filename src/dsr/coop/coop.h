@@ -20,12 +20,16 @@
 
 #include "config.h"
 
+#include <string>
+
 // Remastered: dearxan's callback at the game's entry point, once Arxan is neutered and the FromSoftware server cut-off
 // is complete (src/dsr/extension.cpp); never called with PrepareToCoop off. Steam app id and the per-frame hook (must
 // run before the game initialises Steam). PTDE: DllMain.
 void coop_install_early(const CoopConfig& config);
-// Worker thread (the FPS Unlock's start-up thread), before the FPS Unlock's patches: game hooks.
-void coop_install(const CoopConfig& config);
+// Worker thread (the FPS Unlock's start-up thread), before the FPS Unlock's patches: game hooks. Remastered: returns
+// why the co-op could not be installed after coop_install_early had run (the shell then turns it off and shows its
+// refusal box, src/dsr/extension.cpp), or an empty string (installed, or config.enabled false). PTDE's returns nothing.
+std::string coop_install(const CoopConfig& config);
 // True while seamless co-op is switched on (settings), for other modules.
 bool coop_enabled();
 // Diagnostics (RemoteControl `fakeemu 1|0`): the Steam check (coop.cpp, steam_check) runs again on the next tick and

@@ -115,7 +115,12 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
         } else if (key == "linkunmoddedgames") {
             c.link_unmodded_games = settings_parse_bool(val);
         } else if (key == "crossplay") {
-            c.cross_play = settings_parse_bool(val);
+            // Read only with kCrossPlaySetting (config.h, U1); else a CrossPlay = false is only noted for the log.
+            if (kCrossPlaySetting) {
+                c.cross_play = settings_parse_bool(val);
+            } else {
+                c.cross_play_key_off = !settings_parse_bool(val);
+            }
         } else if (key == "vagrantwanders") {
             c.vagrant_wanders = std::atoi(val.c_str());
         } else if (key == "vagrantstay") {
@@ -136,6 +141,10 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.test_protocol = std::atoi(val.c_str());
         } else if (key == "testversion") {
             std::strncpy(c.test_version, val.c_str(), sizeof(c.test_version) - 1);
+        } else if (key == "testrefusal") {  // Remastered only (config.h)
+            for (size_t i = 0; i < val.size() && i + 1 < sizeof(c.test_refusal); ++i) {
+                c.test_refusal[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(val[i])));
+            }
         }
     });
     return c;

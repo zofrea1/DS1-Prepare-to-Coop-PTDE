@@ -49,6 +49,7 @@
 #include "overlay.h"
 
 #include "footik.h"  // the Remastered FPS Unlock's (fps-unlock/src/dsr/footik.h): FootIkPlayers
+#include "fpsu_buildcfg.h"  // FPSU_DIAGNOSTICS: the hidden test key TestRefusal
 #include "settingsmenu.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -696,11 +697,23 @@ void coop_install_early(const CoopConfig& config) {
                                                 g_cfg.game_net_log);
 }
 
-void coop_install(const CoopConfig& config) {
+// Remastered: why a late failure leaves the co-op off, for the shell's refusal box (RC review, platform #4). What
+// coop_install_early put in stays for the run: the cut-off (the shell's), the save file's name and the game's room for
+// more players; the game's Steam calls pass straight to Steam (steam::activate is never called).
+namespace {
+std::string late_failure(const std::string& what) {
+    g_enabled = false;
+    std::string why = what + ". The co-op stays off; FromSoftware's servers stay cut off for this run";
+    if (!g_ext_name.empty()) why += ", and the co-op's save file (DRAKS0005." + g_ext_name + ") is the one used";
+    return why + ".";
+}
+}  // namespace
+
+std::string coop_install(const CoopConfig& config) {
     coop::netsafe::report();
     if (!config.enabled) {
         LOG_INFO("[coop] Prepare to Co-op: off");
-        return;
+        return {};
     }
     LOG_INFO("[coop] Prepare to Co-op: build %s", PTC_COMMIT);
     LOG_INFO("[coop] Prepare to Co-op: on (Steam app %d, password %s, invaders %s, max %d players)", g_cfg.app_id,
@@ -710,7 +723,12 @@ void coop_install(const CoopConfig& config) {
     LOG_INFO("[coop] %s", g_save_report.c_str());
     if (!g_steam_hooked) {
         LOG_ERROR("[coop] Could not hook the game's Steam calls; Prepare to Co-op is unavailable.");
-        return;
+        return late_failure("the game's Steam calls could not be hooked (the log says which)");
+    }
+    if (FPSU_DIAGNOSTICS && std::strcmp(g_cfg.test_refusal, "late") == 0) {
+        LOG_ERROR("[coop] TestRefusal = late: the co-op's install stops here, as when a hook cannot be installed");
+        return late_failure("TestRefusal = late (a diagnostics build's test of an install that fails after the early "
+                            "hooks)");
     }
     const int failed = coop::rules::install();
     coop::rules::set_guest_world_events(g_cfg.guest_world_events);
@@ -722,9 +740,11 @@ void coop_install(const CoopConfig& config) {
     const bool summons = coop::summons::install();
     // Before the items and the rest handler that hands them out: with those in, a session could still start.
     if (failed || !world || !summons) {
-        LOG_ERROR("[coop] %d co-op hook(s) could not be installed; Prepare to Co-op is off to keep the game safe.",
-                  failed + (world ? 0 : 1) + (summons ? 0 : 1));
-        return;
+        const int n = failed + (world ? 0 : 1) + (summons ? 0 : 1);
+        LOG_ERROR("[coop] %d co-op hook(s) could not be installed; Prepare to Co-op is off to keep the game safe.", n);
+        return late_failure(std::to_string(n) + " of the co-op's hooks could not be installed (the log names them): the "
+                            "game's code there is not what the co-op expects, as with another build of the game or "
+                            "another mod that changes it");
     }
     if (!coop::session::install_nameplate()) LOG_ERROR("[coop] Companion nameplates were not changed");
     if (!coop::session::install_invader_bars()) LOG_ERROR("[coop] Invaders still see no health bars");
@@ -812,8 +832,13 @@ void coop_install(const CoopConfig& config) {
     cfg.test_protocol = g_cfg.test_protocol;
     cfg.test_version = g_cfg.test_version;
     coop::session::configure(cfg);
-    LOG_INFO("[coop] CrossPlay: %s", g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
-                                                    : "off (sessions with our own game only)");
+    // U1: always on (config.h, kCrossPlaySetting); a CrossPlay = false left in the INI is named here, once.
+    LOG_INFO("[coop] Cross-play: %s%s",
+             g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
+                              : "off (CrossPlay = false: sessions with our own game only)",
+             g_cfg.cross_play_key_off ? " (the INI's CrossPlay = false, from a 2.9.0 test build, is no longer read: "
+                                        "cross-play is always on)"
+                                      : "");
     g_menu_cfg = cfg;
     settingsmenu_add_page(L"Co-op", kMenuRows, _countof(kMenuRows));
     static const char* const kOverhead[] = {"name only", "name and ping", "name and soul level", "name and deaths",
@@ -850,6 +875,7 @@ void coop_install(const CoopConfig& config) {
                                        "25 to 200 ms (DynamicSmoothing)"
                                      : "");
     g_installed = true;
+    coop::steam::activate();  // the game's Steam calls through the co-op from here (passed straight on until now)
     if (g_cfg.check_updates) {
         coop::updates::start(g_cfg.test_version);
     } else {
@@ -858,6 +884,7 @@ void coop_install(const CoopConfig& config) {
     LOG_INFO("[coop] Ready. Co-op items %s. %sKeys: Ctrl+F1 host, Ctrl+F2 join, Ctrl+F3 leave, Ctrl+F4 invade%s.",
              g_items ? "given at every bonfire rest" : "UNAVAILABLE", texts ? "" : "(On-screen texts unavailable.) ",
              g_cfg.hotkeys ? "" : " (off)");
+    return {};
 }
 
 bool coop_enabled() { return g_enabled; }

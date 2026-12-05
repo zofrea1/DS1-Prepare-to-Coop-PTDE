@@ -141,6 +141,10 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
             c.test_protocol = std::atoi(val.c_str());
         } else if (key == "testversion") {
             std::strncpy(c.test_version, val.c_str(), sizeof(c.test_version) - 1);
+        } else if (key == "testrefusal") {  // Remastered only (config.h)
+            for (size_t i = 0; i < val.size() && i + 1 < sizeof(c.test_refusal); ++i) {
+                c.test_refusal[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(val[i])));
+            }
         }
     });
     return c;

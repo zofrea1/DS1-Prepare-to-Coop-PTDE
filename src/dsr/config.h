@@ -157,6 +157,10 @@ struct CoopConfig {
     // compares the latest release with TestVersion too, so an older one shows its notice.
     int test_protocol = 0;
     char test_version[16] = {};
+    // Remastered, hidden test key TestRefusal (diagnostics builds only, src/dsr/extension.cpp): the shell's refusals that
+    // cannot be brought about otherwise. "late": the co-op's install fails after its early hooks (coop_install, RC
+    // review platform #4); "entry": dearxan's callback counts as not at the game's entry point (platform suggestion 2).
+    char test_refusal[16] = {};
 };
 
 // Reads the keys from DSR-Coop-FPS-Unlock.ini next to the DLL, or DSR-FPS-Unlock.ini when there is none (any

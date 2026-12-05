@@ -19,6 +19,11 @@ constexpr int kChannel = 9;  // the game reads channels 0 and 1
 // (right after the game's SteamAPI_RunCallbacks). A non-empty `game_tag` limits the game's own lobbies
 // (sessions, signs, invasions, messages) to players with the same tag.
 bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag, bool game_net_log);
+// Remastered (RC review, platform #4): the co-op is installed (coop_install, the start-up thread). Until then the game's
+// Steam calls that install_early hooked pass straight to Steam: no tick, no interface hooked, nothing of ours started.
+// A co-op that does not finish installing never calls it, so they stay that way for the run. PTDE: no twin (no
+// Arxan shell and no refusal box there).
+void activate();
 // LinkUnmoddedGames: some of the game's own searches for the players it links with go out without our tag, so our game
 // links with unmodded PTDE games on Spacewar too (they could already link with us). `links` gives how many games the
 // game is linked with now (the untagged searches stop at 15 of the 20, keeping room for Prepare to Co-op players).

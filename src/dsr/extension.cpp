@@ -13,7 +13,8 @@
 //   dearxan's callback (the game's entry point): the login blocked in the game's code first, then the co-op's early
 //     hooks (coop_install_early), then the FPS Unlock's own DllMain work (`early`); then the FPS Unlock's start-up
 //     thread may patch (wait_patching).
-//   The start-up thread (start): the log lines kept until now, then the co-op's hooks (coop_install).
+//   The start-up thread (start): the log lines kept until now, then the co-op's hooks (coop_install). When those fail,
+//     the co-op is off from there as for any refusal, with the same box; the early hooks' Steam calls pass through.
 #include "extension.h"
 
 #include "config.h"
@@ -44,7 +45,7 @@ namespace {
 CoopConfig g_config;
 bool g_loaded = false;
 bool g_coop_mode = false;          // attach started dearxan (PrepareToCoop on and the cut-off's first part in)
-volatile bool g_coop_on = false;   // the co-op may run: Arxan neutered and the cut-off complete
+volatile bool g_coop_on = false;   // the co-op may run: Arxan neutered, the cut-off complete, then coop_install done
 std::string g_refusal;             // why the co-op is off although PrepareToCoop is on (for the message box)
 HANDLE g_patch_ok = nullptr;       // set once the FPS Unlock may patch (dearxan's callback has finished)
 void (*g_early)() = nullptr;
@@ -155,15 +156,23 @@ DWORD WINAPI refusal_box(void*) {
 void start(HMODULE dll) {
     load(dll);
     coop::startlog::flush();
+    CoopConfig run = g_config;
+    run.enabled = g_coop_on;
+    // The co-op's own install can still fail after its early hooks went in (the game's Steam imports, or the rules',
+    // world's or summons' hooks; RC review, platform #4): the shell is then off as for any other refusal, so the box,
+    // the launch step, the overlay, the title and the FPS Unlock's StartOffline are decided after it. The early Steam
+    // hooks pass the game's calls straight on (steam::activate is never called).
+    const std::string late = coop_install(run);
+    if (!late.empty()) {
+        g_coop_on = false;
+        refuse(late);
+    }
     if (g_config.enabled && !g_coop_on) {
         // The box on a thread of its own: the FPS Unlock's start-up goes on.
         if (HANDLE t = CreateThread(nullptr, 0, refusal_box, nullptr, 0, nullptr)) CloseHandle(t);
     }
     // D64: no login dialog at start-up (cutoff.h, 5).
     if (g_coop_on) coop::cutoff::install_launch_step();
-    CoopConfig run = g_config;
-    run.enabled = g_coop_on;
-    coop_install(run);
     if (FPSU_DIAGNOSTICS && g_coop_on) remote_set_extension(&remote_command);
     title_install(g_coop_on);
     wchar_t path[MAX_PATH];
@@ -183,7 +192,9 @@ void present(IDXGISwapChain* swap_chain) {
     if (g_coop_on) coop::overlay::present(swap_chain);
 }
 
-// The co-op hooks the game's Steam imports itself only while it is on (coop_install_early).
+// The co-op hooks the game's Steam imports itself only while it is on (coop_install_early). After a late install
+// failure its import hooks stay in the slots but pass every call straight to Steam (steam.h, activate), so it does not
+// handle them: false, as for any refusal.
 bool hooks_steam_imports() { return g_coop_on; }
 
 bool arxan_neutered() { return coop::arxan::neutered(); }

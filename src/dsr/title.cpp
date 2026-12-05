@@ -137,6 +137,9 @@ std::atomic<BinkFrameBuffers*> g_title_fb{nullptr};      // its frame buffers, a
 std::atomic<LONG> g_movie_painted{0};
 std::atomic<bool> g_movie_refused{false};                // something did not match: the movie is left alone
 std::atomic<bool> g_texture_hooked{false};
+// The co-op turned out off after title_install_early hooked (its install failed later; extension.cpp): from then on the
+// textures and the title movie are the game's own, as the log's "the game's own logo" says.
+std::atomic<bool> g_art_off{false};
 std::atomic<LONG> g_patched{0};
 volatile LONG g_title_entries = 0;
 
@@ -408,7 +411,8 @@ HRESULT create_band_atlas(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC* desc, c
 // ---------------------------------------------------------------- the hooks
 HRESULT STDMETHODCALLTYPE hk_create_texture(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC* desc,
                                             const D3D11_SUBRESOURCE_DATA* data, ID3D11Texture2D** out) {
-    if (!desc || !data || !out || desc->ArraySize != 1 || !is_bc3(desc->Format)) {
+    if (g_art_off.load(std::memory_order_relaxed) || !desc || !data || !out || desc->ArraySize != 1 ||
+        !is_bc3(desc->Format)) {
         return g_create_texture(dev, desc, data, out);
     }
     const TexturePatch* p = find_patch(*desc, data);
@@ -591,7 +595,7 @@ void __cdecl hk_bink_register(void* bink, BinkFrameBuffers* fb) {
 int32_t __cdecl hk_bink_wait(void* bink, int32_t us) {
     const int32_t done = g_bink_wait(bink, us);
 #ifdef PTC_TITLE_MOVIE
-    if (done && bink && bink == g_title_bink.load()) {
+    if (done && bink && bink == g_title_bink.load() && !g_art_off.load(std::memory_order_relaxed)) {
         const std::vector<uint8_t>& line = movie_line();
         if (line.empty()) {
             movie_refuse("the line's data does not add up");
@@ -656,7 +660,11 @@ void title_install_early() {
 
 bool title_install(bool coop) {
     if (!coop) {
-        LOG_INFO("Title: the game's own logo (Prepare to Co-op is off)");
+        // After a late install failure the early hooks are in: they pass everything through from here.
+        const bool early = g_device_hooked || g_movie_hooked;
+        g_art_off = true;
+        LOG_INFO("Title: the game's own logo (Prepare to Co-op is off)%s",
+                 early ? "; the texture and title movie hooks made at start-up leave the game's art as it is" : "");
         return true;
     }
 #ifdef PTC_TITLE_ART

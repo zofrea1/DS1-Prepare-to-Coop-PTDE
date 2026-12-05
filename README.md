@@ -502,7 +502,7 @@ Still open in 2.9.0:
 - **RivaTuner on Windows 11 26H2** (Prepare to Die Edition, a compatibility note): with `DXVK = false`, RivaTuner Statistics Server's Direct3D 9 overlay (also started by MSI Afterburner) makes the game crash at start-up, with or without mods. Keep `DXVK = true` (the default), or set RivaTuner's detection level for `DARKSOULS.exe` to None.
 - **A player's messages go from the others' games when that player loads another character**, where messages cross between Prepare to Co-op games (on Remastered, and a Remastered player's messages on Prepare to Die Edition): their game sends the list of the character now loaded, and the first character's messages are dropped. FromSoftware's servers kept them.
 - An enemy killed in the last moment of a fallen player's load can come back in that player's game.
-- Cross-play: in the Catacombs and the Artorias of the Abyss areas a few of the game's own enemy messages do not cross, and a few map events that Remastered changed run in each game by itself; larger mixed sessions have had less testing (see [Playing together](#playing-together)).
+- Cross-play: in the Catacombs and the Artorias of the Abyss areas a few of the game's own enemy messages do not cross, and a few map events that Remastered changed run in each game by itself; mixed sessions of more than four players have had less testing (see [Playing together](#playing-together)).
 
 ## Logs and bug reports
 

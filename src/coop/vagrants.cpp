@@ -54,7 +54,8 @@ namespace {
 // check for one that arrives while its map is loaded and none of its spots is taken (the check gives a taken spot's
 // vagrant back to the list as a new one: hence only then). VagrantPassOnAtQuit runs the hand-off before the game leaves its links: every vagrant's
 // countdown to 0 and every linked game's budget up, at Quit Game (or a network error's return to the title), and
-// for a close of the window (held back up to 3 s).
+// for a close of the window (held back up to 3 s). With Remastered games linked and no PTDE game, the tick hands none
+// on, and pass_to_remastered does its hand-off for them, before leaving too (D77).
 constexpr uint32_t kItemA = 0x012DE228;
 constexpr uint32_t kItemB = 0x012DE22C;
 constexpr uint32_t kHumanityB = 0x012DE230;
@@ -71,6 +72,9 @@ constexpr uint32_t kCheck = 0x00BD41A0;
 constexpr uint32_t kAdd = 0x00BD2CC0;          // stdcall(db, data[8], from_another_game): add to the list
 constexpr uint32_t kSendCall = 0x00BD4136;     // the hand-off: stdcall 0xBD29A0(linked game, data[8]), ret 8
 constexpr uint32_t kSend = 0x00BD29A0;
+constexpr uint32_t kBudgetEvery = 0x012DE234;  // float 120: a linked game's budget grows by one this often (s)
+constexpr uint32_t kBudgetMost = 0x012DE238;   // int 1: the most it holds
+constexpr uint32_t kHeapOf = 0x00562C30;       // cdecl(object) -> the heap it came from (its vt+0x34 frees it)
 constexpr uint32_t kHumanityItem = 0x4000015E; // goods 350: what the game's humanity vagrant carries
 constexpr uint32_t kTestItem = 0x40000172;     // goods 370, the Prism Stone
 constexpr uint32_t kRestTable = 0x012DE248;   // levels 1..4: ban, grace (floats, seconds)
@@ -170,19 +174,115 @@ void push_frame(uint32_t d) {
     each(d, 0x24, [&](uint32_t item) { put32(item + 0x24, zero); });
 }
 
+// ---------------------------------------------------------------- D77 with no PTDE game linked
+// The network tick hands a vagrant only to a game on its node list (+0x10), so with Remastered games alone linked it
+// handed none: each stayed here until this game closed, and ended with it (Grok review, 2026-12-04). Then this hand-off
+// does what the tick does for a linked game (0xBD4053..0xBD417D), for the Remastered targets: the list's first once
+// its stay has run out (+0x24 at 0), its 32 bytes with the wander count one higher (0xBD40D9: at most 999, bits 30 and
+// 31 cleared as the tick does), to session::take_vagrant, then the game's own delete of its copy. The budget is the
+// tick's for a linked game, summed over the Remastered targets: a new one may take one at once (0xFA0A6E), and each
+// gains one every 120 s (0xFA09E0: 0x12DE234) up to 1 (0x12DE238). A hand-off before leaving (g_pass) spends none, as
+// push_frame raises a linked game's budget. With a PTDE game linked the tick runs as ever (hk_send shares them out).
+double g_remastered_budget = 0;
+int g_remastered_seen = 0;   // the Remastered targets on the last frame
+double g_remastered_at = 0;  // when the budget was last raised
+int g_remastered_lines = 0;
+
+// The game's delete of the list's first vagrant after its hand-off (0xBD413B..0xBD417D): the item destroyed (its
+// vtable's first, flags 0) and given back to the heap it came from (0x562C30, that heap's +0x34), its node taken out
+// and given back to the list's allocator ([db+0x18], +0x34), the count (+0x28) one less.
+bool drop_first(uint32_t d, uint32_t item) {
+    __try {
+        const uint32_t heap = reinterpret_cast<uint32_t(__cdecl*)(uint32_t)>(kHeapOf)(item);
+        const uint32_t vt = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(item));
+        reinterpret_cast<void(__thiscall*)(uint32_t, int32_t)>(*reinterpret_cast<const uint32_t*>(vt))(item, 0);
+        const uint32_t heap_vt = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(heap));
+        reinterpret_cast<void(__thiscall*)(uint32_t, uint32_t)>(*reinterpret_cast<const uint32_t*>(heap_vt + 0x34))(
+            heap, item);
+        const uint32_t sentinel = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d + 0x24));
+        const uint32_t node = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(sentinel));
+        if (node == sentinel) return true;
+        const uint32_t prev = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(node + 4));
+        const uint32_t next = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(node));
+        *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(prev)) = next;
+        *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(next + 4)) = prev;
+        const uint32_t alloc = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d + 0x18));
+        const uint32_t alloc_vt = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(alloc));
+        reinterpret_cast<void(__thiscall*)(uint32_t, uint32_t)>(*reinterpret_cast<const uint32_t*>(alloc_vt + 0x34))(
+            alloc, node);
+        --*reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(d + 0x28));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Every frame on the game thread.
+void pass_to_remastered() {
+    const int remastered = session::remastered_targets();
+    const double t = now();
+    if (remastered <= 0) {
+        g_remastered_budget = 0;
+        g_remastered_seen = 0;
+        return;
+    }
+    uint32_t every_bits = 0, most_each = 1;
+    float every = 120.0f;
+    if (read32(kBudgetEvery, &every_bits)) std::memcpy(&every, &every_bits, sizeof(every));
+    read32(kBudgetMost, &most_each);
+    if (!(every > 0.0f) || every > 3600.0f) every = 120.0f;
+    if (most_each < 1 || most_each > 100) most_each = 1;
+    const double most = static_cast<double>(remastered) * most_each;
+    if (remastered > g_remastered_seen) g_remastered_budget += remastered - g_remastered_seen;  // a new one: one at once
+    if (g_remastered_seen > 0) g_remastered_budget += remastered * (t - g_remastered_at) / every;
+    g_remastered_budget = (std::min)(g_remastered_budget, most);
+    g_remastered_seen = remastered;
+    g_remastered_at = t;
+    const uint32_t d = db();
+    if (!d || targets() > 0 || held() <= 0 || (!g_pass.on && g_remastered_budget < 1.0)) return;
+    uint32_t sentinel = 0, node = 0, item = 0, wait_bits = 0;
+    if (!read32(d + 0x24, &sentinel) || !sentinel || !read32(sentinel, &node) || !node || node == sentinel ||
+        !read32(node + 8, &item) || !item || !read32(item + 0x24, &wait_bits)) {
+        return;
+    }
+    float wait = 0;
+    std::memcpy(&wait, &wait_bits, sizeof(wait));
+    if (wait > 0.0f) return;  // its stay here has not run out
+    uint32_t data[8] = {};
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (!read32(item + 4 + 4 * i, &data[i])) return;
+    }
+    const uint32_t bits = data[7];
+    const uint32_t count = (std::min)(((bits >> 20) & 0x3FF) + 1, 999u);
+    data[7] = (count & 0x3FF) << 20 | (bits & 0xFFFFF);
+    if (!session::take_vagrant(reinterpret_cast<uint32_t>(data), 0)) return;  // the queue is full: next frame
+    if (!drop_first(d, item)) {
+        LOG_ERROR("[net] Vagrants: one went to a Remastered game, but the game's delete of our copy failed (item %08X); "
+                  "it may be passed on twice", item);
+    }
+    InterlockedIncrement(&g_sent);
+    if (!g_pass.on) g_remastered_budget -= 1.0;
+    if (g_s.log && g_remastered_lines < 200) {
+        ++g_remastered_lines;
+        LOG_INFO("[net] Vagrants: one handed to the Remastered games, no PTDE game being linked to take it (lost in map "
+                 "index %u, through %u game(s) with this one; %d left here)",
+                 (data[4] >> 20) & 0xFF, count, held());
+    }
+}
+
 // Starts a hand-off of what we hold; false when there is nothing to pass on or nobody to take it.
 bool begin(const char* why) {
     if (g_pass.on) return true;
     const uint32_t d = db();
-    const int count = held(), linked = targets();
+    const int count = held(), linked = targets(), remastered = session::remastered_targets();
     if (!d || count <= 0) return false;
-    if (linked <= 0) {
+    if (linked <= 0 && remastered <= 0) {
         LOG_INFO("[net] Vagrants: %d held before %s, and no linked game to pass them to: they end here", count, why);
         return false;
     }
     g_pass = Pass{true, now(), 0, count, g_sent, why};
-    LOG_INFO("[net] Vagrants: passing the %d this game holds to its %d linked game(s) before %s (VagrantPassOnAtQuit)",
-             count, linked, why);
+    LOG_INFO("[net] Vagrants: passing the %d this game holds to its %d linked game(s) and %d Remastered game(s) before "
+             "%s (VagrantPassOnAtQuit)", count, linked, remastered, why);
     push_frame(d);
     return true;
 }
@@ -200,7 +300,7 @@ void pass_step() {
     const uint32_t d = db();
     const int left = d ? held() : -1;
     const double t = now();
-    if (left > 0 && targets() > 0 && t - g_pass.start < kPassWait) {
+    if (left > 0 && (targets() > 0 || session::remastered_targets() > 0) && t - g_pass.start < kPassWait) {
         push_frame(d);
         return;
     }
@@ -1101,6 +1201,7 @@ void tick() {
         if (now_asked && !asked) begin(quit ? "Quit Game" : "the return to the title");
         asked = now_asked;
     }
+    pass_to_remastered();
     pass_step();
 }
 

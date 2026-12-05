@@ -7792,7 +7792,8 @@ void sync_ptde_fellows() {
 //    toll) is detoured; each id goes to every Remastered target, hops 2.
 //  * Our game's vagrants: the network tick hands its first to one linked game (vagrants.cpp hk_send); with Remastered
 //    targets, one in as many as they are among all of them goes to one of those instead (take_vagrant), so it is
-//    still handed off, never copied.
+//    still handed off, never copied. With no PTDE game linked the tick hands none, and vagrants.cpp does its hand-off
+//    for the Remastered targets (pass_to_remastered), at a quit too.
 //  * Arrivals from a Remastered game, once each (origin, seq): an event goes into the event database's list as one
 //    from a linked game (stdcall 0xFA0E60(db, id), as its packet handler 0xFA10A0 does; then the bells, as netlog's
 //    hook does for the game's own arrivals), a vagrant into the vagrant list (vagrants::received). An event is passed
@@ -12446,6 +12447,13 @@ bool take_vagrant(uint32_t data, int linked) {
     if (room) g_vagrants_out.push_back(std::move(v));
     ReleaseSRWLockExclusive(&g_extra_lock);
     return room;
+}
+
+int remastered_targets() {
+    AcquireSRWLockShared(&g_link_lock);
+    const size_t n = g_extra_targets.size();
+    ReleaseSRWLockShared(&g_link_lock);
+    return static_cast<int>(n);
 }
 
 void test_deed(int deed, int units, bool forest) {

@@ -130,8 +130,11 @@ bool alone_in_open_world();
 void gravelord_invitation();
 // D77: a vagrant the game's network tick hands to a linked game (vagrants.cpp; `data` its 32 bytes, `linked` the
 // games the game could pass it to): true when it goes to a Remastered game instead (one in as many as they are among
-// all; never without Remastered games), and the game's own send is skipped.
+// all; never without Remastered games), and the game's own send is skipped. With `linked` 0 (vagrants.cpp's own
+// hand-off while no PTDE game is linked) it goes to them whenever there are any; false only when the queue is full.
 bool take_vagrant(uint32_t data, int linked);
+// D77: how many Remastered games our online extras go to now (any thread).
+int remastered_targets();
 // Whether `id` is a Remastered Prepare to Co-op game: a player of our session's, a game linked with ours for the online
 // extras, or one their search found, now or in the last 15 minutes (netlog.cpp names the game's links; any thread).
 bool remastered_ptc(uint64_t id);

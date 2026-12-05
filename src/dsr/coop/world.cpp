@@ -1034,8 +1034,14 @@ void pos_drain_tick() {
         g_pos_drain_armed = false;
         g_pos_drain_loading = false;
         g_pos_load_end = t;
-    } else if (t - g_pos_drain_armed_at > 30.0) {
+    } else if (!g_pos_drain_loading && t - g_pos_drain_armed_at > 30.0) {
         g_pos_drain_armed = false;  // no load came
+    } else if (g_pos_drain_loading && t - g_pos_drain_armed_at > 120.0) {
+        // The load ended with no character of ours (back at the title): nothing is left to drop. Without this the
+        // drop went on in the next run's net updates, with no load end to count a member's character back from.
+        g_pos_drain_armed = false;
+        g_pos_drain_loading = false;
+        g_pos_draining = false;
     }
 }
 

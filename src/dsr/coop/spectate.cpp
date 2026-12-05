@@ -409,6 +409,44 @@ uintptr_t hk_cam_chr(uintptr_t wcm) {
     return chr ? chr : reinterpret_cast<ChrPickFn>(va(kCameraChr))(wcm);
 }
 
+// Lock-on while we follow a teammate (PTDE kLockOriginSite, where the reasons are). LockTgtMan's update (0x40B0F0)
+// takes the character it looks for targets around from GetCameraChr (kLockOriginCall: the debug "player" or else the
+// local player; R15 for the search, [rbp-0x80] for the result). While our death waits and the camera follows a
+// teammate, the search starts from them; every path to what the update writes on that character passes
+// kLockResultSite, where [rbp-0x80] gets the game's own choice back (its lock flag 0x3222A0 / 0x322230 and the target
+// point +0x1B0 stay on our character, as before).
+constexpr uintptr_t kLockOriginCall = 0x40B309;  // PTDE 0x00DBAE35: call GetCameraChr (rcx WorldChrMan)
+constexpr uintptr_t kLockResultSite = 0x40BC26;  // PTDE 0x00DBC846: cmp byte ptr [r14+0x1430],0 (PTDE [ebx+0x1020])
+uintptr_t g_lock_own = 0;   // the game's own choice this frame (the debug "player", else our character)
+uintptr_t g_lock_from = 0;  // the teammate the search starts from instead, 0 none
+bool g_lock_patched = false;
+
+uintptr_t hk_lock_origin(uintptr_t wcm) {
+    const uintptr_t own = reinterpret_cast<ChrPickFn>(va(kCameraChr))(wcm);
+    uintptr_t dbg = 0, v = 0, from = 0, ctrl = 0, phys = 0;
+    const bool debug = read_ptr(va(kDebugChrVar), &dbg) && dbg && read_ptr(dbg + 0xF0, &v) && v;
+    const uintptr_t want = g_hold ? g_target : 0;
+    if (!debug && own && want && want != own && player_character(want) && read_ptr(want + 0x68, &ctrl) && ctrl &&
+        read_ptr(ctrl + 0x28, &phys) && phys) {  // PTDE [chr+0x28]+0x1C
+        from = want;
+    }
+    g_lock_own = own;
+    if (from != g_lock_from) {
+        if (from) {
+            LOG_INFO("[coop] Spectating: lock-on looks for targets around the followed teammate %llX",
+                     static_cast<unsigned long long>(from));
+        } else {
+            LOG_INFO("[coop] Spectating: lock-on looks for targets around our own character again");
+        }
+        g_lock_from = from;
+    }
+    return from ? from : own;
+}
+
+void hk_lock_result(Regs& r) {
+    if (g_lock_from) write(r.rbp - 0x80, &g_lock_own, sizeof(g_lock_own));
+}
+
 // Diagnostics (2026-11-18, invader depth of field): which floor gives the frame's draw parameters, logged when it
 // changes. 0xEAF340 reads the floor's MSB part (HitIns+8: the map at +8, the part's index at +0xC, the area at +0xE)
 // and its ids at part+0x58 +7..+0xB (lens flare, shadow, depth of field, tone map, tone correction), each made
@@ -1508,6 +1546,15 @@ bool install() {
              mid_hook(kCamDeadSite, dead_k, sizeof(dead_k), &hk_cam_dead) &&
              redirect_call(kCamChrSite, kCameraChr, reinterpret_cast<const void*>(&hk_cam_chr));
     if (!g_view) LOG_ERROR("[coop] Spectating: the camera code did not match this build (the camera stays on us)");
+    // Lock-on from the teammate the camera follows (the result hook first: alone it changes nothing).
+    static const uint8_t lock_result_k[8] = {0x41, 0x80, 0xBE, 0x30, 0x14, 0x00, 0x00, 0x00};
+    g_lock_patched = g_view && bytes_match(kLockResultSite, lock_result_k, sizeof(lock_result_k)) &&
+                     mid_hook(kLockResultSite, lock_result_k, sizeof(lock_result_k), &hk_lock_result) &&
+                     redirect_call(kLockOriginCall, kCameraChr, reinterpret_cast<const void*>(&hk_lock_origin));
+    if (g_view && !g_lock_patched) {
+        LOG_ERROR("[coop] Spectating: the lock-on code did not match this build (lock-on keeps looking around our own "
+                  "character)");
+    }
     g_cam_target_patched =
         g_view && redirect_call(kCamTargetSite, kGetPosition, reinterpret_cast<const void*>(&hk_cam_target)) &&
         redirect_call(kCamFrameCall, kChrTransform, reinterpret_cast<const void*>(&hk_cam_frame));

@@ -434,6 +434,77 @@ __declspec(naked) void hk_cam_chr() {
     }
 }
 
+// Lock-on while we follow a teammate. LockTgtMan's update (0xDBACD0, every frame) looks for targets around one
+// character, chosen as the camera's is (kLockOriginSite): the debug "player" or else the local player. That
+// character's position, height (+0x204), facing (ChrCtrl+0x68..+0x88) and team give the range, the cone and who is
+// hostile, and it is left out of its own candidates. The target found goes to LockTgtMan's entry and to the camera
+// (LockTgtMan+0x1024, 0x482B20), not to the character searched from, so a spectator's lock-on reached only the
+// enemies around their own body, wherever the camera was (2026-10-18, Taurus Demon: it worked once the host neared
+// the guest's corpse). While our death waits and the camera follows a teammate, the search starts from them, as their
+// own game's does. What the update then writes on that character (kLockResultSite, every path: its lock flag through
+// 0xE67B30 and the target point chr+0x130/+0x138) goes to the game's own choice, our character, as before.
+constexpr uint32_t kLockOriginSite = 0x00DBAE35;  // mov edx,[0x137D648]; mov eax,[edx+0xEC]; cmp eax,edi (edi = 0)
+constexpr uint32_t kLockResultSite = 0x00DBC846;  // cmp byte ptr [ebx+0x1020],0
+uint32_t g_lock_own = 0;   // the game's own choice this frame (the debug "player", else our character)
+uint32_t g_lock_from = 0;  // the teammate the search starts from instead, 0 none
+bool g_lock_patched = false;
+
+// The character the lock-on searches from, 0 for the game's own choice (the jnz after the patch then takes the local
+// player, as before).
+uint32_t __cdecl lock_origin() {
+    uint32_t dbg = 0, v = 0, wcm = 0, own = 0, from = 0;
+    if (read32(kDebugChrVar, &dbg) && dbg && read32(dbg + 0xEC, &v) && v) {
+        own = v;
+    } else {
+        if (read32(kWorldChrManVar, &wcm) && wcm) read32(wcm + 0x3C, &own);
+        uint32_t ctrl = 0, phys = 0;
+        const uint32_t want = g_hold ? g_target : 0;
+        if (own && want && want != own && player_character(want) && read32(want + 0x28, &ctrl) && ctrl &&
+            read32(ctrl + 0x1C, &phys) && phys) {
+            from = want;
+        }
+    }
+    g_lock_own = own;
+    if (from != g_lock_from) {
+        if (from) {
+            LOG_INFO("[coop] Spectating: lock-on looks for targets around the followed teammate %08X", from);
+        } else {
+            LOG_INFO("[coop] Spectating: lock-on looks for targets around our own character again");
+        }
+        g_lock_from = from;
+    }
+    return from ? from : v;
+}
+
+// kLockOriginSite (14 bytes): eax = the character, edx as the game's code left it, and the flags of its cmp eax,edi.
+__declspec(naked) void hk_lock_origin() {
+    __asm {
+        push ecx
+        call lock_origin
+        pop ecx
+        mov edx, 0x0137D648
+        mov edx, [edx]
+        test eax, eax
+        ret
+    }
+}
+
+// kLockResultSite (7 bytes): the result goes to the game's own choice; then the compare the patch took (ret keeps
+// its flags).
+__declspec(naked) void hk_lock_result() {
+    __asm {
+        cmp g_lock_from, 0
+        je lock_keep
+        push eax
+        mov eax, g_lock_own
+        mov dword ptr [esp + 0x38], eax  // the game's [esp+0x30], past our return address and eax
+        pop eax
+    lock_keep:
+        cmp byte ptr [ebx + 0x1020], 0
+        ret
+    }
+}
+
 // The flags of the cmp before the patch reach the setne, which runs first. edi = the character followed.
 __declspec(naked) void hk_cam_dead() {
     __asm {
@@ -1517,6 +1588,19 @@ bool install() {
              patch_call(kCamDeadSite, dead_k, sizeof(dead_k), reinterpret_cast<void*>(&hk_cam_dead)) &&
              patch_call(kCamChrSite, chr_k, sizeof(chr_k), reinterpret_cast<void*>(&hk_cam_chr));
     if (!g_view) LOG_ERROR("[coop] Spectating: the camera code did not match this build (the camera stays on us)");
+    // Lock-on from the teammate the camera follows (both patches, or neither).
+    static const uint8_t lock_k[14] = {0x8B, 0x15, 0x48, 0xD6, 0x37, 0x01, 0x8B, 0x82,
+                                       0xEC, 0x00, 0x00, 0x00, 0x3B, 0xC7};
+    static const uint8_t lock_result_k[7] = {0x80, 0xBB, 0x20, 0x10, 0x00, 0x00, 0x00};
+    g_lock_patched = g_view && bytes_match(kLockOriginSite, lock_k, sizeof(lock_k)) &&
+                     bytes_match(kLockResultSite, lock_result_k, sizeof(lock_result_k)) &&
+                     patch_call(kLockResultSite, lock_result_k, sizeof(lock_result_k),
+                                reinterpret_cast<void*>(&hk_lock_result)) &&
+                     patch_call(kLockOriginSite, lock_k, sizeof(lock_k), reinterpret_cast<void*>(&hk_lock_origin));
+    if (g_view && !g_lock_patched) {
+        LOG_ERROR("[coop] Spectating: the lock-on code did not match this build (lock-on keeps looking around our own "
+                  "character)");
+    }
     static const uint8_t target_k[16] = {0xF3, 0x0F, 0x7E, 0x40, 0x10, 0x66, 0x0F, 0xD6,
                                          0x44, 0x24, 0x20, 0xF3, 0x0F, 0x7E, 0x40, 0x18};
     static const uint8_t frame_k[5] = {0xE8, 0x52, 0xDB, 0xF6, 0xFF};  // call 0xE72830

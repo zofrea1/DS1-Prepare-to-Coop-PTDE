@@ -5601,6 +5601,9 @@ constexpr uint32_t kFaFloorOnce = 0x34;
 // collision we stand on keeps loading as it does.
 constexpr uint32_t kFaStreamExtra = 0x44;
 constexpr int kFaStreamExtraSlots = 8;
+// Every floor has the bit from its creation (0xDD65D9), and the game's own read of the collisions for the streaming
+// (0xDD2460, from 0xDE7C30) skips a floor without it as well; for such a floor the view logs "their floor adds
+// nothing to it".
 constexpr uint32_t kHitStreams = 0x78;  // byte: bit 2, the floor adds its groups to the streaming mask (0xDE2AE3)
 void view_loaded_clear() {
     g_view_loaded = 0;
@@ -6255,6 +6258,13 @@ bool ai_off_here(uint32_t chr) {
 // (0xE6D250 says nothing at all for an enemy that game does not update), so none of them adds an enemy to the bidding;
 // they only order the games that already bid: a nearer standing player's game always wins, and the enemy is never left
 // with no game.
+// An enemy no game updates (its rate below -1: out of every player's reach) gets no bid from any game (0xE6D250 returns
+// 0 for it, 0xE40A20 adds none) and so belongs to no game: each shows it as moved by another game, and it stands where
+// it was until a player's game updates it again and takes it at the session host's next hand-out. That is the game's
+// own rule, and a solo game does the same in effect (its own enemy, not updated while out of its player's reach).
+// 2026-10-18: a boss stood still about 80 s after the guest fell beside it while the host walked back from far away;
+// the fallen guest's game, which updates the world around the teammate its camera follows (SpectateStreaming), does not
+// update it either. A boss the fall would leave in mid-air keeps its fight's game (kHeldBosses).
 // When the copies sleep in both games, both bid the same, and the enemy went back and forth between them at every
 // hand-out: the Asylum Demon on its perch and the Stray Demon below changed hands every 1 to 5 s for the whole session
 // (2026-11-02, two players in the Asylum). The game that moves it keeps it on a tie.
@@ -8954,6 +8964,11 @@ void track_bloodstain() {
     static bool dead = false;
     static game::Vec3 died_at{};
     static bool died_known = false;
+    // Death flag 4000 as last seen while we still lived (-1 unknown). OnEvent_4000 sets it on the first frame
+    // of every death and runs every frame while HP is 0, so a sample taken at the death finds it on even when the
+    // death goes ahead (2026-10-18: every death said it would not start). Only a flag already on while we lived
+    // keeps the death script from starting.
+    static int latch_alive = -1;
     uint32_t hp = 1;
     if (placed && read32(me + 0x2D4, &hp)) {
         if (static_cast<int>(hp) <= 0 && !dead) {
@@ -8961,10 +8976,15 @@ void track_bloodstain() {
             died_at = here;
             died_known = true;
             log_line("[coop] We died at (%.1f, %.1f, %.1f) map %08X%s", here.x, here.y, here.z, game::map_id(),
-                     game::flag(kDeathLatch) ? " (death flag 4000 was already on: this death will not start)" : "");
+                     latch_alive == 1 ? " (death flag 4000 was on while we still lived: this death will not start)"
+                                     : "");
+            latch_alive = -1;
         } else if (static_cast<int>(hp) > 0) {
             dead = false;
+            latch_alive = game::flag(kDeathLatch) ? 1 : 0;
         }
+    } else {
+        latch_alive = -1;
     }
     // The record.
     const uint32_t gdm = game::game_data_man();

@@ -857,6 +857,9 @@ constexpr double kGroupBackResend = 0.75;  // the host's lobby to a player of th
 constexpr double kGroupBeat = 5.0;
 constexpr double kGroupQuietFor = 90.0;
 constexpr const char* kGroupVersion = "1.6.0";
+// The first Prepare to Co-op that plays across the editions: a PTDE game of it or newer speaks kProtocolCrossPlay with
+// a Remastered host (kHello).
+constexpr const char* kCrossPlayVersion = "2.9.0";
 
 double now() { return GetTickCount64() / 1000.0; }
 
@@ -4465,6 +4468,9 @@ void join_world(uint64_t pick) {
         LOG_INFO("[coop] Entered %s's lobby", steam::persona(g_host).c_str());
         g_hello_tries = 0;
         g_last_busy = false;
+        // At once, also into a lobby made a moment ago whose data has not reached us (a group invasion's way back):
+        // our hello names our game and speaks protocol 10 to every host, and the host's Welcome names its game. PTDE's
+        // hello takes its protocol from the lobby's data, so its knock waits for it there (guest_knock, xc F4).
         guest_send_hello();
     });
 }
@@ -9476,17 +9482,6 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (size < kHelloV1Size || g_role != Role::Host || g_step != Step::Hosting) return;
             std::memcpy(&m, data, size < sizeof(m) ? size : sizeof(m));
             const PeerVersion them = hello_version(m, size >= sizeof(m));
-            // Every game let in here speaks protocol 10, so knows cross-play: a PTDE game of 2.8.0 or older (protocol
-            // 9) is refused here, with its own "Can't join: the host has Prepare to Co-op 2.9.0". So a Remastered
-            // host never holds both editions with an older game, and needs no kEditionMix (PTDE's host_answer does).
-            if (!same_version(them)) {
-                Welcome w{};
-                fill_header(&w, kWelcome);
-                w.status = kVersion;
-                send_to(from, w);
-                show_hello_mismatch(from, m, them);
-                return;
-            }
             // Protocol 10 (D3): the joiner's game. A PTDE player joins as a synthetic member of our game's session
             // (session-design 13.5, sync_synthetic); its build echoes our translation tables' version (D48), and one
             // that names other tables is refused.
@@ -9499,6 +9494,35 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 game = more2.game;
                 xplay = more2.xplay;
                 cross_off = more2.cross_off == 1;
+            }
+            // Every game let in here speaks protocol 10, so knows cross-play: a PTDE game of 2.8.0 or older (protocol
+            // 9) is refused here, with its own "Can't join: the host has Prepare to Co-op 2.9.0". So a Remastered
+            // host never holds both editions with an older game, and needs no kEditionMix (PTDE's host_answer does).
+            if (!same_version(them)) {
+                // A PTDE game of kCrossPlayVersion or newer speaks protocol 10 with us; protocol 9 from it means its
+                // knock went as on a PTDE host: its CrossPlay is off (kCrossPlayOff, its own line says so), or our
+                // lobby's data, which names our game, had not reached it yet. xc F4 (2026-12-05): a group invasion's
+                // way back entered our new lobby 0.19 s after its making, and both games said "please update" with
+                // 2.9.0 on both. Refused, but judged by the cross-play rules: no update notice here, and its game
+                // knocks again with protocol 10 once our lobby's data is in (PTDE guest_knock, guest_on_welcome).
+                const bool knows_cross = game != kGameRemastered && them.protocol == kProtocol &&
+                                         compare_versions(them.mod, kCrossPlayVersion) >= 0;
+                Welcome w{};
+                fill_header(&w, kWelcome);
+                w.status = knows_cross && cross_off ? kCrossPlayOff : kVersion;
+                send_to(from, w);
+                if (knows_cross) {
+                    char name[sizeof(m.name) + 1] = {};
+                    std::memcpy(name, m.name, sizeof(m.name));
+                    LOG_INFO("[coop] %s (%s) knocked from Dark Souls: Prepare to Die Edition with protocol %u as on a "
+                             "PTDE host (Prepare to Co-op %s speaks %u with us): %s; refused without an update notice",
+                             name, m.invade ? "invader" : "guest", them.protocol, version_text(them).c_str(),
+                             kProtocolCrossPlay,
+                             cross_off ? "its CrossPlay is off" : "our lobby's data had not reached its game yet");
+                    return;
+                }
+                show_hello_mismatch(from, m, them);
+                return;
             }
             if (game != kGameRemastered && (!g_cfg.cross_play || xplay != crossplay::kXplay)) {
                 // Our tables, our CrossPlay off: kCrossPlayOff (tell_cross_play_off); other tables: another version.

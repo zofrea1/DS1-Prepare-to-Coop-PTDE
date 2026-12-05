@@ -70,6 +70,7 @@
 #include "hook.h"
 #include "log.h"
 #include "steam.h"
+#include "../shared/floorareas.h"
 #include "../shared/pullitems.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -117,9 +118,17 @@ constexpr uint32_t kStatueReceive = 0x00BD7020;   // slot 1: kind 0 -> 0xBD6FD0
 constexpr size_t kStatuesKept = 0x40;             // the database's +0x2C: the most it keeps
 constexpr uint32_t kPacketVtable = 0x011D6FE0;    // FrpgNetDbPacket
 // The floor we stand on: PlayerIns +0x284, its collision's MSB id as SetFloor (0xE6E580) takes it (0xDD6720: type
-// data +0x38). Remastered's twin is +0x354; its +0x358, which Remastered's items take, is the same id with negative
-// ones looked up in tables PTDE does not have (pullitems.h).
+// data +0x38; -2 while a floor of flag +0x47 bit 0 holds it back). Remastered's twin is +0x354; its +0x358, which
+// Remastered's items take, is the floor's hit +0x1C: the same id, with one below 0 looked up in a table for the
+// collision's block (0x1403E56F0), which PTDE does not have. floor_area works that out as Remastered does, from the
+// floor's hit (PlayerIns +0x29C): its record (+8, made by 0xDD6F30) holds the map's MSB (+0), the collision's place
+// in the MSB's collision list (+4, a short: +0x180 the count, +0x188 the list, each part's type data at +0x5C) and
+// its block (+7, 0 m10_00 .. 16 m18_01: the byte Remastered's twin keeps at +0x1B), and the table is
+// floorareas.h's, keyed by PTDE's index.
 constexpr uint32_t kPlayerFloorArea = 0x284;
+constexpr uint32_t kPlayerFloorHit = 0x29C;
+constexpr uint32_t kHitMsb = 0x08, kHitIndex = 0x0C, kHitBlock = 0x0F;
+constexpr uint32_t kMsbCollisionCount = 0x180, kMsbCollisions = 0x188, kPartTypeData = 0x5C, kCollisionRegion = 0x38;
 
 struct Packet {
     uint32_t vtable;
@@ -230,11 +239,38 @@ bool put_message(uint32_t db, const uint8_t* data) {
     return receive(kMessageReceive, db, &p);
 }
 
-// The area of the floor we stand on (kPlayerFloorArea); 0 without a player.
+// The area of the floor we stand on as Remastered's +0x358 would hold it (kPlayerFloorHit, floorareas.h): the floor's
+// id, or Remastered's area for it when that is below 0 and its table has the floor; kPlayerFloorArea when the hit
+// cannot be read. 0 without a player. Up to 2026-12-05 it was kPlayerFloorArea itself, so a PTDE player's items from
+// a floor below 0 went with no area (-1, -2: all of Firelink Shrine, m10_02) or an id Remastered's players never
+// stand in (-11010911 at the Undead Burg's bonfire, xplay24a), and counted for their whole map there (1c13e13).
 uint32_t floor_area() {
     const uint32_t p = game::player();
-    uint32_t a = 0;
-    return p && read32(p + kPlayerFloorArea, &a) ? a : 0;
+    if (!p) return 0;
+    uint32_t hit = 0, msb = 0, count = 0, list = 0, part = 0, type = 0, id = 0, raw = 0;
+    uint8_t lo = 0, hi = 0, block = 0;
+    if (read32(p + kPlayerFloorHit, &hit) && hit && read32(hit + kHitMsb, &msb) && msb && read8(hit + kHitIndex, &lo) &&
+        read8(hit + kHitIndex + 1, &hi) && read8(hit + kHitBlock, &block) && read32(msb + kMsbCollisionCount, &count)) {
+        const int16_t index = static_cast<int16_t>(lo | hi << 8);
+        if (index >= 0 && static_cast<uint32_t>(index) < count && read32(msb + kMsbCollisions, &list) && list &&
+            read32(list + 4u * static_cast<uint32_t>(index), &part) && part && read32(part + kPartTypeData, &type) &&
+            type && read32(type + kCollisionRegion, &id)) {
+            const uint32_t area = floorareas::remastered_area(static_cast<int8_t>(block), index, static_cast<int32_t>(id));
+            static int lines = 0;
+            static uint32_t told_hit = 0;
+            if (area != id && hit != told_hit && lines < 24) {
+                ++lines;
+                told_hit = hit;
+                const uint32_t m = floorareas::kBlocks[static_cast<int8_t>(block)].map;
+                LOG_INFO("[net] The floor we stand on (block %d, m%02u_%02u, collision %d, id %d) has area %u on "
+                         "Remastered (its table for floors below 0): our messages, bloodstains, ghosts and curse statues "
+                         "made here go with it", static_cast<int8_t>(block), m >> 24, (m >> 16) & 0xFF, index,
+                         static_cast<int32_t>(id), area);
+            }
+            return area;
+        }
+    }
+    return read32(p + kPlayerFloorArea, &raw) ? raw : 0;
 }
 
 // The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's

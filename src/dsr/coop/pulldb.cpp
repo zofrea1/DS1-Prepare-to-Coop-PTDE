@@ -351,7 +351,10 @@ uint32_t floor_area() {
 // that area (xplay24a: a PTDE game's ghosts and bloodstains in m10_01 came with -11010911, no area of m10_01's seven).
 // Ghosts and curse statues went through this from 89c8160; messages and bloodstains from 2026-12-05: up to then a
 // negative PTDE area was an area of its own for them, ranked after ours with a cap of its own (an area's ten messages,
-// eight bloodstains a round), and one negative id in two maps shared one message cap (Grok review, 2026-12-04).
+// eight bloodstains a round), and one negative id in two maps shared one message cap (Grok review, 2026-12-04). From
+// 2026-12-05 a PTDE sender works our area out itself (floorareas.h: our tables, by its collision's index), so what
+// still comes below 0 is a floor our tables leave below 0 too (m10_01's other -11010911 floors: then it is ours when
+// we stand on one, as the server's area would be), or an item of an older PTDE build.
 uint32_t shown_area(uint32_t area, uint32_t map, uint32_t here_area, uint32_t here_map) {
     return static_cast<int32_t>(area) < 0 && (area != here_area || map != here_map) ? 0 : area;
 }

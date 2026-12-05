@@ -69,7 +69,7 @@ double now() { return GetTickCount64() / 1000.0; }
 constexpr uint32_t kHurtMagic = 0x54525548;  // 'HURT'
 constexpr uintptr_t kEnemyVtable = 0x1322E68;  // PTDE 0x0118979C
 constexpr uintptr_t kSetHp = 0x322910;         // PTDE 0x00E688E0: (rcx chr, edx hp)
-constexpr double kHurtWindow = 20.0;         // after our reload, the health goes back within this time or not at all
+constexpr double kHurtReport = 20.0;         // after our reload: the enemies still to put back are logged (and wait on)
 struct Hurt {
     int32_t hp = 0;
     int32_t max_hp = 0;
@@ -78,11 +78,17 @@ using HurtList = std::map<uint32_t, Hurt>;   // net handle -> health
 HurtList g_host_hurt;                         // a guest: the host's hurt enemies during our death
 std::map<uint64_t, HurtList> g_mates_hurt;   // the host: each guest's
 HurtList g_hurt_apply;                        // what our reload is to put back
-double g_hurt_until = 0;                      // 0: nothing to put back
+HurtList g_hurt_left;                         // an earlier reload's, still waiting when the next kept load began
+double g_hurt_until = 0;                      // 0: nothing to put back; else when the ones left are logged
 bool g_hurt_armed = false;                    // our respawn warp went with the world kept; lists still come in
 bool g_hurt_loaded = false;                   // ... and our load has begun since (the old world is gone)
+bool g_hurt_in_world = false;                 // ... and we have stood in the reloaded world since
+bool g_hurt_reported = false;                 // the ones left after kHurtReport were logged
 bool g_hurt_own = false;                      // the reload is in our own world (we host)
-int g_hurt_applied = 0;
+double g_hurt_loaded_at = 0;                  // when our reload ended
+int g_hurt_applied = 0;                       // put back
+int g_hurt_low = 0;                           // found already at or below their share here (the host's report, say)
+int g_hurt_dead = 0;                          // found dead here
 
 bool parse_hurt(const uint8_t* d, size_t size, HurtList* out) {
     out->clear();
@@ -138,54 +144,142 @@ void collect_hurt(bool own) {
     } else {
         g_hurt_apply = g_host_hurt;
     }
+    merge_hurt(&g_hurt_apply, g_hurt_left);
 }
 
-// After our reload: each enemy on the list goes down to its share of health in the other games, once the co-op
-// scaling of its health is in place here. Health only ever goes down here.
+// The put-back is over (`why` null: every enemy on the list was found here): its line, and nothing left to do.
+void hurt_end(const char* why) {
+    const unsigned left = static_cast<unsigned>(g_hurt_apply.size());
+    if (left || g_hurt_applied || g_hurt_low || g_hurt_dead) {
+        LOG_INFO("[coop] Our reload put back the health of %d hurt enemies (%u not found here%s%s; %d already at or "
+                 "below their share here, %d dead here)", g_hurt_applied, left, why ? ": " : "", why ? why : "",
+                 g_hurt_low, g_hurt_dead);
+    }
+    g_hurt_apply.clear();
+    g_hurt_left.clear();
+    g_hurt_until = 0;
+    g_hurt_armed = false;
+    g_hurt_in_world = false;
+    g_hurt_reported = false;
+    g_hurt_applied = g_hurt_low = g_hurt_dead = 0;
+}
+
+// A new put-back begins (a death's reload or the Death Knell's load): it waits for that load. The world is kept
+// through it, so the enemies an earlier put-back still waits for go on waiting in this one (g_hurt_left, merged into
+// its list).
+void hurt_begin(bool own_world) {
+    g_hurt_left.clear();
+    if (g_hurt_until != 0 && !g_hurt_apply.empty()) {
+        g_hurt_left = g_hurt_apply;
+        LOG_INFO("[coop] %u hurt enemies our last reload had still to put back wait on through this load (the world is "
+                 "kept)", static_cast<unsigned>(g_hurt_left.size()));
+    }
+    g_hurt_apply.clear();
+    g_hurt_own = own_world;
+    g_hurt_armed = true;
+    g_hurt_loaded = false;
+    g_hurt_in_world = false;
+    g_hurt_reported = false;
+    g_hurt_applied = g_hurt_low = g_hurt_dead = 0;
+    g_hurt_until = now() + kHurtReport;
+}
+
+// After our reload: each enemy on the list goes down to its share of health in the other games, once our game has its
+// character and the co-op scaling of its health is in place here. Health only ever goes down here. Each one waits
+// for that as long as the world is kept, as its wounds last in the other games: until a rest (note_rest), our next
+// load that starts the world over, or the enemy's death here. Up to 2026-12-04 the list was given up 20 s after our
+// reload, an old limit of 1.3.0's (no rule of the game's): an enemy not ready here by then stood whole in our game
+// while it was hurt in the others' (xplay24a 1.4: a skeleton 60 m from Remastered's Vamos bonfire, where the guest
+// respawned, "1 not found here"). And a list whose enemies were all found at or below their share here, or dead,
+// ended with no line at all (xplay24a 1.9 and 2.4).
 void hurt_tick() {
     if (g_hurt_until == 0) return;
     if (game::loading() || !game::player()) {
+        if (g_hurt_in_world) {
+            // A load after our reload that no death or Death Knell kept the world for (arm and keep_for_load begin
+            // anew before theirs): a warp, the way home, a lost fight's reload. It starts the world over in our game,
+            // the world's dead standing again here too.
+            hurt_end("our next load starts the world over");
+            return;
+        }
         g_hurt_loaded = true;
-        g_hurt_until = now() + kHurtWindow;
+        g_hurt_until = now() + kHurtReport;
         return;
     }
     if (!g_hurt_loaded) {
-        g_hurt_until = now() + kHurtWindow;  // still in the old world, at the respawn warp
+        g_hurt_until = now() + kHurtReport;  // still in the old world, at the respawn warp
         return;
     }
+    if (!g_hurt_in_world) {
+        g_hurt_in_world = true;
+        g_hurt_loaded_at = now();
+    }
     g_hurt_armed = false;
-    if (now() > g_hurt_until || g_hurt_apply.empty()) {
-        if (!g_hurt_apply.empty() || g_hurt_applied) {
-            LOG_INFO("[coop] Our reload put back the health of %d hurt enemies (%u not found here)", g_hurt_applied,
-                     static_cast<unsigned>(g_hurt_apply.size()));
-        }
-        g_hurt_apply.clear();
-        g_hurt_until = 0;
-        g_hurt_applied = 0;
+    if (g_hurt_apply.empty()) {
+        hurt_end(nullptr);
         return;
     }
     static double last = 0;
     if (now() - last < 0.25) return;
     last = now();
+    // Once, after kHurtReport: the ones still waiting, and why (their wait goes on).
+    const bool report = !g_hurt_reported && now() > g_hurt_until;
+    static int late_lines = 0;
     for (auto it = g_hurt_apply.begin(); it != g_hurt_apply.end();) {
         const uintptr_t chr = chr_by_net(it->first);
         uintptr_t vt = 0;
         uint32_t hp = 0, max_hp = 0;
-        if (!chr || !read_ptr(chr, &vt) || vt != va(kEnemyVtable) || !read32(chr + 0x3E8, &hp) ||
-            !read32(chr + 0x3EC, &max_hp) || static_cast<int>(max_hp) <= 0 || !world::scale_ready(chr)) {
+        const char* wait = nullptr;
+        if (!chr) {
+            wait = "no character of ours has that handle (its map block is not loaded here)";
+        } else if (!read_ptr(chr, &vt) || vt != va(kEnemyVtable)) {
+            wait = "the character of that handle is not an enemy here";
+        } else if (!read32(chr + 0x3E8, &hp) || !read32(chr + 0x3EC, &max_hp) || static_cast<int>(max_hp) <= 0) {
+            wait = "its health does not read";
+        } else if (static_cast<int>(hp) <= 0) {
+            ++g_hurt_dead;  // its death ends its wounds
+            it = g_hurt_apply.erase(it);
+            continue;
+        } else if (!world::scale_ready(chr)) {
+            wait = "the co-op scaling of its health is not in place here yet";
+        }
+        if (wait) {
+            if (report) {
+                char here[48] = "";
+                if (max_hp) {
+                    std::snprintf(here, sizeof(here), " (HP %d/%d here)", static_cast<int>(hp),
+                                  static_cast<int>(max_hp));
+                }
+                LOG_INFO("[coop] Hurt enemy (net handle %u: map index %u, place %u) still to put back %.0f s after our "
+                         "reload: %s%s; its share %d/%d", it->first, (it->first >> 11) & 0x1F, it->first & 0x7FF,
+                         now() - g_hurt_loaded_at, wait, here, it->second.hp, it->second.max_hp);
+            }
             ++it;
             continue;
         }
-        if (static_cast<int>(hp) > 0) {
-            const double share = static_cast<double>(it->second.hp) / it->second.max_hp;
-            const int want = std::max(1, static_cast<int>(share * static_cast<int>(max_hp) + 0.5));
-            if (want < static_cast<int>(hp)) {
-                set_hp(chr, want);
-                ++g_hurt_applied;
+        const double share = static_cast<double>(it->second.hp) / it->second.max_hp;
+        const int want = std::max(1, static_cast<int>(share * static_cast<int>(max_hp) + 0.5));
+        if (want < static_cast<int>(hp)) {
+            set_hp(chr, want);
+            ++g_hurt_applied;
+            if (g_hurt_reported && ++late_lines <= 40) {
+                LOG_INFO("[coop] Hurt enemy (net handle %u) put back %.0f s after our reload: HP %d -> %d of %d",
+                         it->first, now() - g_hurt_loaded_at, static_cast<int>(hp), want, static_cast<int>(max_hp));
             }
+        } else {
+            ++g_hurt_low;
         }
         it = g_hurt_apply.erase(it);
     }
+    if (report) {
+        g_hurt_reported = true;
+        if (!g_hurt_apply.empty()) {
+            LOG_INFO("[coop] Our reload put back the health of %d hurt enemies so far; %u wait until our game has them "
+                     "ready (until a rest or a load that starts the world over)", g_hurt_applied,
+                     static_cast<unsigned>(g_hurt_apply.size()));
+        }
+    }
+    if (g_hurt_apply.empty()) hurt_end(nullptr);
 }
 
 bool parse(const uint8_t* d, size_t size, List* out) {
@@ -415,9 +509,7 @@ void note_rest() {
     g_mates.clear();
     g_host_hurt.clear();
     g_mates_hurt.clear();
-    g_hurt_apply.clear();
-    g_hurt_until = 0;
-    g_hurt_armed = false;
+    hurt_end("a rest starts the world over");
     if (g_dead) g_rested = true;
     if (!g_armed) return;
     g_armed = false;
@@ -439,12 +531,8 @@ bool arm(bool own_world) {
     g_loading_seen = false;
     g_armed = give("Our death's respawn warp goes");
     if (g_armed) {
-        g_hurt_own = own_world;
-        g_hurt_armed = true;
-        g_hurt_loaded = false;
-        g_hurt_applied = 0;
+        hurt_begin(own_world);
         collect_hurt(own_world);
-        g_hurt_until = now() + kHurtWindow;
         LOG_INFO("[coop] Our reload is to put back the health of %u hurt enemies (%s)",
                  static_cast<unsigned>(g_hurt_apply.size()), own_world ? "the guests' lists" : "the host's list");
     }
@@ -472,13 +560,11 @@ bool keep_for_load(bool own_world, const char* why) {
              dead_count(g_ours), own_world ? "own world's" : "host's");
     HurtList hurt;
     const std::vector<uint8_t> h = build_hurt();
-    if (parse_hurt(h.data(), h.size(), &hurt) && !hurt.empty()) {
+    parse_hurt(h.data(), h.size(), &hurt);
+    if (!hurt.empty() || (g_hurt_until != 0 && !g_hurt_apply.empty())) {
+        hurt_begin(own_world);
         g_hurt_apply = std::move(hurt);
-        g_hurt_own = own_world;
-        g_hurt_armed = true;
-        g_hurt_loaded = false;
-        g_hurt_applied = 0;
-        g_hurt_until = now() + kHurtWindow;
+        merge_hurt(&g_hurt_apply, g_hurt_left);
         LOG_INFO("[coop] %s: our load is to put back the health of %u hurt enemies (our own)", why,
                  static_cast<unsigned>(g_hurt_apply.size()));
     }

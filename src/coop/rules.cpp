@@ -840,8 +840,8 @@ int place_at_destination(uint32_t step) {
 // The bonfire goes in as the one-time point that placement reads before the last bonfire (GameMan+0xB08, put back to
 // -1 as it is read): an invader's own last bonfire stays theirs (a co-op guest's is the host's already,
 // guest_on_welcome).
-// Remastered's own bonfire (a Remastered host's, crossplay::stand_in) is not ours: its stand-in goes in as that
-// one-time point, and the player stands at its spot (kPlaceAtPosition), a co-op guest, an invader or a blade alike.
+// Remastered's own bonfire (a Remastered host's, crossplay::stand_in) is not ours: the player stands at its spot
+// (kPlaceAtPosition), a co-op guest, an invader or a blade alike, and the one-time point is left as it is.
 int g_join_bonfire = -1;  // armed for the join's load (-1 none)
 int place_join_at_bonfire(uint32_t step) {
     if (g_join_bonfire < 0) return kPlaceAsGame;
@@ -858,18 +858,54 @@ int place_join_at_bonfire(uint32_t step) {
                  "would be", map, own ? "our own" : "another's", bonfire);
         return kPlaceAsGame;
     }
-    *ptr<int>(gm + 0xB08) = bonfire;
     *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
     *ptr<uint8_t>(gm + 0xB00) = 0;
     if (remastered) {
+        // Our placement, not the game's bonfire one, so nothing takes the one-time bonfire (GameMan+0xB08) on this
+        // load: it is not written. Up to 2026-12-04 it was, and stayed, and the next load placed at a bonfire read it
+        // before our own last bonfire: a guest going home with no death or followed trip in between would stand at
+        // its home map's default start (1302960 is in no other map), an invader's next death at home the same.
         set_place(stand.x, stand.y, stand.z, stand.angle);
         LOG_INFO("[coop] Joined: the host's bonfire is Remastered's own (stand-in %d here): placed at its spot (%.2f, "
                  "%.2f, %.2f) in map %08X", bonfire, stand.x, stand.y, stand.z, map);
         return kPlaceAtPosition;
     }
+    *ptr<int>(gm + 0xB08) = bonfire;
     LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "
              "welcome's point", bonfire, map);
     return kPlaceJoinOnBonfire;
+}
+
+// The host's twin of respawn_stand_in: a load in our own world that the game places at our last bonfire (0xEFAA0C:
+// GameMan+0xB02 set, no one-time bonfire in +0xB08) while that bonfire is the stand-in of Remastered's own, our respawn
+// since a cutscene we followed there (session::host_respawn_stand_in): the followed cutscene's own load, a death's
+// respawn, a lost fight's reload, a Homeward Bone. We stand at the Remastered bonfire's spot instead. A bonfire warp to
+// the stand-in bonfire itself (WarpNextStage_Bonfire, 0xD62CA0, writes the warp point and map only: our last bonfire
+// keeps its value) makes that bonfire our respawn: it ends the stand-in. Other loads leave it.
+int place_host_stand_in(uint32_t step) {
+    const uint32_t gm = game::game_man();
+    uint8_t own = 0;
+    if (!gm || !read8(gm + game::kGmOwnWorld, &own) || own == 0) return kPlaceAsGame;
+    crossplay::StandIn s;
+    if (!session::host_respawn_stand_in(&s)) return kPlaceAsGame;
+    uint8_t use = 0;
+    uint32_t map = 0, point = 0;
+    if (!read8(gm + game::kGmUseBonfire, &use) || !read32(step + kStepWarpMap, &map) ||
+        !read32(step + kStepWarpPoint, &point)) {
+        return kPlaceAsGame;
+    }
+    // The bonfire's Player part: its object (the warp id - 1000) - 980, as the warp list's pick passes it.
+    if (static_cast<int>(point) == s.own - 1980) {
+        session::drop_host_stand_in("we travel to its stand-in bonfire itself");
+        return kPlaceAsGame;
+    }
+    if (use == 0 || *ptr<int>(gm + 0xB08) != -1 || (map & 0xFFFF0000u) != static_cast<uint32_t>(s.map)) {
+        return kPlaceAsGame;
+    }
+    set_place(s.x, s.y, s.z, s.angle);
+    LOG_INFO("[coop] Our respawn is Remastered's own bonfire (stand-in %d here): placed at its spot (%.2f, %.2f, "
+             "%.2f)", s.own, s.x, s.y, s.z);
+    return kPlaceAtPosition;
 }
 
 volatile LONG g_placements = 0;  // loads that reached their placement step (placements())
@@ -892,7 +928,7 @@ int __stdcall place_choice(uint32_t step) {
     if (const int join = place_join_at_bonfire(step)) return join;
     if (place_at_bonfire()) return respawn_stand_in(kPlaceOnBonfire, session::guest_respawn_bonfire());
     if (g_place_warp) return place_at_destination(step);
-    return kPlaceAsGame;
+    return place_host_stand_in(step);
 }
 
 __declspec(naked) void hk_spawn_choice() {

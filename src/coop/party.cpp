@@ -31,6 +31,13 @@ constexpr int kNameChars = 16;
 // The other players' slots: the game's three, or more with MaxPlayers (players.cpp).
 int remote_slots() { return players::max_players() - 1; }
 
+// The most nodes a session's member list holds: the network library's pool has a member object for MaxPlayers people
+// and one to spare (players.cpp), at most players::kMaxPlayers + 1. A walk of the slot or waiting list ends where it
+// comes back to its head; this bound only stops one that never does. Up to 2026-12-05 both walks stopped after 16
+// nodes, so with MaxPlayers above 16 a member past the 16th was not seen: its character was not made again when
+// missing, its data not asked for again, and it did not count as waiting (Grok review, 2026-12-04).
+constexpr int kListMost = players::kMaxPlayers + 1;
+
 // Game functions that take a member id by value (0x24 bytes, copied with 0x6F80F0, destroyed by the callee).
 constexpr uint32_t kMemberCopy = 0x006F80F0;   // thiscall(dst, const src*), ret 4
 constexpr uint32_t kMemberEqual = 0x006F8250;  // thiscall(a, const b*) -> bool, ret 4
@@ -91,7 +98,7 @@ bool waiting(uint32_t member) {
     const uint32_t sm = sess_man();
     uint32_t head = 0, node = 0;
     if (!sm || !read32(sm + kWaitList, &head) || !head || !read32(head, &node)) return false;
-    for (int guard = 0; node && node != head && guard < 16; ++guard) {
+    for (int guard = 0; node && node != head && guard < kListMost; ++guard) {
         if (members_equal(node + 8, member)) return true;
         if (!read32(node, &node)) return false;
     }
@@ -268,7 +275,7 @@ std::vector<Node> slot_nodes() {
     const uint32_t sm = sess_man();
     uint32_t head = 0, node = 0;
     if (!sm || !read32(sm + kSlotList, &head) || !head || !read32(head, &node)) return out;
-    for (int guard = 0; node && node != head && guard < 16; ++guard) {
+    for (int guard = 0; node && node != head && guard < kListMost; ++guard) {
         uint32_t slot = 0;
         if (read32(node + 0x2C, &slot) && static_cast<int>(slot) < remote_slots()) {
             out.push_back({node + 8, static_cast<int>(slot)});

@@ -37,6 +37,13 @@ constexpr int kNameChars = 16;
 // The other players' slots: the game's five (PTDE three), or more with MaxPlayers (players.cpp).
 int remote_slots() { return players::max_players() - 1; }
 
+// The most nodes a session's member list holds: the network library's pool has a member object for MaxPlayers people
+// and one to spare (players.cpp), at most players::kMaxPlayers + 1. A walk of the slot or waiting list ends where it
+// comes back to its head; this bound only stops one that never does. Up to 2026-12-05 both walks stopped after 16
+// nodes, so with MaxPlayers above 16 a member past the 16th was not seen: its character was not made again when
+// missing, its data not asked for again, and it did not count as waiting (Grok review, 2026-12-04; PTDE's twin).
+constexpr int kListMost = players::kMaxPlayers + 1;
+
 // A member id is a counted handle to the player's DLNRD::SteamPlayerData: {the player data, its lock (a
 // DLLifecycleAdapter<DLPlainLightMutex>)}, 0x40 bytes with the game's own copies (PTDE a 0x24-byte record). Functions
 // that take one by value get a copy (0x1065DB0) and release it themselves (0x1066010).
@@ -105,7 +112,7 @@ bool waiting(uintptr_t member) {
     const uintptr_t sm = sess_man();
     uintptr_t head = 0, node = 0;
     if (!sm || !read_ptr(sm + kWaitList, &head) || !head || !read_ptr(head, &node)) return false;
-    for (int guard = 0; node && node != head && guard < 16; ++guard) {
+    for (int guard = 0; node && node != head && guard < kListMost; ++guard) {
         if (members_equal(node + kNodeMember, member)) return true;
         if (!read_ptr(node, &node)) return false;
     }
@@ -257,7 +264,7 @@ std::vector<Node> slot_nodes() {
     const uintptr_t sm = sess_man();
     uintptr_t head = 0, node = 0;
     if (!sm || !read_ptr(sm + kSlotList, &head) || !head || !read_ptr(head, &node)) return out;
-    for (int guard = 0; node && node != head && guard < 16; ++guard) {
+    for (int guard = 0; node && node != head && guard < kListMost; ++guard) {
         uint32_t slot = 0;
         if (read32(node + kNodeSlot, &slot) && static_cast<int>(slot) >= 0 && static_cast<int>(slot) < remote_slots()) {
             out.push_back({node + kNodeMember, static_cast<int>(slot)});

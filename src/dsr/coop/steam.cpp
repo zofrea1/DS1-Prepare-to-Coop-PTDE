@@ -409,7 +409,7 @@ bool lobby_log_once(const std::string& kind) { return g_lobby_log_counts.size() 
 // (one held 46 of Steam's 50 results on 2026-11-26), while the game is linked with fewer than 15.
 // The neighbour searches keep the tag. Co-op and invasions do not use these links (they have their own lobbies).
 bool g_link_unmodded = false;
-bool g_cross_play = true;  // CrossPlay (D72)
+bool g_cross_play = true;  // D72; always on since U1 (config.h kCrossPlaySetting)
 int (*g_link_count)() = nullptr;
 std::vector<std::string> g_flooding;  // 2000000f values
 int g_open_searches = 0;

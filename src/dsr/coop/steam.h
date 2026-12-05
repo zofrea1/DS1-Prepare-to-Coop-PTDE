@@ -23,7 +23,8 @@ bool install_early(uint32_t app_id, void (*tick)(), const std::string& game_tag,
 // links with unmodded PTDE games on Spacewar too (they could already link with us). `links` gives how many games the
 // game is linked with now (the untagged searches stop at 15 of the 20, keeping room for Prepare to Co-op players).
 void set_link_unmodded(bool on, int (*links)());
-// CrossPlay (D72): off, our searches find Remastered worlds only (not a PTDE host that takes Remastered players).
+// Cross-play (D72; always on since U1, config.h kCrossPlaySetting): off, our searches find Remastered worlds only (not
+// a PTDE host that takes Remastered players).
 void set_cross_play(bool on);
 bool link_unmodded();
 // The low halves (lobby key 2000000f) of games holding many lobbies, left out of the untagged searches (netlog.cpp's

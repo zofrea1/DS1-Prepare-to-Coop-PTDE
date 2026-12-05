@@ -229,15 +229,19 @@ comes second and is shown who and why (once a minute per player), and its "Answe
   gets `kEditionMix` ("A player in that world needs Prepare to Co-op 2.9.0 to play with your edition"); an invader or
   a blade tries another world. A Remastered host takes only protocol 10 games, so it never holds a 2.8.0 game and
   never sends status 7.
-- **Status 8, `kCrossPlayOff`.** `CrossPlay = false` keeps a player apart from the other edition whoever hosts,
-  fellow guests included. A 2.9.0 hello says the joiner's setting (`HelloMore2.cross_off`; with `CrossPlay` on, a
-  Prepare to Die Edition guest's hello to a Prepare to Die Edition host is the same bytes as before, and a 2.8.0 host
-  reads the `HelloMore` part of a longer one as before). The host, of either edition, turns away a CrossPlay-off
-  joiner while a player of the other edition is in the world, and a joiner of the other edition while a CrossPlay-off
-  player is in it. Every joiner that can get this status knows cross-play, and its own setting tells it which case
-  it was: off, "A Remastered player is in that world, and your CrossPlay is off" (or "A Prepare to Die Edition player
-  ..."); on, "A player in that world has CrossPlay off, so they can't play with your edition". Invaders and blades
-  try another world, and the joiner's notice comes after the next world has been tried.
+- **Status 8, `kCrossPlayOff`.** Cross-play is always on (the user's decision U1, 2026-12-04: the two editions are
+  one Prepare to Co-op Edition), and no release turns it off. The off path stays in the code behind one constant,
+  `kCrossPlaySetting` in `config.h` (false: the `CrossPlay` key, which 2.9.0's test builds read, is not read; a
+  `CrossPlay = false` left in an INI is only named in the log). With it read and off, a player is kept apart from the
+  other edition whoever hosts, fellow guests included. A 2.9.0 hello says the joiner's setting
+  (`HelloMore2.cross_off`, always 0 now; with cross-play on, a Prepare to Die Edition guest's hello to a Prepare to
+  Die Edition host is the same bytes as before, and a 2.8.0 host reads the `HelloMore` part of a longer one as
+  before). The host, of either edition, turns away a joiner whose hello says off while a player of the other edition
+  is in the world, and a joiner of the other edition while such a player is in it. Every joiner that can get this
+  status knows cross-play, and its own setting tells it which case it was: off, "A Remastered player is in that
+  world, and your CrossPlay is off" (or "A Prepare to Die Edition player ..."); on, "A player in that world has
+  CrossPlay off, so they can't play with your edition" (a test build's player). Invaders and blades try another
+  world, and the joiner's notice comes after the next world has been tried.
 
 The Steam lobby has room for 16 members, while a session keeps `MaxPlayers` players (8 by default since 1.4.0; the
 game's own 4 before; the host and the others, guests and invaders together), which the host enforces when it answers. Players of other games that use Spacewar, or
@@ -1591,7 +1595,7 @@ inflate reads, and each side converts it.
   own checks run on each, and it plays, places and drops them by its own rules.
 - **Not carried:** a message's rating, which the game sends to the server by the message's server id.
 
-A Prepare to Die Edition game with `CrossPlay` on sends its own messages, last bloodstain, newest ghost and curse
+A Prepare to Die Edition game sends its own messages, last bloodstain, newest ghost and curse
 statues to its Remastered links and gives theirs to its game as a linked game's node packet; a Remastered game's curse
 statue is given again every 20 s, as a linked game sends its list.
 
@@ -1603,9 +1607,9 @@ census find it. The link searches know a lobby's game by its `ptdesc_host`: Stea
 members. It links exactly as a world's lobby does. It gives way to the world's lobby when the world opens, and closes
 when the game goes into another world (from the game session's join on; a search, or a world that turns it away, keeps
 it) and at the title screen (no character for 10 seconds). So every 2.9.0 game in its own world gets the other Prepare
-to Co-op players' extras, of both editions unless `CrossPlay` is off, whether its world is open or not.
+to Co-op players' extras, of both editions, whether its world is open or not.
 
-A Prepare to Die Edition game links with Remastered games only, and only with `CrossPlay` on: in its world's lobby while
+A Prepare to Die Edition game links with Remastered games only: in its world's lobby while
 it hosts, else in its own extras-only lobby. It sends `NetExtra` only to Remastered games: between Prepare to Die
 Edition games the extras stay on the game's own network, byte for byte as in 2.8.0 (copies there could not be told from
 the game's own deliveries, so bells would toll twice and vagrants be copied instead of handed on). Every game of either
@@ -1668,12 +1672,13 @@ Prepare to Die Edition and Remastered players of 2.9.0 join each other's session
 - **Remastered-only content** (its changed Battle of Stoicism arena, the Character Fade Out events) is not part of
   mixed sessions: the arena's events run in each game by itself, as above, and its matches need FromSoftware's
   servers in any case.
-- **`CrossPlay = false`.** A Prepare to Die Edition host publishes no `ptdesc_xproto` and answers a protocol 10 hello
-  that its version is not taken, and its searches leave Remastered worlds out. A Remastered game's searches skip
-  Prepare to Die Edition lobbies, and Prepare to Die Edition joiners are refused. In another player's world, the host
-  keeps a CrossPlay-off player and the other edition apart, fellow guests included (status 8, `kCrossPlayOff`, under
-  Finding and joining). A 2.8.0 Prepare to Die Edition game and a Remastered game never share a world either (status 7,
-  `kEditionMix`).
+- **Always on.** There is no setting (U1). The off path stays behind `kCrossPlaySetting` (`config.h`), for a one-line
+  return of the `CrossPlay` key: with it off, a Prepare to Die Edition host publishes no `ptdesc_xproto` and answers
+  a protocol 10 hello that its version is not taken, and its searches leave Remastered worlds out; a Remastered
+  game's searches skip Prepare to Die Edition lobbies, and Prepare to Die Edition joiners are refused; in another
+  player's world, the host keeps that player and the other edition apart, fellow guests included (status 8,
+  `kCrossPlayOff`, under Finding and joining). A 2.8.0 Prepare to Die Edition game and a Remastered game never share
+  a world (status 7, `kEditionMix`).
 
 ## Differences from the Remastered mod
 

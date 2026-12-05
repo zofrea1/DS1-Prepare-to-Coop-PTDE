@@ -38,7 +38,7 @@ struct Config {
     int max_players = 4;  // MaxPlayers (2 .. kMaxSessionPlayers), no more than the game holds (players.cpp)
     int net_rate = 6;     // NetworkTickRate: the session's updates a second (netrate.h), sent to the others
     bool share_items = true;  // ShareDroppedItems (itemshare.cpp): the host's decides for its session
-    bool cross_play = true;   // CrossPlay (D72): players of the other game in our world, and we in theirs
+    bool cross_play = true;   // D72: players of the other game in our world, and we in theirs (always: config.h, U1)
     // Hidden test keys: pretend to speak another protocol / be another version (0 / empty: the real ones).
     int test_protocol = 0;
     std::string test_version;

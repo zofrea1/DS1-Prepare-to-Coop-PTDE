@@ -6,6 +6,14 @@
 // (or DSR-FPS-Unlock.ini when there is none) beside the Remastered FPS Unlock's own, which ignores
 // them; this reads them through the FPS Unlock's INI reader (settings_read_keys). Section headers carry no
 // meaning, as for the FPS Unlock's keys.
+
+// Cross-play is always on (the user's decision U1, 2026-12-04: "The Prepare to Co-op Edition is meant to be one edition
+// of the game"), and the CrossPlay key is not read. true reads it again: CrossPlay = false then keeps a player's
+// sessions to their own edition, as in 2.9.0's test builds (the code for it stays: session.cpp, the Remastered
+// steam.cpp's search filter, status 8 kCrossPlayOff). Bringing the key back is this line, its text in PrepareToCoop.ini
+// and the README's.
+constexpr bool kCrossPlaySetting = false;
+
 struct CoopConfig {
     bool enabled = false;
     // Players with the same password find each other.
@@ -121,9 +129,12 @@ struct CoopConfig {
     bool network_event_log = true;
     // Our game also looks for unmodded PTDE games on Spacewar to link with (steam.cpp; the user, 2026-11-26).
     bool link_unmodded_games = true;
-    // CrossPlay (D72): our world takes players of the other Dark Souls (Prepare to Die Edition / Remastered) and we
-    // join theirs; off keeps our sessions to our own game.
+    // Cross-play (D72): our world takes players of the other Dark Souls (Prepare to Die Edition / Remastered) and we
+    // join theirs; off keeps our sessions to our own game. Always on unless kCrossPlaySetting (above) reads the key.
     bool cross_play = true;
+    // The INI still says CrossPlay = false (left from a 2.9.0 test build) while the key is not read: the log says
+    // that it no longer counts (coop.cpp).
+    bool cross_play_key_off = false;
     // Vagrants (coop/vagrants.cpp; the user's choice, 2026-11-25): how many players' games a lost item passes through
     // before it can come as a vagrant enemy (2..10, the game's own 10), how long each game keeps one (10..300 s, the
     // game's 300), and whether a game passes on what it holds before Quit Game or a close (the game ends them).

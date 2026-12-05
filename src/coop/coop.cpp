@@ -774,8 +774,13 @@ void coop_install(const CoopConfig& config) {
     cfg.test_protocol = g_cfg.test_protocol;
     cfg.test_version = g_cfg.test_version;
     coop::session::configure(cfg);
-    LOG_INFO("[coop] CrossPlay: %s", g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
-                                                    : "off (sessions with our own game only)");
+    // U1: always on (config.h, kCrossPlaySetting); a CrossPlay = false left in the INI is named here, once.
+    LOG_INFO("[coop] Cross-play: %s%s",
+             g_cfg.cross_play ? "players of the other Dark Souls can join us, and we them"
+                              : "off (CrossPlay = false: sessions with our own game only)",
+             g_cfg.cross_play_key_off ? " (the INI's CrossPlay = false, from a 2.9.0 test build, is no longer read: "
+                                        "cross-play is always on)"
+                                      : "");
     g_menu_cfg = cfg;
     settingsmenu_add_page(L"Co-op", kMenuRows, _countof(kMenuRows));
     static const char* const kOverhead[] = {"name only", "name and ping", "name and soul level", "name and deaths",

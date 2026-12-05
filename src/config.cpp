@@ -115,7 +115,12 @@ CoopConfig coop_config_load(const wchar_t* dll_path) {
         } else if (key == "linkunmoddedgames") {
             c.link_unmodded_games = settings_parse_bool(val);
         } else if (key == "crossplay") {
-            c.cross_play = settings_parse_bool(val);
+            // Read only with kCrossPlaySetting (config.h, U1); else a CrossPlay = false is only noted for the log.
+            if (kCrossPlaySetting) {
+                c.cross_play = settings_parse_bool(val);
+            } else {
+                c.cross_play_key_off = !settings_parse_bool(val);
+            }
         } else if (key == "vagrantwanders") {
             c.vagrant_wanders = std::atoi(val.c_str());
         } else if (key == "vagrantstay") {

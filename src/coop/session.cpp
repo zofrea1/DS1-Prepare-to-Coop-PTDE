@@ -380,6 +380,12 @@ constexpr double kFloorReportGap = 0.25;
 double g_info_again_at = 0;
 double g_last_ping = 0;
 int g_hello_tries = 0;
+// Guest: since when our first knock on this world waits for its lobby's data (guest_knock), 0 when it does not; our
+// last hello spoke cross-play's protocol to a Remastered host; this world's knock already went again after a refusal
+// (guest_on_welcome).
+double g_knock_waits = 0;
+bool g_hello_cross = false;
+bool g_knocked_again = false;
 int g_search_waves = 0;
 int g_search_gen = 0;
 // Guest: the other worlds the search found, tried in turn when the one picked cannot take us (try_next_world).
@@ -2528,6 +2534,7 @@ void finish(const std::wstring& why) {
     g_lost.clear();
     g_p2p_failed.clear();
     g_host_heard = 0;
+    g_knock_waits = 0;
     g_seen_rules = g_seen_infection = g_seen_taunt = -1;
     g_homeward_at = 0;
     g_homeward_by = 0;
@@ -4186,7 +4193,9 @@ void guest_send_hello() {
     // HelloMore2 saying so (2.9.0, cross_off): it keeps us apart from Remastered players in its world.
     more2.game = kGamePtde;
     more2.cross_off = g_cfg.cross_play ? 0 : 1;
-    if (g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+    g_knock_waits = 0;
+    g_hello_cross = g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered;
+    if (g_hello_cross) {
         h.protocol = kProtocolCrossPlay;
         more2.xplay = static_cast<uint16_t>(
             std::strtoul(steam::lobby_data(g_lobby, kLobbyKeyXplay).c_str(), nullptr, 10));
@@ -4467,11 +4476,38 @@ bool try_next_world(const char* why) {
     return true;
 }
 
+// A lobby's data has reached us: every world lobby of ours carries its version keys from 1.0.0 on ("ptdesc_ver", from
+// 1.1.0 "ptdesc_proto" too). Steam sends the keys an owner sets in one batch a moment after the last of them, so a lobby
+// made a moment ago can be entered before they come; a search's lobbies come with theirs.
+bool lobby_data_in(uint64_t lobby) {
+    return !steam::lobby_data(lobby, "ptdesc_proto").empty() || !steam::lobby_data(lobby, "ptdesc_ver").empty();
+}
+
+// Knocks on the world whose lobby we just entered once its data has reached us: it says which game the host runs, and
+// so the protocol our hello speaks (guest_send_hello), as for every join from a search. Until then the knock waits,
+// at most kHelloWait (as long as a knock waits for its answer), and then goes with what the lobby says by then.
+// xc F4 (2026-12-05): a group invasion's way back enters the host's world the moment it opens (kGroupBack); a PTDE
+// guest entered its Remastered host's new lobby 0.19 s after its making, before its data, and knocked with protocol 9
+// as on a PTDE host. The host refused it as another version (both games said "please update", both had 2.9.0), and
+// its lobby's data was there 33 ms later. A plain join right after went through the synthetic lobby, as always.
+void guest_knock() {
+    if (lobby_data_in(g_lobby)) {
+        guest_send_hello();
+        return;
+    }
+    LOG_INFO("[coop] %s's lobby has not given us its data yet (made a moment ago): our knock waits for it, as it says "
+             "which game the host runs", steam::persona(g_host).c_str());
+    set_step(Step::Hello);
+    g_knock_waits = now();
+}
+
 // Enters a world's lobby and knocks (the hello). The world leaves the list of the others to try.
 void join_world(uint64_t pick) {
     g_worlds.erase(std::remove(g_worlds.begin(), g_worlds.end(), pick), g_worlds.end());
     ++g_world_tries;
     g_join_retried = false;
+    g_knock_waits = 0;
+    g_knocked_again = false;
     const int gen = ++g_join_gen;
     set_step(Step::LobbyJoin);
     steam::join_lobby(pick, [gen](bool ok, uint64_t lobby) {
@@ -4494,7 +4530,7 @@ void join_world(uint64_t pick) {
         LOG_INFO("[coop] Entered %s's lobby", steam::persona(g_host).c_str());
         g_hello_tries = 0;
         g_last_busy = false;
-        guest_send_hello();
+        guest_knock();
     });
 }
 
@@ -4754,7 +4790,7 @@ void apply_host_rules(int world_rules, bool infection, bool taunt) {
 
 // `arrival`: WelcomeMore2.arrival (kArrivalPoint from a host that sends none).
 void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
-    if (g_step != Step::Hello) return;
+    if (g_step != Step::Hello || g_knock_waits > 0) return;  // (our knock has not gone yet: no answer of this join's)
     if (w.status == kBusy && g_hello_tries < knock_limit(true)) {
         g_last_busy = true;
         set_step(Step::Hello);
@@ -4770,6 +4806,18 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         note_refusal(w.status, wait_s);
         if (try_next_world(w.status == kBossFight ? "in a boss fight" : "invaded recently")) return;
         finish_search(kMsgBossFight);
+        return;
+    }
+    if (w.status == kVersion && !g_mismatch.active && !g_hello_cross && !g_knocked_again && g_cfg.cross_play &&
+        steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+        // Our knock went as on a PTDE host before the lobby said otherwise (its data came after the knock's wait,
+        // guest_knock), and the Remastered host refused protocol 9 from us. Judged by what its lobby says now, as a
+        // join from a search is: once more with cross-play's protocol, not "please update" between two games that
+        // play together.
+        g_knocked_again = true;
+        LOG_INFO("[coop] The host refused our knock as another version's: it went as on a PTDE host, and its lobby "
+                 "says now that the host runs Remastered; we knock again with cross-play's protocol");
+        guest_send_hello();
         return;
     }
     if (w.status == kVersion || (w.status != kOk && g_mismatch.active)) {
@@ -5438,6 +5486,23 @@ void guest_tick() {
             }
             break;
         case Step::Hello:
+            if (g_knock_waits > 0) {
+                // Our first knock waits for the lobby's data (guest_knock).
+                const bool in = lobby_data_in(g_lobby);
+                if (!in && in_step <= kHelloWait) break;
+                if (in) {
+                    LOG_INFO("[coop] %s's lobby data came %.2f s after we entered: our knock goes (the host runs %s)",
+                             steam::persona(g_host).c_str(), now() - g_knock_waits,
+                             steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered
+                                 ? "Remastered"
+                                 : "Prepare to Die Edition");
+                } else {
+                    LOG_INFO("[coop] %s's lobby data has not come in %.0f s: we knock as on a PTDE host",
+                             steam::persona(g_host).c_str(), kHelloWait);
+                }
+                guest_send_hello();
+                break;
+            }
             if (in_step > kHelloWait && g_mismatch.active) {
                 end_mismatch(g_mismatch.host);
             } else if (in_step > kHelloWait) {

@@ -8954,6 +8954,11 @@ void track_bloodstain() {
     static bool dead = false;
     static game::Vec3 died_at{};
     static bool died_known = false;
+    // Death flag 4000 as last seen while we still lived (-1 unknown). OnEvent_4000 sets it on the first frame
+    // of every death and runs every frame while HP is 0, so a sample taken at the death finds it on even when the
+    // death goes ahead (2026-10-18: every death said it would not start). Only a flag already on while we lived
+    // keeps the death script from starting.
+    static int latch_alive = -1;
     uint32_t hp = 1;
     if (placed && read32(me + 0x2D4, &hp)) {
         if (static_cast<int>(hp) <= 0 && !dead) {
@@ -8961,10 +8966,15 @@ void track_bloodstain() {
             died_at = here;
             died_known = true;
             log_line("[coop] We died at (%.1f, %.1f, %.1f) map %08X%s", here.x, here.y, here.z, game::map_id(),
-                     game::flag(kDeathLatch) ? " (death flag 4000 was already on: this death will not start)" : "");
+                     latch_alive == 1 ? " (death flag 4000 was on while we still lived: this death will not start)"
+                                     : "");
+            latch_alive = -1;
         } else if (static_cast<int>(hp) > 0) {
             dead = false;
+            latch_alive = game::flag(kDeathLatch) ? 1 : 0;
         }
+    } else {
+        latch_alive = -1;
     }
     // The record.
     const uint32_t gdm = game::game_data_man();

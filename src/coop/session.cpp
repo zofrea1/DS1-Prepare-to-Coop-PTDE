@@ -546,6 +546,11 @@ int g_home_bonfire = -1;
 // Respawn id while we are a guest (-1 none). Remastered's own bonfire stays as its id here: our game is given its
 // stand-in (crossplay::own_bonfire) and the placement stands us at its spot (rules.cpp respawn_stand_in).
 int g_guest_bonfire = -1;
+// Host: Remastered's own bonfire as our respawn, from a cutscene we followed to it (cutscene_warp; -1 none). Our game
+// holds its stand-in as our last bonfire, and a load placed at that bonfire stands us at the Remastered bonfire's spot
+// (rules.cpp place_host_stand_in), as a guest's respawn there does. It ends with our next rest, another last bonfire,
+// a bonfire warp to the stand-in bonfire itself, the title screen and the session.
+int g_host_stand_in = -1;
 bool g_home_warp_sent = true;  // GoingHome: the warp home was requested (or the game makes its own)
 int g_home_map = -1;
 int g_host_map = -1;
@@ -2543,6 +2548,7 @@ void finish(const std::wstring& why) {
     g_world_sent.clear();
     rules::set_host_world(false, false, 0);
     g_guest_bonfire = -1;
+    drop_host_stand_in("the session ended");
     g_arrival_lines.clear();  // not shown before the session ended: no longer news
     // A join's stand at the host's bonfire armed for a load that never came (a join left before its load): the next
     // load at home took it for the join's (xplay15b: "Joined: this load (map 00000000, our own world) is not ...").
@@ -10070,6 +10076,7 @@ void send_rest() {
     if (g_role == Role::Host) {
         bloody_reset("we rested");
         host_lizards_back("our rest");
+        drop_host_stand_in("we rested");
     }
     if (g_role == Role::None || !g_lobby) return;
     static uint32_t n = 0;
@@ -10913,10 +10920,25 @@ void on_cutscene(int map, int point) {
 // point is the map's player start part (MSB Player, 0xDE2690), and a region of that name is not one, so the game
 // put the host at its first block's default start, outside the loaded map, and the host fell through the world
 // (2026-10-13 15:45 test). Returns false when the bonfire is not in that map.
+// Remastered's own bonfire (a Remastered player's respawn, crossplay::stand_in; the one cutscene into the Catacombs
+// from another map is the Tomb of the Giants' 130121, event 11310052): our game is given its stand-in, and the
+// placement stands us at its spot, a guest by its respawn (rules.cpp respawn_stand_in), the host by g_host_stand_in
+// (rules.cpp place_host_stand_in). Up to 2026-12-04 the host stood at the stand-in bonfire itself, 67 m off, and
+// respawned there (Grok's crossplay review).
 bool cutscene_warp(int map, int bonfire, const char* why) {
     if (bonfire < 0 || game::bonfire_map(bonfire) != map) return false;
     LOG_INFO("[coop] %s: to bonfire %d (map %08X)", why, bonfire, map);
     if (g_role == Role::Guest) note_guest_respawn(bonfire);
+    if (g_role == Role::Host) {
+        crossplay::StandIn s;
+        if (crossplay::stand_in(bonfire, &s)) {
+            g_host_stand_in = bonfire;
+            LOG_INFO("[coop] Bonfire %d is Remastered's own: our game is given its stand-in %d, and our loads placed "
+                     "at it stand us at its spot (%.2f, %.2f, %.2f) until we rest", bonfire, s.own, s.x, s.y, s.z);
+        } else if (bonfire != crossplay::own_bonfire(g_host_stand_in)) {
+            drop_host_stand_in("a cutscene took us to another bonfire");
+        }
+    }
     *ptr<int>(game::game_man() + game::kGmLastBonfire) = crossplay::own_bonfire(bonfire);
     world::warp_now(map, -1);
     return true;
@@ -11228,6 +11250,7 @@ void title_tick() {
     const unsigned entries = title_entries();
     const bool title = entries != seen;
     seen = entries;
+    if (title) drop_host_stand_in("the title screen");  // the next character's respawn is its own
     if (g_role != Role::Guest) {
         away_from = 0;
         return;
@@ -12860,6 +12883,28 @@ int guest_respawn_bonfire() {
 
 bool guest_respawn_stand_in(crossplay::StandIn* out) {
     return g_role == Role::Guest && !g_invade && crossplay::stand_in(g_guest_bonfire, out);
+}
+
+bool host_respawn_stand_in(crossplay::StandIn* out) {
+    if (g_host_stand_in < 0) return false;
+    crossplay::StandIn s;
+    if (g_role != Role::Host || g_invade || !crossplay::stand_in(g_host_stand_in, &s)) {
+        drop_host_stand_in("we no longer host");
+        return false;
+    }
+    if (game::last_bonfire() != s.own) {
+        drop_host_stand_in("our last bonfire is another now");
+        return false;
+    }
+    if (out) *out = s;
+    return true;
+}
+
+void drop_host_stand_in(const char* why) {
+    if (g_host_stand_in < 0) return;
+    LOG_INFO("[coop] Our respawn is no longer Remastered's own bonfire %d (%s): our game's last bonfire %d",
+             g_host_stand_in, why, game::last_bonfire());
+    g_host_stand_in = -1;
 }
 
 void invader_leaving() {

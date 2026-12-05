@@ -876,6 +876,38 @@ int place_join_at_bonfire(uint32_t step) {
     return kPlaceJoinOnBonfire;
 }
 
+// The host's twin of respawn_stand_in: a load in our own world that the game places at our last bonfire (0xEFAA0C:
+// GameMan+0xB02 set, no one-time bonfire in +0xB08) while that bonfire is the stand-in of Remastered's own, our respawn
+// since a cutscene we followed there (session::host_respawn_stand_in): the followed cutscene's own load, a death's
+// respawn, a lost fight's reload, a Homeward Bone. We stand at the Remastered bonfire's spot instead. A bonfire warp to
+// the stand-in bonfire itself (WarpNextStage_Bonfire, 0xD62CA0, writes the warp point and map only: our last bonfire
+// keeps its value) makes that bonfire our respawn: it ends the stand-in. Other loads leave it.
+int place_host_stand_in(uint32_t step) {
+    const uint32_t gm = game::game_man();
+    uint8_t own = 0;
+    if (!gm || !read8(gm + game::kGmOwnWorld, &own) || own == 0) return kPlaceAsGame;
+    crossplay::StandIn s;
+    if (!session::host_respawn_stand_in(&s)) return kPlaceAsGame;
+    uint8_t use = 0;
+    uint32_t map = 0, point = 0;
+    if (!read8(gm + game::kGmUseBonfire, &use) || !read32(step + kStepWarpMap, &map) ||
+        !read32(step + kStepWarpPoint, &point)) {
+        return kPlaceAsGame;
+    }
+    // The bonfire's Player part: its object (the warp id - 1000) - 980, as the warp list's pick passes it.
+    if (static_cast<int>(point) == s.own - 1980) {
+        session::drop_host_stand_in("we travel to its stand-in bonfire itself");
+        return kPlaceAsGame;
+    }
+    if (use == 0 || *ptr<int>(gm + 0xB08) != -1 || (map & 0xFFFF0000u) != static_cast<uint32_t>(s.map)) {
+        return kPlaceAsGame;
+    }
+    set_place(s.x, s.y, s.z, s.angle);
+    LOG_INFO("[coop] Our respawn is Remastered's own bonfire (stand-in %d here): placed at its spot (%.2f, %.2f, "
+             "%.2f)", s.own, s.x, s.y, s.z);
+    return kPlaceAtPosition;
+}
+
 volatile LONG g_placements = 0;  // loads that reached their placement step (placements())
 
 int __stdcall place_choice(uint32_t step) {
@@ -896,7 +928,7 @@ int __stdcall place_choice(uint32_t step) {
     if (const int join = place_join_at_bonfire(step)) return join;
     if (place_at_bonfire()) return respawn_stand_in(kPlaceOnBonfire, session::guest_respawn_bonfire());
     if (g_place_warp) return place_at_destination(step);
-    return kPlaceAsGame;
+    return place_host_stand_in(step);
 }
 
 __declspec(naked) void hk_spawn_choice() {

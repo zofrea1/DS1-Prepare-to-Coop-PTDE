@@ -275,6 +275,12 @@ void note_guest_respawn(int bonfire);
 int guest_respawn_bonfire();
 // The respawn is Remastered's own bonfire (crossplay::stand_in): true, and where we stand for it.
 bool guest_respawn_stand_in(crossplay::StandIn* out);
+// Host: our respawn is Remastered's own bonfire, from a cutscene followed to it (our game holds its stand-in as our
+// last bonfire): true, and where we stand for it. False (and ended) once our last bonfire is another or the session is
+// over.
+bool host_respawn_stand_in(crossplay::StandIn* out);
+// Host: that respawn ends (`why` for the log); our game's last bonfire stays as it is.
+void drop_host_stand_in(const char* why);
 // The game is taking an invader out of the session (its own leave, rules.cpp): the way home is aimed at where we stood
 // when the invasion was accepted (1.9.0). Only once we are in the invaded world.
 void invader_leaving();

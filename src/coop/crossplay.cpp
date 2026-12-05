@@ -1595,13 +1595,12 @@ void set_ptde_fellows(const std::vector<std::pair<uint64_t, bool>>& fellows) {
     }
 }
 
-bool is_remastered_peer(uint64_t peer) {
-    AcquireSRWLockShared(&g_lock);
-    const auto it = g_peers.find(peer);
-    const bool yes = it != g_peers.end() && it->second.remastered;
-    ReleaseSRWLockShared(&g_lock);
-    return yes;
-}
+// A player who left keeps their record (peer_gone) for routed's kSwallowAfterMs, edition and all; whether they play
+// Remastered is what they said in this stay, so a record counts only while present. Until 2026-12-05 a gone record
+// counted too, and nothing set it back when the same account came back on PTDE (ec81a83's case): xc F3, a PTDE guest
+// asked a returning PTDE player as "Remastered" (party.cpp's quick asking schedule for the other edition). Back on
+// Remastered, peer_game makes the record present again.
+bool is_remastered_peer(uint64_t peer) { return present_remastered(peer); }
 
 namespace {
 // Remastered's m13_00 (MSB): bonfire object o0200_0003 1301962 at (21.40, -157.50, 250.67), its character c1000_0003

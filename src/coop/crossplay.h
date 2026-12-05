@@ -34,7 +34,8 @@ void on_game_frame(uint64_t from, uint8_t game, uint8_t kind, uint8_t sub, uint8
 // Game thread, every frame: hooks in on the first Remastered peer, members made and removed, the log.
 void tick();
 
-// True for a peer seen running Remastered (still in the session or not).
+// True for a peer of our session now running Remastered (one who left is asked again when they come back: their game
+// says which edition it is this time).
 bool is_remastered_peer(uint64_t peer);
 
 // Our game's own session lobby (the Steam lobby id SteamSessionLight keeps at +0x1A0, stored by its create and join

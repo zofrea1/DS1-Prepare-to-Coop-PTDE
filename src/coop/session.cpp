@@ -380,6 +380,12 @@ constexpr double kFloorReportGap = 0.25;
 double g_info_again_at = 0;
 double g_last_ping = 0;
 int g_hello_tries = 0;
+// Guest: since when our first knock on this world waits for its lobby's data (guest_knock), 0 when it does not; our
+// last hello spoke cross-play's protocol to a Remastered host; this world's knock already went again after a refusal
+// (guest_on_welcome).
+double g_knock_waits = 0;
+bool g_hello_cross = false;
+bool g_knocked_again = false;
 int g_search_waves = 0;
 int g_search_gen = 0;
 // Guest: the other worlds the search found, tried in turn when the one picked cannot take us (try_next_world).
@@ -2528,6 +2534,7 @@ void finish(const std::wstring& why) {
     g_lost.clear();
     g_p2p_failed.clear();
     g_host_heard = 0;
+    g_knock_waits = 0;
     g_seen_rules = g_seen_infection = g_seen_taunt = -1;
     g_homeward_at = 0;
     g_homeward_by = 0;
@@ -4186,7 +4193,9 @@ void guest_send_hello() {
     // HelloMore2 saying so (2.9.0, cross_off): it keeps us apart from Remastered players in its world.
     more2.game = kGamePtde;
     more2.cross_off = g_cfg.cross_play ? 0 : 1;
-    if (g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+    g_knock_waits = 0;
+    g_hello_cross = g_cfg.cross_play && g_lobby && steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered;
+    if (g_hello_cross) {
         h.protocol = kProtocolCrossPlay;
         more2.xplay = static_cast<uint16_t>(
             std::strtoul(steam::lobby_data(g_lobby, kLobbyKeyXplay).c_str(), nullptr, 10));
@@ -4467,11 +4476,38 @@ bool try_next_world(const char* why) {
     return true;
 }
 
+// A lobby's data has reached us: every world lobby of ours carries its version keys from 1.0.0 on ("ptdesc_ver", later
+// "ptdesc_proto" too). Steam sends the keys an owner sets in one batch a moment after the last of them, so a lobby
+// made a moment ago can be entered before they come; a search's lobbies come with theirs.
+bool lobby_data_in(uint64_t lobby) {
+    return !steam::lobby_data(lobby, "ptdesc_proto").empty() || !steam::lobby_data(lobby, "ptdesc_ver").empty();
+}
+
+// Knocks on the world whose lobby we just entered once its data has reached us: it says which game the host runs, and
+// so the protocol our hello speaks (guest_send_hello), as for every join from a search. Until then the knock waits,
+// at most kHelloWait (as long as a knock waits for its answer), and then goes with what the lobby says by then.
+// xc F4 (2026-12-05): a group invasion's way back enters the host's world the moment it opens (kGroupBack); a PTDE
+// guest entered its Remastered host's new lobby 0.19 s after its making, before its data, and knocked with protocol 9
+// as on a PTDE host. The host refused it as another version (both games said "please update", both had 2.9.0), and
+// its lobby's data was there 33 ms later. A plain join right after went through the synthetic lobby, as always.
+void guest_knock() {
+    if (lobby_data_in(g_lobby)) {
+        guest_send_hello();
+        return;
+    }
+    LOG_INFO("[coop] %s's lobby has not given us its data yet (made a moment ago): our knock waits for it, as it says "
+             "which game the host runs", steam::persona(g_host).c_str());
+    set_step(Step::Hello);
+    g_knock_waits = now();
+}
+
 // Enters a world's lobby and knocks (the hello). The world leaves the list of the others to try.
 void join_world(uint64_t pick) {
     g_worlds.erase(std::remove(g_worlds.begin(), g_worlds.end(), pick), g_worlds.end());
     ++g_world_tries;
     g_join_retried = false;
+    g_knock_waits = 0;
+    g_knocked_again = false;
     const int gen = ++g_join_gen;
     set_step(Step::LobbyJoin);
     steam::join_lobby(pick, [gen](bool ok, uint64_t lobby) {
@@ -4494,7 +4530,7 @@ void join_world(uint64_t pick) {
         LOG_INFO("[coop] Entered %s's lobby", steam::persona(g_host).c_str());
         g_hello_tries = 0;
         g_last_busy = false;
-        guest_send_hello();
+        guest_knock();
     });
 }
 
@@ -4754,7 +4790,7 @@ void apply_host_rules(int world_rules, bool infection, bool taunt) {
 
 // `arrival`: WelcomeMore2.arrival (kArrivalPoint from a host that sends none).
 void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
-    if (g_step != Step::Hello) return;
+    if (g_step != Step::Hello || g_knock_waits > 0) return;  // (our knock has not gone yet: no answer of this join's)
     if (w.status == kBusy && g_hello_tries < knock_limit(true)) {
         g_last_busy = true;
         set_step(Step::Hello);
@@ -4770,6 +4806,18 @@ void guest_on_welcome(const Welcome& w, uint32_t wait_s, uint8_t arrival) {
         note_refusal(w.status, wait_s);
         if (try_next_world(w.status == kBossFight ? "in a boss fight" : "invaded recently")) return;
         finish_search(kMsgBossFight);
+        return;
+    }
+    if (w.status == kVersion && !g_mismatch.active && !g_hello_cross && !g_knocked_again && g_cfg.cross_play &&
+        steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered) {
+        // Our knock went as on a PTDE host before the lobby said otherwise (its data came after the knock's wait,
+        // guest_knock), and the Remastered host refused protocol 9 from us. Judged by what its lobby says now, as a
+        // join from a search is: once more with cross-play's protocol, not "please update" between two games that
+        // play together.
+        g_knocked_again = true;
+        LOG_INFO("[coop] The host refused our knock as another version's: it went as on a PTDE host, and its lobby "
+                 "says now that the host runs Remastered; we knock again with cross-play's protocol");
+        guest_send_hello();
         return;
     }
     if (w.status == kVersion || (w.status != kOk && g_mismatch.active)) {
@@ -5137,10 +5185,15 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
     return line;
 }
 
-// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
-// host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
-// games whose Steam connection was still being made). The line waits for that Info, at most kTagWaitS, then shows
-// with the tag known by then.
+// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the host,
+// and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two games
+// whose Steam connection was still being made). The line waits for that Info and shows the moment it came (an older
+// game's names no game: no tag), at most kTagWaitS, then with the tag known by then; a player who leaves first gets
+// theirs right before the leave's (flush_untagged_arrival). kTagWaitS is how long the game's frames of a player wait
+// for its member here (crossplay.cpp kHoldMs; Remastered's kHoldFor): the player's arrival is in our game only once its
+// game is in ours, over the same Steam link its Info takes. It was 2 s until xc F2 (2026-12-05): a rejoining player's
+// link with ours had to be made again ("P2P ... failed (4)") and its Info came 3.5 s after the host's word, so a
+// Remastered guest showed "d1t1 has joined!" with no tag.
 struct UntaggedArrival {
     uint64_t who;
     const wchar_t* line;
@@ -5148,7 +5201,7 @@ struct UntaggedArrival {
     double until;
 };
 std::vector<UntaggedArrival> g_untagged_arrivals;
-constexpr double kTagWaitS = 2.0;
+constexpr double kTagWaitS = 15.0;
 
 void say_arrival(uint64_t who, const wchar_t* line, const std::wstring& name) {
     const PeerInfo* p = find_peer(who);
@@ -5164,11 +5217,25 @@ void untagged_arrivals_tick() {
     if (g_role == Role::None) g_untagged_arrivals.clear();
     for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
         const std::wstring tag = edition_tag(it->who);
-        if (tag.empty() && now() < it->until) {
+        const PeerInfo* p = find_peer(it->who);
+        const bool info = p && p->pos_at > 0;  // their Info came (a game older than 2.9.0 names none: no tag)
+        if (tag.empty() && !info && now() < it->until) {
             ++it;
             continue;
         }
         say(fmt(it->line, it->name + tag));
+        it = g_untagged_arrivals.erase(it);
+    }
+}
+
+// A player the host says left (kLeft): their arrival's line, if it still waits for their game, goes first.
+void flush_untagged_arrival(uint64_t who) {
+    for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
+        if (it->who != who) {
+            ++it;
+            continue;
+        }
+        say(fmt(it->line, it->name + edition_tag(who)));
         it = g_untagged_arrivals.erase(it);
     }
 }
@@ -5438,6 +5505,23 @@ void guest_tick() {
             }
             break;
         case Step::Hello:
+            if (g_knock_waits > 0) {
+                // Our first knock waits for the lobby's data (guest_knock).
+                const bool in = lobby_data_in(g_lobby);
+                if (!in && in_step <= kHelloWait) break;
+                if (in) {
+                    LOG_INFO("[coop] %s's lobby data came %.2f s after we entered: our knock goes (the host runs %s)",
+                             steam::persona(g_host).c_str(), now() - g_knock_waits,
+                             steam::lobby_data(g_lobby, kLobbyKeyEdition) == kEditionRemastered
+                                 ? "Remastered"
+                                 : "Prepare to Die Edition");
+                } else {
+                    LOG_INFO("[coop] %s's lobby data has not come in %.0f s: we knock as on a PTDE host",
+                             steam::persona(g_host).c_str(), kHelloWait);
+                }
+                guest_send_hello();
+                break;
+            }
             if (in_step > kHelloWait && g_mismatch.active) {
                 end_mismatch(g_mismatch.host);
             } else if (in_step > kHelloWait) {
@@ -7630,13 +7714,24 @@ void group_tick() {
                 // saying they are out (one
                 // still invading after we came home waits on), and is let go after kGroupQuietFor without a word from
                 // them, counted from our world's opening at the earliest.
+                // Back is arrived in our world (their kArrived, "has joined!"), as their own side says "back in the
+                // host's world" only there; one let in is loading in and waited for. One in our lobby is knocking: it
+                // has our lobby, and is let go only for silence, as one still out (their kGroupHere ends as they head
+                // back). Up to 2.9.0's test builds one in our lobby counted as back: a knock we refused ended the
+                // gathering at the refusal (xc F4, 2026-12-05: "the whole group is back in our world" as a Remastered
+                // host refused its PTDE guest), and each knock we let in ended it about 5 s before the player arrived.
                 const std::vector<uint64_t> in_lobby = steam::lobby_members(g_lobby);
                 const bool resend = now() - g_group.back_sent >= kGroupBackResend;
                 if (resend) g_group.back_sent = now();
                 int waiting = 0, lost = 0;
                 for (uint64_t id : g_group.members) {
-                    if (id == steam::self() || admitted(id)) continue;
-                    if (std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end()) continue;
+                    if (id == steam::self()) continue;
+                    if (admitted(id)) {
+                        const PeerInfo* p = find_peer(id);
+                        if (!p || p->arrived_at == 0) ++waiting;  // loading in (else back)
+                        continue;
+                    }
+                    const bool knocking = std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end();
                     const auto heard = g_group.member_heard.find(id);
                     const double last = std::max(g_group.since, heard != g_group.member_heard.end() ? heard->second : 0.0);
                     if (now() - last > kGroupQuietFor) {
@@ -7644,7 +7739,7 @@ void group_tick() {
                         continue;
                     }
                     ++waiting;
-                    if (resend) {
+                    if (resend && !knocking) {
                         GroupBackMsg m{};
                         fill_header(&m, kGroupBack);
                         m.lobby = g_lobby;
@@ -9738,6 +9833,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kLeft: {
             PlayerEvent m;
             if (from != g_host || g_role != Role::Guest || !as(&m) || m.who == steam::self()) return;
+            flush_untagged_arrival(m.who);
             say(fmt(m.lost ? (m.invader ? kMsgInvaderLost : kMsgLost) : (m.invader ? kMsgInvaderLeft : kMsgLeft),
                     event_name(m)));
             const uint64_t who = m.who;

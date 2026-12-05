@@ -857,6 +857,9 @@ constexpr double kGroupBackResend = 0.75;  // the host's lobby to a player of th
 constexpr double kGroupBeat = 5.0;
 constexpr double kGroupQuietFor = 90.0;
 constexpr const char* kGroupVersion = "1.6.0";
+// The first Prepare to Co-op that plays across the editions: a PTDE game of it or newer speaks kProtocolCrossPlay with
+// a Remastered host (kHello).
+constexpr const char* kCrossPlayVersion = "2.9.0";
 
 double now() { return GetTickCount64() / 1000.0; }
 
@@ -4465,6 +4468,9 @@ void join_world(uint64_t pick) {
         LOG_INFO("[coop] Entered %s's lobby", steam::persona(g_host).c_str());
         g_hello_tries = 0;
         g_last_busy = false;
+        // At once, also into a lobby made a moment ago whose data has not reached us (a group invasion's way back):
+        // our hello names our game and speaks protocol 10 to every host, and the host's Welcome names its game. PTDE's
+        // hello takes its protocol from the lobby's data, so its knock waits for it there (guest_knock, xc F4).
         guest_send_hello();
     });
 }
@@ -5092,10 +5098,15 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
     return line;
 }
 
-// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
-// host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
-// games whose Steam connection was still being made). The line waits for that Info, at most kTagWaitS, then shows
-// with the tag known by then.
+// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the host,
+// and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two games
+// whose Steam connection was still being made). The line waits for that Info and shows the moment it came (an older
+// game's names no game: no tag), at most kTagWaitS, then with the tag known by then; a player who leaves first gets
+// theirs right before the leave's (flush_untagged_arrival). kTagWaitS is how long the game's frames of a player wait
+// for its member here (kHoldFor; PTDE's crossplay.cpp kHoldMs): the player's arrival is in our game only once its game
+// is in ours, over the same Steam link its Info takes. It was 2 s until xc F2 (2026-12-05): a rejoining player's link
+// with ours had to be made again ("P2P ... failed (4)") and its Info came 3.5 s after the host's word, so a Remastered
+// guest showed "d1t1 has joined!" with no tag.
 struct UntaggedArrival {
     uint64_t who;
     const wchar_t* line;
@@ -5103,7 +5114,7 @@ struct UntaggedArrival {
     double until;
 };
 std::vector<UntaggedArrival> g_untagged_arrivals;
-constexpr double kTagWaitS = 2.0;
+constexpr double kTagWaitS = 15.0;
 
 void say_arrival(uint64_t who, const wchar_t* line, const std::wstring& name) {
     const PeerInfo* p = find_peer(who);
@@ -5119,11 +5130,25 @@ void untagged_arrivals_tick() {
     if (g_role == Role::None) g_untagged_arrivals.clear();
     for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
         const std::wstring tag = edition_tag(it->who);
-        if (tag.empty() && now() < it->until) {
+        const PeerInfo* p = find_peer(it->who);
+        const bool info = p && p->pos_at > 0;  // their Info came (a game older than 2.9.0 names none: no tag)
+        if (tag.empty() && !info && now() < it->until) {
             ++it;
             continue;
         }
         say(fmt(it->line, it->name + tag));
+        it = g_untagged_arrivals.erase(it);
+    }
+}
+
+// A player the host says left (kLeft): their arrival's line, if it still waits for their game, goes first.
+void flush_untagged_arrival(uint64_t who) {
+    for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
+        if (it->who != who) {
+            ++it;
+            continue;
+        }
+        say(fmt(it->line, it->name + edition_tag(who)));
         it = g_untagged_arrivals.erase(it);
     }
 }
@@ -7569,13 +7594,24 @@ void group_tick() {
                 // saying they are out (one
                 // still invading after we came home waits on), and is let go after kGroupQuietFor without a word from
                 // them, counted from our world's opening at the earliest.
+                // Back is arrived in our world (their kArrived, "has joined!"), as their own side says "back in the
+                // host's world" only there; one let in is loading in and waited for. One in our lobby is knocking: it
+                // has our lobby, and is let go only for silence, as one still out (their kGroupHere ends as they head
+                // back). Up to 2.9.0's test builds one in our lobby counted as back: a knock we refused ended the
+                // gathering at the refusal (xc F4, 2026-12-05: "the whole group is back in our world" as a Remastered
+                // host refused its PTDE guest), and each knock we let in ended it about 5 s before the player arrived.
                 const std::vector<uint64_t> in_lobby = steam::lobby_members(g_lobby);
                 const bool resend = now() - g_group.back_sent >= kGroupBackResend;
                 if (resend) g_group.back_sent = now();
                 int waiting = 0, lost = 0;
                 for (uint64_t id : g_group.members) {
-                    if (id == steam::self() || admitted(id)) continue;
-                    if (std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end()) continue;
+                    if (id == steam::self()) continue;
+                    if (admitted(id)) {
+                        const PeerInfo* p = find_peer(id);
+                        if (!p || p->arrived_at == 0) ++waiting;  // loading in (else back)
+                        continue;
+                    }
+                    const bool knocking = std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end();
                     const auto heard = g_group.member_heard.find(id);
                     const double last = std::max(g_group.since, heard != g_group.member_heard.end() ? heard->second : 0.0);
                     if (now() - last > kGroupQuietFor) {
@@ -7583,7 +7619,7 @@ void group_tick() {
                         continue;
                     }
                     ++waiting;
-                    if (resend) {
+                    if (resend && !knocking) {
                         GroupBackMsg m{};
                         fill_header(&m, kGroupBack);
                         m.lobby = g_lobby;
@@ -9476,17 +9512,6 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
             if (size < kHelloV1Size || g_role != Role::Host || g_step != Step::Hosting) return;
             std::memcpy(&m, data, size < sizeof(m) ? size : sizeof(m));
             const PeerVersion them = hello_version(m, size >= sizeof(m));
-            // Every game let in here speaks protocol 10, so knows cross-play: a PTDE game of 2.8.0 or older (protocol
-            // 9) is refused here, with its own "Can't join: the host has Prepare to Co-op 2.9.0". So a Remastered
-            // host never holds both editions with an older game, and needs no kEditionMix (PTDE's host_answer does).
-            if (!same_version(them)) {
-                Welcome w{};
-                fill_header(&w, kWelcome);
-                w.status = kVersion;
-                send_to(from, w);
-                show_hello_mismatch(from, m, them);
-                return;
-            }
             // Protocol 10 (D3): the joiner's game. A PTDE player joins as a synthetic member of our game's session
             // (session-design 13.5, sync_synthetic); its build echoes our translation tables' version (D48), and one
             // that names other tables is refused.
@@ -9499,6 +9524,35 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
                 game = more2.game;
                 xplay = more2.xplay;
                 cross_off = more2.cross_off == 1;
+            }
+            // Every game let in here speaks protocol 10, so knows cross-play: a PTDE game of 2.8.0 or older (protocol
+            // 9) is refused here, with its own "Can't join: the host has Prepare to Co-op 2.9.0". So a Remastered
+            // host never holds both editions with an older game, and needs no kEditionMix (PTDE's host_answer does).
+            if (!same_version(them)) {
+                // A PTDE game of kCrossPlayVersion or newer speaks protocol 10 with us; protocol 9 from it means its
+                // knock went as on a PTDE host: its CrossPlay is off (kCrossPlayOff, its own line says so), or our
+                // lobby's data, which names our game, had not reached it yet. xc F4 (2026-12-05): a group invasion's
+                // way back entered our new lobby 0.19 s after its making, and both games said "please update" with
+                // 2.9.0 on both. Refused, but judged by the cross-play rules: no update notice here, and its game
+                // knocks again with protocol 10 once our lobby's data is in (PTDE guest_knock, guest_on_welcome).
+                const bool knows_cross = game != kGameRemastered && them.protocol == kProtocol &&
+                                         compare_versions(them.mod, kCrossPlayVersion) >= 0;
+                Welcome w{};
+                fill_header(&w, kWelcome);
+                w.status = knows_cross && cross_off ? kCrossPlayOff : kVersion;
+                send_to(from, w);
+                if (knows_cross) {
+                    char name[sizeof(m.name) + 1] = {};
+                    std::memcpy(name, m.name, sizeof(m.name));
+                    LOG_INFO("[coop] %s (%s) knocked from Dark Souls: Prepare to Die Edition with protocol %u as on a "
+                             "PTDE host (Prepare to Co-op %s speaks %u with us): %s; refused without an update notice",
+                             name, m.invade ? "invader" : "guest", them.protocol, version_text(them).c_str(),
+                             kProtocolCrossPlay,
+                             cross_off ? "its CrossPlay is off" : "our lobby's data had not reached its game yet");
+                    return;
+                }
+                show_hello_mismatch(from, m, them);
+                return;
             }
             if (game != kGameRemastered && (!g_cfg.cross_play || xplay != crossplay::kXplay)) {
                 // Our tables, our CrossPlay off: kCrossPlayOff (tell_cross_play_off); other tables: another version.
@@ -10321,6 +10375,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kLeft: {
             PlayerEvent m;
             if (from != g_host || g_role != Role::Guest || !as(&m) || m.who == steam::self()) return;
+            flush_untagged_arrival(m.who);
             say(fmt(m.lost ? (m.invader ? kMsgInvaderLost : kMsgLost) : (m.invader ? kMsgInvaderLeft : kMsgLeft),
                     event_name(m)));
             const uint64_t who = m.who;

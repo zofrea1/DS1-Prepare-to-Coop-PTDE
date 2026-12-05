@@ -808,31 +808,61 @@ bool install_boss_fog() { return mid_hook(kBossFogTest, kBossFogCode, sizeof(kBo
 // guest's game moved it in the 0.76 to 0.94 s its world went on after the host's word, every game logged "0 enemy
 // position(s) dropped", and the mover's character came back in the host's world 1.2 and 2.2 s after the drain ended;
 // the host's copy then stood at the mover's last position from the old world ((28.5, 15.8, -120.2), on the bridge).
-// So from the start of such a load until kPosDrainTime after its end, every member's queued packets of these types are
-// thrown away each frame before the net update. The other games' updates from the old world come within that time (the
-// host's load starts first, the guests' as soon as its word comes); what they send from the new world after it waits
-// for our copy of their character, as before. The enemies stay where the map makes them and go to the games that bid
-// for them in the new world.
-// Remastered: the net update 0x351800 (rcx = the table, xmm1 = dt, r8d = the frame), called at 0x36E526; the queues at
-// [SessMan+0x118] (nodes {next, prev, queue}, the queue at +0x10; 0x50B540 walks them for a member's); 0x517590 (queue,
-// type, buffer, size) pops. The same packet types (0x351800, 0x352C40, 0x351E70, 0x3531C0, 0x3538D0, 0x508190).
+// The second answer threw every member's queued packets of these types away each frame before the net update, from the
+// start of such a load until 1.5 s after its end. It held on the host and on a fast guest, but the net update runs
+// only while our world runs: the in-game step (0xEFD2F0) calls the WorldChrMan update (0xEFD1C0, 0xE41A80) only when
+// it lets the world go on, and after a load it does so from about when our character first stands on its floor: 0.6 s
+// after the load's end on the PTDE host, 1.1 s on one Remastered guest, but 1.6 to 1.8 s on the other (a 5600X3D at 24
+// to 31 FPS). There the time was over before the first net update came, and in all five wipes of 2026-12-05 it
+// dropped nothing, not even the host's health reports, of which the faster guest dropped 35 to 37 each time. The
+// packets were in its queues all along: when the other guest's character came back there, 0.5 and 0.7 s after that
+// time, the net update took that game's last position of the demon from the old world, on the bridge, and the demon's
+// entrance leap threw it off (flag 11010901 on, its 3000 souls paid in every game with no fight).
+// So now each member's queue is emptied of these types in every net update from the start of such a load until that
+// member's character is back in our world, that frame included, for at most kPosDrainMost after our world first runs
+// again. The game takes nothing of these types from a member it has no character of (0xD2A9B0), so all that is
+// dropped is what it would have taken at once when the character came: the old world's last updates, and the new
+// world's few from before the character (the player's rise at the bonfire; positions, health and lists come again many
+// times a second). From the frame its character is back the game takes a member's updates as they come, as before.
+// The enemies stay where the map makes them and go to the games that bid for them in the new world.
+// Remastered: the net update 0x351800 (rcx = the table, xmm1 = dt, r8d = the frame), called at 0x36E526 from the
+// WorldChrMan update; the queues at [SessMan+0x118] (nodes {next, prev, queue}, the queue at +0x10 and its member's key
+// at +8: 0x50B540 finds a member's by the key 0x10661A0 gives); 0x517590 (queue, type, buffer, size) pops; 0x371D90
+// finds a member's character. The same packet types (0x351800, 0x352C40, 0x351E70, 0x3531C0, 0x3538D0, 0x508190).
 constexpr uintptr_t kNetUpdateCall = 0x36E526;  // PTDE 0x00E41B51
 constexpr uintptr_t kNetUpdate = 0x351800;      // PTDE 0x00E57850
 constexpr uintptr_t kSessQueues = 0x118;        // PTDE 0xA8
 constexpr uintptr_t kQueueNodeQueue = 0x10;     // PTDE 8
+constexpr uintptr_t kQueueKey = 8;              // the key of the queue's member
 constexpr uintptr_t kQueuePop = 0x517590;       // PTDE 0x00D28270 -> size (0: none that fits)
-constexpr double kPosDrainTime = 1.5;
+constexpr uintptr_t kMemberKey = 0x10661A0;     // (rcx member*) -> its key (PTDE 0x00D29620 finds the queue itself)
+constexpr uintptr_t kFindPlayer = 0x371D90;     // PTDE 0x00E3D930: (rcx WorldChrMan, rdx member*) -> PlayerIns or 0
+constexpr double kPosDrainMost = 15.0;          // after our world first runs again after the load
+constexpr double kPosDrainNoRun = 60.0;         // our world did not run again after the load (back at the title)
+constexpr double kPosNameWait = 1.0;            // a member's line waits this long for its character's player
+constexpr int kPosMembers = 80;                 // more than a session holds (MaxPlayers 64 and one to spare)
 // Positions, first positions, actions, health reports, damage, bids, hand-outs.
 constexpr uint32_t kOldWorldTypes[] = {3, 0x27, 0x21, 4, 0x13, 0x14, 0x15};
 constexpr int kOldWorldKinds = static_cast<int>(sizeof(kOldWorldTypes) / sizeof(kOldWorldTypes[0]));
+struct PosMember {
+    uintptr_t queue = 0;  // the member's queue
+    uintptr_t chr = 0;    // its character back in our world (0: not yet)
+    double back_at = 0;
+    int dropped = 0;      // its updates dropped
+    bool told = false;
+};
 bool g_pos_drain_armed = false;    // the next load starts the world over in every game
 bool g_pos_drain_loading = false;  // ... and it has begun
 double g_pos_drain_armed_at = 0;
-double g_pos_drain_until = 0;      // dropping until then (0: not)
+bool g_pos_draining = false;       // from that load's start until every member's character is back here
 double g_pos_load_end = 0;         // when our load ended (0: not yet)
+double g_pos_first_run = 0;        // our world's first net update after it (0: none yet)
 double g_pos_last_drop = 0;        // when the last packet was dropped
+int g_pos_waiting = -1;            // members with no character here at the last net update after our load
 int g_pos_dropped[kOldWorldKinds] = {};
 int g_pos_dropped_late = 0;        // ... of them after our load
+PosMember g_pos_members[kPosMembers];
+int g_pos_member_count = 0;
 uint8_t g_pos_buf[0x1000];         // the size the game's own pops of these types allow at most
 
 int pop_queued(uintptr_t queue, uint32_t kind) {
@@ -840,31 +870,81 @@ int pop_queued(uintptr_t queue, uint32_t kind) {
     return reinterpret_cast<PopFn>(va(kQueuePop))(queue, kind, g_pos_buf, static_cast<int>(sizeof(g_pos_buf)));
 }
 
-void drop_old_world_packets() {
-    const uintptr_t sess = game::sess_man();
+// The member's queue, as 0x50B540 finds it: the one whose key is the member's.
+uintptr_t member_queue(uintptr_t sess, uintptr_t member) {
+    using KeyFn = uintptr_t (*)(uintptr_t member);
+    const uintptr_t key = reinterpret_cast<KeyFn>(va(kMemberKey))(member);
     uintptr_t head = 0, node = 0;
-    if (!sess || !read_ptr(sess + kSessQueues, &head) || !head || !read_ptr(head, &node)) return;
-    int dropped = 0;
+    if (!key || !read_ptr(sess + kSessQueues, &head) || !head || !read_ptr(head, &node)) return 0;
     for (int guard = 0; node && node != head && guard < 256; ++guard) {
-        uintptr_t queue = 0;
-        if (read_ptr(node + kQueueNodeQueue, &queue) && queue) {
-            for (int k = 0; k < kOldWorldKinds; ++k) {
-                for (int i = 0; i < 4096 && pop_queued(queue, kOldWorldTypes[k]) > 0; ++i) {
-                    ++g_pos_dropped[k];
-                    ++dropped;
-                }
-            }
+        uintptr_t queue = 0, k = 0;
+        if (read_ptr(node + kQueueNodeQueue, &queue) && queue && read_ptr(queue + kQueueKey, &k) && k == key) {
+            return queue;
         }
         if (!read_ptr(node, &node)) break;
     }
+    return 0;
+}
+
+PosMember* pos_member(uintptr_t queue) {
+    for (int i = 0; i < g_pos_member_count; ++i) {
+        if (g_pos_members[i].queue == queue) return &g_pos_members[i];
+    }
+    if (g_pos_member_count >= kPosMembers) return nullptr;
+    PosMember& m = g_pos_members[g_pos_member_count++];
+    m = PosMember{};
+    m.queue = queue;
+    return &m;
+}
+
+int drop_queue(uintptr_t queue) {
+    int dropped = 0;
+    for (int k = 0; k < kOldWorldKinds; ++k) {
+        for (int i = 0; i < 4096 && pop_queued(queue, kOldWorldTypes[k]) > 0; ++i) {
+            ++g_pos_dropped[k];
+            ++dropped;
+        }
+    }
+    return dropped;
+}
+
+void drop_old_world_packets() {
+    const uintptr_t sess = game::sess_man();
+    uintptr_t b = 0, e = 0, wcm = 0;
+    if (!sess || !read_ptr(sess + game::kSessMembersBegin, &b) || !read_ptr(sess + game::kSessMembersEnd, &e) ||
+        e < b) {
+        return;
+    }
+    read_ptr(va(game::kWorldChrManVar), &wcm);
+    const double t = now();
+    const bool loaded = g_pos_load_end != 0;
+    if (loaded && g_pos_first_run == 0) g_pos_first_run = t;
+    int dropped = 0, waiting = 0;
+    using FindPlayerFn = uintptr_t (*)(uintptr_t wcm, uintptr_t member);
+    for (uintptr_t m = b; m < e && (m - b) / game::kSessMemberSize < kPosMembers; m += game::kSessMemberSize) {
+        const uintptr_t queue = member_queue(sess, m);
+        PosMember* pm = queue ? pos_member(queue) : nullptr;
+        if (!pm || pm->chr) continue;
+        const uintptr_t chr = wcm ? reinterpret_cast<FindPlayerFn>(va(kFindPlayer))(wcm, m) : 0;
+        const int n = drop_queue(queue);
+        pm->dropped += n;
+        dropped += n;
+        if (chr && loaded) {
+            pm->chr = chr;
+            pm->back_at = t;
+        } else {
+            ++waiting;
+        }
+    }
+    if (loaded) g_pos_waiting = waiting;
     if (dropped) {
-        g_pos_last_drop = now();
-        if (g_pos_load_end != 0) g_pos_dropped_late += dropped;
+        g_pos_last_drop = t;
+        if (loaded) g_pos_dropped_late += dropped;
     }
 }
 
 void hk_net_update(uintptr_t table, float dt, int frame) {
-    if ((g_pos_drain_armed && g_pos_drain_loading) || (g_pos_drain_until != 0 && now() < g_pos_drain_until)) {
+    if (g_pos_draining) {
         __try {
             drop_old_world_packets();
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -879,35 +959,81 @@ void arm_pos_drain() {
     g_pos_drain_armed_at = now();
 }
 
-void pos_drain_tick() {
-    if (g_pos_drain_until != 0 && now() >= g_pos_drain_until) {
-        const int* d = g_pos_dropped;
-        int total = 0;
-        for (int k = 0; k < kOldWorldKinds; ++k) total += d[k];
-        char late[64] = "";
-        if (g_pos_dropped_late) {
-            std::snprintf(late, sizeof(late), "; %d after our load, the last %.1f s after it", g_pos_dropped_late,
+// Each member's line once its character is back (with its player's name once the session has matched it), then the
+// whole drop's when every member is back, our world ran kPosDrainMost without one, or it did not run again at all.
+void pos_drain_tell(double t) {
+    bool told_all = true;
+    for (int i = 0; i < g_pos_member_count; ++i) {
+        PosMember& m = g_pos_members[i];
+        if (!m.chr || m.told) continue;
+        std::string name;
+        if (session::remote_player_down(m.chr, &name) < 0 && t - m.back_at < kPosNameWait) {
+            told_all = false;
+            continue;
+        }
+        m.told = true;
+        char who[96];
+        if (name.empty()) {
+            std::snprintf(who, sizeof(who), "the character %llX", static_cast<unsigned long long>(m.chr));
+        } else {
+            std::snprintf(who, sizeof(who), "%s's character", name.c_str());
+        }
+        LOG_INFO("[coop] The world started over: %s is back here %.1f s after our load; %d of that player's enemy "
+                 "update(s) dropped until then, none from now on",
+                 who, m.back_at - g_pos_load_end, m.dropped);
+    }
+    const bool all_back = g_pos_first_run != 0 && g_pos_waiting == 0 && told_all;
+    const bool most = g_pos_first_run != 0 && t - g_pos_first_run >= kPosDrainMost;
+    const bool no_run = g_pos_first_run == 0 && t - g_pos_load_end >= kPosDrainNoRun;
+    if (!all_back && !most && !no_run) return;
+    const int* d = g_pos_dropped;
+    int total = 0;
+    for (int k = 0; k < kOldWorldKinds; ++k) total += d[k];
+    char ran[96] = "";
+    if (g_pos_first_run != 0) {
+        const int n = std::snprintf(ran, sizeof(ran), "; our world ran again %.1f s after our load",
+                                    g_pos_first_run - g_pos_load_end);
+        if (g_pos_dropped_late && n > 0 && n < static_cast<int>(sizeof(ran))) {
+            std::snprintf(ran + n, sizeof(ran) - n, ", the last drop %.1f s after it",
                           g_pos_last_drop - g_pos_load_end);
         }
-        LOG_INFO("[coop] The world started over: %d enemy update(s) from before our reload dropped (positions %d, first "
-                 "positions %d, actions %d, health %d, damage %d, bids %d, hand-outs %d%s)",
-                 total, d[0], d[1], d[2], d[3], d[4], d[5], d[6], late);
-        g_pos_drain_until = 0;
     }
+    char end[128];
+    if (all_back) {
+        std::snprintf(end, sizeof(end), "every other player's character is back");
+    } else if (most) {
+        std::snprintf(end, sizeof(end), "%d member(s) still had no character here %.0f s after it: their updates are "
+                      "taken as they come", g_pos_waiting, kPosDrainMost);
+    } else {
+        std::snprintf(end, sizeof(end), "our world did not run again within %.0f s", kPosDrainNoRun);
+    }
+    LOG_INFO("[coop] The world started over: %d enemy update(s) from before our reload dropped (positions %d, first "
+             "positions %d, actions %d, health %d, damage %d, bids %d, hand-outs %d; %d after our load)%s; %s",
+             total, d[0], d[1], d[2], d[3], d[4], d[5], d[6], g_pos_dropped_late, ran, end);
+    g_pos_draining = false;
+}
+
+void pos_drain_tick() {
+    const double t = now();
+    if (g_pos_draining && g_pos_load_end != 0) pos_drain_tell(t);
     if (!g_pos_drain_armed) return;
     if (game::loading()) {
         if (!g_pos_drain_loading) {
             for (int& n : g_pos_dropped) n = 0;
             g_pos_dropped_late = 0;
             g_pos_load_end = 0;
+            g_pos_first_run = 0;
+            g_pos_last_drop = 0;
+            g_pos_waiting = -1;
+            g_pos_member_count = 0;
+            g_pos_draining = true;
         }
         g_pos_drain_loading = true;
     } else if (g_pos_drain_loading && game::player()) {
         g_pos_drain_armed = false;
         g_pos_drain_loading = false;
-        g_pos_load_end = now();
-        g_pos_drain_until = g_pos_load_end + kPosDrainTime;
-    } else if (now() - g_pos_drain_armed_at > 30.0) {
+        g_pos_load_end = t;
+    } else if (t - g_pos_drain_armed_at > 30.0) {
         g_pos_drain_armed = false;  // no load came
     }
 }

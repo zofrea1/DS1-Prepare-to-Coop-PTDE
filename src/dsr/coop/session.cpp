@@ -5100,8 +5100,13 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
 
 // An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
 // host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
-// games whose Steam connection was still being made). The line waits for that Info, at most kTagWaitS, then shows
-// with the tag known by then.
+// games whose Steam connection was still being made). The line waits for that Info and shows the moment it came, at
+// most kTagWaitS, then with the tag known by then; a player who leaves first gets theirs right before the leave's
+// (flush_untagged_arrival). kTagWaitS is how long the game's frames of a player wait for its member here (kHoldFor;
+// PTDE's crossplay.cpp kHoldMs): the player's arrival is in our game only once its game is in ours, over the same
+// Steam link its Info takes. It was 2 s until xc F2 (2026-12-05): a rejoining player's link with ours had to be made
+// again ("P2P ... failed (4)") and its Info came 3.5 s after the host's word, so a Remastered guest showed "d1t1 has
+// joined!" with no tag.
 struct UntaggedArrival {
     uint64_t who;
     const wchar_t* line;
@@ -5109,7 +5114,7 @@ struct UntaggedArrival {
     double until;
 };
 std::vector<UntaggedArrival> g_untagged_arrivals;
-constexpr double kTagWaitS = 2.0;
+constexpr double kTagWaitS = 15.0;
 
 void say_arrival(uint64_t who, const wchar_t* line, const std::wstring& name) {
     const PeerInfo* p = find_peer(who);
@@ -5130,6 +5135,18 @@ void untagged_arrivals_tick() {
             continue;
         }
         say(fmt(it->line, it->name + tag));
+        it = g_untagged_arrivals.erase(it);
+    }
+}
+
+// A player the host says left (kLeft): their arrival's line, if it still waits for their game, goes first.
+void flush_untagged_arrival(uint64_t who) {
+    for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
+        if (it->who != who) {
+            ++it;
+            continue;
+        }
+        say(fmt(it->line, it->name + edition_tag(who)));
         it = g_untagged_arrivals.erase(it);
     }
 }
@@ -10356,6 +10373,7 @@ void on_message(uint64_t from, const uint8_t* data, uint32_t size) {
         case kLeft: {
             PlayerEvent m;
             if (from != g_host || g_role != Role::Guest || !as(&m) || m.who == steam::self()) return;
+            flush_untagged_arrival(m.who);
             say(fmt(m.lost ? (m.invader ? kMsgInvaderLost : kMsgLost) : (m.invader ? kMsgInvaderLeft : kMsgLeft),
                     event_name(m)));
             const uint64_t who = m.who;

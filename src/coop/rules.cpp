@@ -5601,6 +5601,9 @@ constexpr uint32_t kFaFloorOnce = 0x34;
 // collision we stand on keeps loading as it does.
 constexpr uint32_t kFaStreamExtra = 0x44;
 constexpr int kFaStreamExtraSlots = 8;
+// Every floor has the bit from its creation (0xDD65D9), and the game's own read of the collisions for the streaming
+// (0xDD2460, from 0xDE7C30) skips a floor without it as well; for such a floor the view logs "their floor adds
+// nothing to it".
 constexpr uint32_t kHitStreams = 0x78;  // byte: bit 2, the floor adds its groups to the streaming mask (0xDE2AE3)
 void view_loaded_clear() {
     g_view_loaded = 0;

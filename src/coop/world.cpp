@@ -819,58 +819,96 @@ bool install_boss_fog() {
     return patch(kBossFogTest, k, code, sizeof(code));
 }
 
-// ---------------------------------------------------------------- enemy positions from before a reload
-// The other games' enemy positions (packet type 3) wait in the session's queue while our map loads; on the first frame
-// after it the net update (0xE57D01: `do {} while (0xE556F0(table))`, bool stdcall(table), one packet a member a call)
-// takes them all into the table (WorldChrMan+0x2B4: pages [table+8+block*4], a flags byte each at [page+0x1C]; bit 0 a
-// new position, taken once by the character, 0xE55360). Net handles are the same in every load of a map, so after a
-// team wipe a position from another game's last moments of the old world went to our new copy of that enemy. The
-// Taurus Demon stood where it had stood when the team fell, its AI off by its event (11015382) and moved by no game,
-// and its entrance leap from there took it off the bridge to its death (2026-10-25, the host's game, which loaded 0.3 s
-// before the guest's: the guest's game had moved the demon at the end). After a reload that starts the world over in
-// every game (a team wipe, a lost boss fight), the new positions that come in our first 1.5 s are dropped: the
-// enemies stay where the map makes them until the games send positions from the new world.
-constexpr uint32_t kPosReceiveCall = 0x00E57D01;
-constexpr uint32_t kPosReceive = 0x00E556F0;
+// ---------------------------------------------------------------- enemy updates from before a reload
+// The other games' enemy updates wait in the session's queues until our game takes them: one queue a member (the list
+// [SessMan+0xA8], nodes {next, prev, queue}, which 0xD29620 walks for a member's; a queue keeps a list a packet type at
+// +0x2C). The net update (0xE57850, stdcall(table, dt, frame), once a frame from the WorldChrMan update at 0xE41B51)
+// takes their enemy positions (packet 3, 0xE556F0), a joiner's first positions (0x27, 0xE57390), actions (0x21,
+// 0xE555E0), the host's health reports (4, 0xE55A30), the guests' bids (0x14) and the host's hand-outs (0x15); the HP
+// sync takes the guests' damage (0x13, 0xD2F8E0). Each comes out through 0xD2A9B0, which leaves a member's packets of
+// these types in its queue while 0xE3D930 finds no character of that member in our world (0xD293E0: the type needs
+// one). Net handles are the same in every load of a map, so whatever another game sent in its last moments of the old
+// world went to our new copy of that enemy once we took it. After a team wipe the Taurus Demon stood where a guest's
+// game had moved it when the team fell, its AI off by its event (11015382) and moved by no game, and its entrance leap
+// from there took it off the bridge to its death (2026-10-25).
+// The first answer dropped the new positions the table took in our first 1.5 s after a load that starts the world over
+// in every game (a team wipe, a lost boss fight). It had none to drop: they were still in the queue, held for the
+// sender's character, which our session makes again only once that player stands in the new world (2.7 to 3.7 s after
+// our load), and the first net update after that took them all. In the four-PC test of 2026-12-05 (PTDE host,
+// Remastered guests) the host's demon stayed where the last fight left it in 2 of 3 wipes: each time a Remastered
+// guest's game moved it in the 0.76 to 0.94 s its world went on after the host's word, every game logged "0 enemy
+// position(s) dropped", and the mover's character came back in the host's world 1.2 and 2.2 s after the drain ended;
+// the host's copy then stood at the mover's last position from the old world ((28.5, 15.8, -120.2), on the bridge).
+// So from the start of such a load until kPosDrainTime after its end, every member's queued packets of these types are
+// thrown away each frame before the net update. The other games' updates from the old world come within that time (the
+// host's load starts first, the guests' as soon as its word comes); what they send from the new world after it waits
+// for our copy of their character, as before. The enemies stay where the map makes them and go to the games that bid
+// for them in the new world.
+constexpr uint32_t kNetUpdateCall = 0x00E41B51;
+constexpr uint32_t kNetUpdate = 0x00E57850;
+constexpr uint32_t kSessQueues = 0xA8;
+constexpr uint32_t kQueuePop = 0x00D28270;  // eax = the type, stdcall(queue, buffer, size) -> size (0: none that fits)
 constexpr double kPosDrainTime = 1.5;
+// Positions, first positions, actions, health reports, damage, bids, hand-outs.
+constexpr uint32_t kOldWorldTypes[] = {3, 0x27, 0x21, 4, 0x13, 0x14, 0x15};
+constexpr int kOldWorldKinds = static_cast<int>(sizeof(kOldWorldTypes) / sizeof(kOldWorldTypes[0]));
 bool g_pos_drain_armed = false;    // the next load starts the world over in every game
 bool g_pos_drain_loading = false;  // ... and it has begun
 double g_pos_drain_armed_at = 0;
 double g_pos_drain_until = 0;      // dropping until then (0: not)
-int g_pos_dropped = 0;
+double g_pos_load_end = 0;         // when our load ended (0: not yet)
+double g_pos_last_drop = 0;        // when the last packet was dropped
+int g_pos_dropped[kOldWorldKinds] = {};
+int g_pos_dropped_late = 0;        // ... of them after our load
+uint8_t g_pos_buf[0x1000];         // the size the game's own pops of these types allow at most
 
-int clear_new_positions(uint32_t table) {
-    uint32_t n1 = 0;
-    if (!table || !read32(table + 4, &n1) || n1 > 0x20) return 0;
-    int cleared = 0;
-    for (uint32_t i = 0; i < n1; ++i) {
-        uint32_t page = 0, n2 = 0, flags = 0;
-        if (!read32(table + 8 + i * 4, &page) || !page || !read32(page + 8, &n2) || n2 > 0x800 ||
-            !read32(page + 0x1C, &flags) || !flags) {
-            continue;
-        }
-        for (uint32_t k = 0; k < n2; ++k) {
-            uint8_t* f = ptr<uint8_t>(flags + k);
-            if (*f & 1) {
-                *f &= 0xFE;
-                ++cleared;
-            }
-        }
+uint32_t pop_queued(uint32_t queue, uint32_t kind) {
+    const uint32_t fn = kQueuePop;
+    void* to = g_pos_buf;
+    const uint32_t cap = sizeof(g_pos_buf);
+    uint32_t got = 0;
+    __asm {
+        push cap
+        push to
+        push queue
+        mov eax, kind
+        call fn
+        mov got, eax
     }
-    return cleared;
+    return got;
 }
 
-// From the load's start (seen by pos_drain_tick) until kPosDrainTime after its end: the net update may run before our
-// tick in the first frame after the load.
-bool __stdcall hk_pos_receive(uint32_t table) {
-    const bool got = reinterpret_cast<bool(__stdcall*)(uint32_t)>(kPosReceive)(table);
-    if (got && ((g_pos_drain_armed && g_pos_drain_loading) || (g_pos_drain_until != 0 && now() < g_pos_drain_until))) {
+void drop_old_world_packets() {
+    const uint32_t sess = game::sess_man();
+    uint32_t head = 0, node = 0;
+    if (!sess || !read32(sess + kSessQueues, &head) || !head || !read32(head, &node)) return;
+    int dropped = 0;
+    for (int guard = 0; node && node != head && guard < 256; ++guard) {
+        uint32_t queue = 0;
+        if (read32(node + 8, &queue) && queue) {
+            for (int k = 0; k < kOldWorldKinds; ++k) {
+                for (int i = 0; i < 4096 && pop_queued(queue, kOldWorldTypes[k]); ++i) {
+                    ++g_pos_dropped[k];
+                    ++dropped;
+                }
+            }
+        }
+        if (!read32(node, &node)) break;
+    }
+    if (dropped) {
+        g_pos_last_drop = now();
+        if (g_pos_load_end != 0) g_pos_dropped_late += dropped;
+    }
+}
+
+void __stdcall hk_net_update(uint32_t table, float dt, uint32_t frame) {
+    if ((g_pos_drain_armed && g_pos_drain_loading) || (g_pos_drain_until != 0 && now() < g_pos_drain_until)) {
         __try {
-            g_pos_dropped += clear_new_positions(table);
+            drop_old_world_packets();
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
-    return got;
+    reinterpret_cast<void(__stdcall*)(uint32_t, float, uint32_t)>(kNetUpdate)(table, dt, frame);
 }
 
 void arm_pos_drain() {
@@ -881,17 +919,32 @@ void arm_pos_drain() {
 
 void pos_drain_tick() {
     if (g_pos_drain_until != 0 && now() >= g_pos_drain_until) {
-        LOG_INFO("[coop] The world started over: %d enemy position(s) from before our reload dropped", g_pos_dropped);
+        const int* d = g_pos_dropped;
+        int total = 0;
+        for (int k = 0; k < kOldWorldKinds; ++k) total += d[k];
+        char late[64] = "";
+        if (g_pos_dropped_late) {
+            std::snprintf(late, sizeof(late), "; %d after our load, the last %.1f s after it", g_pos_dropped_late,
+                          g_pos_last_drop - g_pos_load_end);
+        }
+        LOG_INFO("[coop] The world started over: %d enemy update(s) from before our reload dropped (positions %d, first "
+                 "positions %d, actions %d, health %d, damage %d, bids %d, hand-outs %d%s)",
+                 total, d[0], d[1], d[2], d[3], d[4], d[5], d[6], late);
         g_pos_drain_until = 0;
     }
     if (!g_pos_drain_armed) return;
     if (game::loading()) {
-        if (!g_pos_drain_loading) g_pos_dropped = 0;
+        if (!g_pos_drain_loading) {
+            for (int& n : g_pos_dropped) n = 0;
+            g_pos_dropped_late = 0;
+            g_pos_load_end = 0;
+        }
         g_pos_drain_loading = true;
     } else if (g_pos_drain_loading && game::player()) {
         g_pos_drain_armed = false;
         g_pos_drain_loading = false;
-        g_pos_drain_until = now() + kPosDrainTime;
+        g_pos_load_end = now();
+        g_pos_drain_until = g_pos_load_end + kPosDrainTime;
     } else if (now() - g_pos_drain_armed_at > 30.0) {
         g_pos_drain_armed = false;  // no load came
     }
@@ -3371,8 +3424,9 @@ bool install() {
     if (!install_boss_fog()) {
         LOG_ERROR("[coop] Boss fogs: the boss-room button test did not match this build (not sealed for invasions)");
     }
-    if (!redirect_call(kPosReceiveCall, kPosReceive, reinterpret_cast<void*>(&hk_pos_receive))) {
-        LOG_ERROR("[coop] Enemy positions: the net update's receive call did not match this build (kept after reloads)");
+    if (!redirect_call(kNetUpdateCall, kNetUpdate, reinterpret_cast<void*>(&hk_net_update))) {
+        LOG_ERROR("[coop] Enemy updates: the WorldChrMan update's net update call did not match this build (those "
+                  "from before a team wipe are kept)");
     }
     if (!redirect_call(kLightCall, kChrLight, reinterpret_cast<void*>(&hk_chr_light))) {
         LOG_ERROR("[coop] Shared light: the character update's light call did not match this build (not shared)");

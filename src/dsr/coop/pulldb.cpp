@@ -39,7 +39,9 @@
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
 // with the game's counts for each area they were written in (the area behind each, pullitems.h), the one we stand in
 // first; a writer's list of its own ends the keeping of one it erased (messages_listed), as its erase (0x798040 ->
-// 0x79D760) took it off the server.
+// 0x79D760) took it off the server. Nothing else ends it: the server kept a player's messages while the player was
+// offline, and the bloodstains and curse statues kept here stay the same way (D84, the user's U2 of 2026-12-04; the
+// Grok review's async #1, which would have stopped them once their writer's link went, is not done).
 // FrpgNetBloodStainDb (FrpgNetManImp + 0xB60, ctor 0x79DF20; PTDE [0x137E204] + 0xB44):
 //  * Our own: at a death 0x79EF80 makes the item (0x79F040 -> 0x79F220: 0x7A1540, its replay compressed by
 //    0x7A18A0), adds it to the items (0x79F340 -> 0x79ECD0) and keeps it in the own list (+0x40; the one before moves
@@ -341,13 +343,40 @@ uint32_t floor_area() {
     return p && read(p + kPlayerFloorArea, &a) ? a : 0;
 }
 
-// The area a linked game's ghost or curse statue goes with here: its own, or none (its whole map) when that is below
-// 0 and not the one we stand in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and
-// Remastered gives some floors of a negative id an area of their own (0x3E56F0, by the map and the collision: m10_00's
-// -12 collisions 0x31 to 0x38 become 100010), so such a PTDE item would never be in the area of a Remastered player
-// standing beside it.
-uint32_t shown_area(uint32_t area, uint32_t here_area) {
-    return static_cast<int32_t>(area) < 0 && area != here_area ? 0 : area;
+// The area a linked game's item goes with here: its own, or none (its whole map) when that is below 0 and not the one
+// we stand in, in the map we are in. A PTDE writer sends its floor's MSB id as it is (PTDE +0x284), and Remastered
+// gives some floors of a negative id an area of their own (0x3E1980 -> 0x3E56F0: a table for each map, keyed by the
+// collision's index in that map, not by the id; m10_00's -12 collisions 0x31 to 0x38 become 100010), so such a PTDE
+// item would never be in the area of a Remastered player standing beside it, and a reader cannot turn the id into
+// that area (xplay24a: a PTDE game's ghosts and bloodstains in m10_01 came with -11010911, no area of m10_01's seven).
+// Ghosts and curse statues went through this from 89c8160; messages and bloodstains from 2026-12-05: up to then a
+// negative PTDE area was an area of its own for them, ranked after ours with a cap of its own (an area's ten messages,
+// eight bloodstains a round), and one negative id in two maps shared one message cap (Grok review, 2026-12-04).
+uint32_t shown_area(uint32_t area, uint32_t map, uint32_t here_area, uint32_t here_map) {
+    return static_cast<int32_t>(area) < 0 && (area != here_area || map != here_map) ? 0 : area;
+}
+
+// The map we are in as FrpgNetManImp keeps it (kNetMapAt), -1 while none.
+uint32_t net_map() {
+    uintptr_t dbs = 0;
+    uint32_t here = 0xFFFFFFFF;
+    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
+    return here;
+}
+
+// A linked game's message or bloodstain that came with an area below 0 (a PTDE floor's own id), in the log: the first
+// 24 of them.
+void note_negative(const char* kind, const uint8_t* data, uint32_t area) {
+    static int lines = 0;
+    if (static_cast<int32_t>(area) >= 0 || area >= 0xFFFFFFFEu || lines >= 24) return;
+    ++lines;
+    const uint64_t author = pullitems::author_id(data + pullitems::kAuthorAt);
+    uint32_t map = 0;
+    std::memcpy(&map, data + pullitems::kMapAt, sizeof(map));
+    LOG_INFO("[coop] Online extras: a %s of %s (%016llx) for m%02u_%02u came with area %d, a PTDE floor's own id (our "
+             "game gives such a floor an area by its collision, which the id does not name): it counts for its whole "
+             "map here", kind, steam::persona(author).c_str(), static_cast<unsigned long long>(author), map >> 24,
+             (map >> 16) & 0xFF, static_cast<int32_t>(area));
 }
 
 // The areas of our own items (pullitems.h), by kind and id (game thread). An item is noted the first time its game's
@@ -586,14 +615,12 @@ int deliver_statues(uintptr_t db) {
             have.insert({pullitems::author_id(author), id});
         }
     });
-    uintptr_t dbs = 0;
-    uint32_t here = 0xFFFFFFFF;
-    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
+    const uint32_t here = net_map();
     const uint32_t here_area = pullitems::area_value(floor_area());
     std::vector<const KeptStatue*> area, ours, others;
     for (const auto& k : g_statues) {
         if (have.count(k.first)) continue;
-        if (const uint32_t a = shown_area(k.second.area, here_area)) {
+        if (const uint32_t a = shown_area(k.second.area, k.second.map, here_area, here)) {
             if (a == here_area) area.push_back(&k.second);
         } else {
             (k.second.map == here ? ours : others).push_back(&k.second);
@@ -660,12 +687,17 @@ uintptr_t add_ghost_item(uintptr_t db, const uint8_t* header, const uint8_t* dat
 // 0x20). The game asks for the area we stand in and the server's list of others near it, which 0x7F1070 fills only
 // online: here it is empty, and every area with stains kept stands in for those, as for messages (deliver): the one
 // we stand in first, then the rest of our map, then the other maps, each area that count. A stain with no area (from
-// a save, or from a build before 2026-12-04) takes that count for its whole map, after the areas of its map. In
-// a851a19 a stain with an area came only while we stood in it, so one just past an area's edge never showed. Those
-// already in the game's list are left out (the add would merge them: 0x79ECD0, the same author and id); the game's
-// update drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area asked for fewer when its map
-// already held stains, as a message area does (0x79B220), so a map holding the count took no new stain while those
-// stayed placed (a placed stain's time does not run, 0x7A1860; our own does not either).
+// a save, or from a build before 2026-12-04; or below 0 and not ours, shown_area) takes that count for its whole map,
+// after the areas of its map. In a851a19 a stain with an area came only while we stood in it, so one just past an
+// area's edge never showed. Those already in the game's list are left out (the add would merge them: 0x79ECD0, the
+// same author and id); the game's update drops others' oldest above its own cap (+0x38). Up to 2026-12-03 an area
+// asked for fewer when its map already held stains, as a message area does (0x79B220), so a map holding the count
+// took no new stain while those stayed placed (a placed stain's time does not run, 0x7A1860; our own does not either).
+// So an area can come to hold more than the count over the rounds, as in the game: the request sets the count once
+// (0x7A0C3A) and puts (area, count) for each area (0x7A0C50), stepping past the placed count 0x79EE00 wrote beside
+// it, which nothing reads; the list's one bound is its total (+0x38, 0x20), others' oldest marked dropped (+0x57) by
+// the update (0x79E440) until it is back at it. The count is the game's for one request, not a cap for an area: Grok's
+// review of 2026-12-04 took it for one, and no cap of eight an area is kept here.
 int deliver_stains(uintptr_t db) {
     if (g_stains.empty()) return -1;
     std::set<std::pair<uint64_t, uint64_t>> have;
@@ -676,19 +708,17 @@ int deliver_stains(uintptr_t db) {
         have.insert({pullitems::author_id(author), id});
     });
     const uint32_t here_area = pullitems::area_value(floor_area());
+    const uint32_t here = net_map();
     std::map<std::pair<uint32_t, uint32_t>, std::vector<const KeptStain*>> groups;  // by map and area (0: none)
     std::map<const KeptStain*, std::pair<uint64_t, uint64_t>> keys;
     for (const auto& k : g_stains) {
         if (have.count(k.first)) continue;
-        groups[{k.second.map, k.second.area}].push_back(&k.second);
+        groups[{k.second.map, shown_area(k.second.area, k.second.map, here_area, here)}].push_back(&k.second);
         keys[&k.second] = k.first;
     }
     const uintptr_t row = network_param();
     const uint32_t per_area = static_cast<uint32_t>(param_int(row, kParamStainArea, 8));
     const int32_t total = param_int(row, kParamStainTotal, 0x20);
-    uintptr_t dbs = 0;
-    uint32_t here = 0xFFFFFFFF;
-    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
     // Our area, our map's other areas, our map's stains with none; then each other map's, those with none last.
     const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) {
         if (g.first != here) return g.second ? 3 : 4;
@@ -747,13 +777,17 @@ int deliver_stains(uintptr_t db) {
 // ([[0x1C8B038] +0x28] +0x398, at most 8, which 0x7F1070 fills only online: here it is empty); every area with
 // messages kept stands in for those here: the one we stand in first, then the rest of our map, then the other maps.
 // An area's count is the game's (0x7977A0): every item whose +0x44 is that area, dropped ones too, our own in the
-// area we wrote them in (+0x44 holds it online; here own_area noted it). A message with no area (from a save, or
-// from a build before 2026-12-04) counts against every item of others in its map, as all did up to 2026-12-04: at
-// most 10 of others in a map of seven areas (m10_01), and from 00:55 in found's xplay21 round on 324725d, while our
-// own counted too, Chimpkusha's own messages in m10_01 held back every one of Warpage's there.
+// area we wrote them in (+0x44 holds it online; here own_area noted it). It is kept by map and area here: the server's
+// areas name their map (m10_01's 101000 to 101210), but a PTDE floor's negative id can be in two maps. A message with
+// no area (from a save, or from a build before 2026-12-04; or below 0 and not ours, shown_area) counts against every
+// item of others in its map, as all did up to 2026-12-04: at most 10 of others in a map of seven areas (m10_01), and
+// from 00:55 in found's xplay21 round on 324725d, while our own counted too, Chimpkusha's own messages in m10_01 held
+// back every one of Warpage's there. Our own count only in their own area since fca68ed and the area redo (cb3a9a9),
+// as the game's count does; xplay22i saw the cap of ten hold with ours counted (TESTPLAN, the by-area section).
 int deliver(uintptr_t db) {
     std::set<std::pair<uint64_t, uint64_t>> have;
-    std::map<uint32_t, uint32_t> in_area, in_map;  // the game's items by area (ours too), and others' by map
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> in_area;  // the game's items by map and area (ours too)
+    std::map<uint32_t, uint32_t> in_map;                         // others' by map
     each_value(db + kMsgItemsHead, [&](uintptr_t item) {
         uint8_t author[16];
         uint64_t id = 0;
@@ -769,25 +803,23 @@ int deliver(uintptr_t db) {
         } else {
             ++in_map[map];
         }
-        if (area) ++in_area[area];
+        if (area) ++in_area[{map, area}];
     });
     if (g_kept.empty()) return -1;
+    const uint32_t here = net_map();
+    const uint32_t here_area = pullitems::area_value(floor_area());
     std::map<std::pair<uint32_t, uint32_t>, std::vector<const Kept*>> groups;  // by map and area (0: none)
     for (const auto& k : g_kept) {
         if (have.count(k.first)) continue;
         uint32_t map = 0;
         std::memcpy(&map, k.second.data + pullitems::kMapAt, sizeof(map));
-        groups[{map, k.second.area}].push_back(&k.second);
+        groups[{map, shown_area(k.second.area, map, here_area, here)}].push_back(&k.second);
     }
     const uintptr_t row = network_param();
     const uint32_t best = param_count(row, kParamListBest, 3), more = param_count(row, kParamListMore, 2);
     const uint32_t cap = param_count(row, kParamAreaCap, 10);
     int32_t total = 0;
     if (!row || !read(row + kParamListTotal, &total) || total <= 0 || total > 1000) total = 40;
-    uintptr_t dbs = 0;
-    uint32_t here = 0xFFFFFFFF;
-    if (read_ptr(va(kNetDbsVar), &dbs) && dbs) read(dbs + kNetMapAt, &here);
-    const uint32_t here_area = pullitems::area_value(floor_area());
     // Our area, our map's other areas, our map's messages with none; then each other map's, those with none last.
     const auto rank = [&](const std::pair<uint32_t, uint32_t>& g) {
         if (g.first != here) return g.second ? 3 : 4;
@@ -801,7 +833,7 @@ int deliver(uintptr_t db) {
     std::string where;
     for (const auto& g : order) {
         if (added >= total) break;
-        const uint32_t holds = g.second ? in_area[g.second] : in_map[g.first];
+        const uint32_t holds = g.second ? in_area[g] : in_map[g.first];
         const uint32_t room = cap > holds ? cap - holds : 0;
         uint32_t n = (std::min)(best + more, room);
         n = (std::min)(n, static_cast<uint32_t>(total - added));
@@ -816,7 +848,7 @@ int deliver(uintptr_t db) {
             if (!add_record(db, record)) continue;
             ++in;
             ++in_map[g.first];
-            if (g.second) ++in_area[g.second];
+            if (g.second) ++in_area[g];
         }
         if (!in) continue;
         added += static_cast<int>(in);
@@ -1098,6 +1130,7 @@ void message_received(const uint8_t* data, size_t size, uint32_t seq) {
     k.arrived = now();
     k.seq = seq;
     k.area = pullitems::message_area(data, size);
+    note_negative("message", data, k.area);
     // As many as the game's own list keeps (+0x38); the oldest go first.
     uint32_t cap = 0x80;
     if (const uintptr_t db = message_db()) {
@@ -1209,6 +1242,7 @@ void stain_received(const uint8_t* data, size_t size) {
     std::memcpy(k.record.data() + kStainRecordSizeAt, &packed, sizeof(packed));
     std::memcpy(&k.map, data + pullitems::kMapAt, sizeof(k.map));
     k.area = pullitems::stain_area(data, size);
+    note_negative("bloodstain", data, k.area);
     k.arrived = now();
     while (g_stains.size() > kStainsKept) {
         auto oldest = g_stains.begin();
@@ -1416,7 +1450,10 @@ int deliver_ghosts(uintptr_t db, bool areas) {
 GhostFate ghost_received(const uint8_t* data, size_t size) {
     const uintptr_t db = ghost_db();
     if (!db || g_ghosts_off) return GhostFate::kTurnedDown;
-    const uint32_t area = shown_area(pullitems::stain_area(data, size), pullitems::area_value(floor_area()));
+    uint32_t map = 0;
+    std::memcpy(&map, data + pullitems::kMapAt, sizeof(map));
+    const uint32_t area =
+        shown_area(pullitems::stain_area(data, size), map, pullitems::area_value(floor_area()), net_map());
     if (!area && lists_open()) return hand_ghost(db, data, size) ? GhostFate::kIn : GhostFate::kTurnedDown;
     WaitingGhost& g = g_ghosts_waiting[pullitems::author_id(data + pullitems::kAuthorAt)];
     g.data.assign(data, data + size);

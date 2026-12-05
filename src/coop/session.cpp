@@ -4476,8 +4476,8 @@ bool try_next_world(const char* why) {
     return true;
 }
 
-// A lobby's data has reached us: every world lobby of ours carries its version keys from 1.0.0 on ("ptdesc_ver", from
-// 1.1.0 "ptdesc_proto" too). Steam sends the keys an owner sets in one batch a moment after the last of them, so a lobby
+// A lobby's data has reached us: every world lobby of ours carries its version keys from 1.0.0 on ("ptdesc_ver", later
+// "ptdesc_proto" too). Steam sends the keys an owner sets in one batch a moment after the last of them, so a lobby
 // made a moment ago can be entered before they come; a search's lobbies come with theirs.
 bool lobby_data_in(uint64_t lobby) {
     return !steam::lobby_data(lobby, "ptdesc_proto").empty() || !steam::lobby_data(lobby, "ptdesc_ver").empty();
@@ -5185,15 +5185,15 @@ std::wstring tag_first_sentence(std::wstring line, const std::wstring& tag) {
     return line;
 }
 
-// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the
-// host, and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two
-// games whose Steam connection was still being made). The line waits for that Info and shows the moment it came, at
-// most kTagWaitS, then with the tag known by then; a player who leaves first gets theirs right before the leave's
-// (flush_untagged_arrival). kTagWaitS is how long the game's frames of a player wait for its member here (crossplay.cpp
-// kHoldMs; Remastered's kHoldFor): the player's arrival is in our game only once its game is in ours, over the same
-// Steam link its Info takes. It was 2 s until xc F2 (2026-12-05): a rejoining player's link with ours had to be made
-// again ("P2P ... failed (4)") and its Info came 3.5 s after the host's word, so a Remastered guest showed "d1t1 has
-// joined!" with no tag.
+// An arrival's line that waits for the player's game (edition_tag). A guest hears that a fellow arrived from the host,
+// and the fellow's own first Info, which names its game, can come a moment later (xplay21b: 0.1 s later, two games
+// whose Steam connection was still being made). The line waits for that Info and shows the moment it came (an older
+// game's names no game: no tag), at most kTagWaitS, then with the tag known by then; a player who leaves first gets
+// theirs right before the leave's (flush_untagged_arrival). kTagWaitS is how long the game's frames of a player wait
+// for its member here (crossplay.cpp kHoldMs; Remastered's kHoldFor): the player's arrival is in our game only once its
+// game is in ours, over the same Steam link its Info takes. It was 2 s until xc F2 (2026-12-05): a rejoining player's
+// link with ours had to be made again ("P2P ... failed (4)") and its Info came 3.5 s after the host's word, so a
+// Remastered guest showed "d1t1 has joined!" with no tag.
 struct UntaggedArrival {
     uint64_t who;
     const wchar_t* line;
@@ -5217,7 +5217,9 @@ void untagged_arrivals_tick() {
     if (g_role == Role::None) g_untagged_arrivals.clear();
     for (auto it = g_untagged_arrivals.begin(); it != g_untagged_arrivals.end();) {
         const std::wstring tag = edition_tag(it->who);
-        if (tag.empty() && now() < it->until) {
+        const PeerInfo* p = find_peer(it->who);
+        const bool info = p && p->pos_at > 0;  // their Info came (a game older than 2.9.0 names none: no tag)
+        if (tag.empty() && !info && now() < it->until) {
             ++it;
             continue;
         }

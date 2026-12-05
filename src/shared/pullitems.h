@@ -30,9 +30,11 @@ constexpr size_t kMessageSize = 0x34;
 // [0x1C8B038] +0x154, which 0x7F6510 copies from PlayerIns +0x358, the floor's collision as SetFloor (0x326B50) set
 // it: its MSB id (type data +0x38), a negative one looked up in Remastered's own tables (0x3E1980 -> 0x3E56F0, by the
 // map and the collision's index). PTDE's items have none. So each sender puts behind an item the area of the floor
-// its player stood on when the item first showed in its game's own list: Remastered PlayerIns +0x358, PTDE +0x284 (the
-// MSB id as it is, 0xDD6720; PTDE has no such tables, so a negative id stays itself). An item with none (not known, or
-// from a build before 2026-12-04) counts for its whole map.
+// its player stood on when the item first showed in its game's own list: Remastered PlayerIns +0x358, PTDE the same
+// worked out from its floor's collision (PTDE's +0x284 is the MSB id as it is, 0xDD6720: PTDE has no such tables, so
+// from 2026-12-05 it looks one below 0 up in floorareas.h, by the collision's index; before, a negative id went as it
+// was). An item with none (not known, or from a build before 2026-12-04) counts for its whole map, and so does one
+// below 0 that is not the area the reader stands in (Remastered pulldb's shown_area).
 constexpr size_t kAreaSize = 4;
 constexpr size_t kAreaAt = kMessageSize;
 constexpr size_t kMessageWithArea = kMessageSize + kAreaSize;

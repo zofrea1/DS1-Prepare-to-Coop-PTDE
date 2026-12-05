@@ -158,7 +158,10 @@ bool wait_patching() {
 DWORD WINAPI refusal_box(void*) {
     std::string text = "Prepare to Co-op is off for this run:\n\n" + g_refusal +
                        "\n\nThe game runs as with the FPS Unlock alone. See DSR-FPS-Unlock.log next to the game.";
-    MessageBoxA(nullptr, text.c_str(), "Prepare to Co-op Edition", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    // MB_TOPMOST: the game's window comes up over a box from this thread and keeps the foreground, so without it the
+    // box opened behind the game where the player never saw it (RC6 test, xa F1).
+    MessageBoxA(nullptr, text.c_str(), "Prepare to Co-op Edition",
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
     return 0;
 }
 

@@ -55,6 +55,7 @@ constexpr uintptr_t kChrNetHandle = 0xDC;   // PTDE 0x78
 constexpr uintptr_t kChrManip = 0x70;       // PTDE 0x2C
 constexpr uintptr_t kChrOwnAi = 0x570;      // PTDE 0x410
 constexpr uintptr_t kChrNetAi = 0x578;      // PTDE 0x414
+constexpr uintptr_t kChrRate = 0x164;       // PTDE 0xF4: the update rate, -1 = not run here
 constexpr double kMatchWindow = 1.0;  // a report and its copy's birth at most this far apart
 constexpr int kMaxLines = 60;
 
@@ -78,7 +79,10 @@ std::vector<Birth> g_own;     // ours, reported on the next frame
 std::vector<Birth> g_copies;  // the others' in our game, waiting for their report
 std::vector<Pending> g_pending;
 bool g_active = false;
-int g_lines = 0;
+// Lines logged, [0] for enemies' bullets and [1] for the players': apart, as an enemy's casts spent the one budget
+// before a player's spell came (xplay24a 1.7: the 60 lines were gone by 14:42 in both games).
+int g_lines[2] = {};
+int g_late_lines[2] = {};
 long g_sent = 0, g_applied = 0, g_late = 0;
 using InitFn = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 
@@ -205,12 +209,13 @@ void hk_init(uintptr_t bullet, uintptr_t emitter, uintptr_t target, uintptr_t ar
     }
 }
 
-// Our bullet's report: its launch, and its target as the other games know it.
-bool report(const Birth& b, double t, Aim* a) {
+// Our bullet's report: its launch, and its target as the other games know it (`handle`: its target's handle here).
+bool report(const Birth& b, double t, Aim* a, uint32_t* handle) {
     uint8_t block[0x40] = {};
     if (!live(b) || !rd(b.bullet + kTarget, block, sizeof(block))) return false;
     uint32_t th = 0;
     std::memcpy(&th, block, 4);
+    *handle = th;
     std::memcpy(a->offset, block + 0x10, 16);
     std::memcpy(a->point, block + 0x20, 16);
     if (th == 0xFFFFFFFF && no_point(a->point)) return false;  // not aimed: every game's copy leaves the same way
@@ -278,8 +283,8 @@ void apply(const Birth& c, const Aim& a, double t) {
         launch = wr(c.bullet + kQuat, a.quat, 16) && wr(c.bullet + kVel, a.vel, 12) && wr(c.bullet + kVel2, a.vel, 12);
     }
     ++g_applied;
-    if (g_lines < kMaxLines) {
-        ++g_lines;
+    if (g_lines[c.enemy ? 0 : 1] < kMaxLines) {
+        ++g_lines[c.enemy ? 0 : 1];
         char who[40];
         if (c.enemy) {
             std::snprintf(who, sizeof(who), "enemy net %u", static_cast<unsigned>(c.net));
@@ -293,6 +298,36 @@ void apply(const Birth& c, const Aim& a, double t) {
                         : (a.kind ? "the caster's target is not in our world" : "kept its target"),
                  launch ? ", launched as the caster's" : ", its launch kept", off, sc, sa, t - c.born, a.age,
                  had != 0xFFFFFFFF ? " (it had a target of its own)" : "");
+    }
+}
+
+// Where the caster of a report that found no copy is in our game. Each game makes its own copy of a bullet from its
+// own copy of the caster (an enemy's, from the animation it plays here): a caster our game does not have, or does not
+// run (update rate -1, far from our player), makes none here. Such lines come in sessions of one edition too (xplay24b,
+// PTDE only: bullet 25500 three times; Remastered-only runs xplay10 and xplay15b), with no fault of the report's.
+void caster_here(const Pending& p, char* out, size_t n) {
+    uintptr_t chr = 0;
+    if (p.aim.caster == 1) {
+        chr = rules::chr_by_net_handle(p.aim.caster_net);
+    } else {
+        for (const auto& r : party::remotes()) {
+            if (r.steam_id == p.from && r.chr) chr = r.chr;
+        }
+    }
+    if (!chr) {
+        std::snprintf(out, n, "not in our game");
+        return;
+    }
+    int32_t rate = 0;
+    rd(chr + kChrRate, &rate, 4);  // the update rate (WorldChrMan's pass; PTDE 0xE3F8D7): -1 not run here
+    game::Vec3 c{}, me{};
+    float angle = 0;
+    if (game::chr_position(chr, &c) && game::position(&me, &angle)) {
+        const float d[3] = {c.x - me.x, c.y - me.y, c.z - me.z};
+        std::snprintf(out, n, "%.0f m from us, update rate %d%s", length(d), static_cast<int>(rate),
+                      rate < 0 ? ", not run here" : "");
+    } else {
+        std::snprintf(out, n, "update rate %d", static_cast<int>(rate));
     }
 }
 
@@ -323,14 +358,25 @@ void tick(bool active, void (*send)(const Aim& aim)) {
     }
     for (const Birth& b : own) {
         Aim a;
-        if (!report(b, t, &a)) continue;
+        uint32_t th = 0xFFFFFFFF;
+        if (!report(b, t, &a, &th)) continue;
         if (send) send(a);
         ++g_sent;
-        if (g_lines < kMaxLines) {
-            ++g_lines;
-            LOG_INFO("[coop] Bullet %d%s: %s left aimed at %s, the others told (velocity %.2f %.2f %.2f)", a.param,
+        if (g_lines[b.enemy ? 0 : 1] < kMaxLines) {
+            ++g_lines[b.enemy ? 0 : 1];
+            // Aimed at a point: no character as its target (a point of its own), or a target handle that names no
+            // enemy or player here.
+            char why[112] = "";
+            if (!a.kind && th != 0xFFFFFFFF) {
+                std::snprintf(why, sizeof(why), "; its target handle %08X names no enemy or player here", th);
+            } else if (!a.kind) {
+                std::snprintf(why, sizeof(why), "; no character as its target, its point (%.1f, %.1f, %.1f)",
+                              a.point[0], a.point[1], a.point[2]);
+            }
+            LOG_INFO("[coop] Bullet %d%s: %s left aimed at %s, the others told (velocity %.2f %.2f %.2f)%s", a.param,
                      b.enemy ? " of an enemy we move" : "", b.enemy ? "it" : "ours",
-                     a.kind == 1 ? "an enemy" : (a.kind == 2 ? "a player" : "a point"), a.vel[0], a.vel[1], a.vel[2]);
+                     a.kind == 1 ? "an enemy" : (a.kind == 2 ? "a player" : "a point"), a.vel[0], a.vel[1], a.vel[2],
+                     why);
         }
     }
     std::lock_guard<std::mutex> lock(g_lock);
@@ -349,9 +395,15 @@ void tick(bool active, void (*send)(const Aim& aim)) {
             break;
         }
         if (done || t - p.at > kMatchWindow) {
-            if (!done && ++g_late <= 10) {
-                LOG_INFO("[coop] Bullet %d of %016llX: its report found no copy of it here within %.1f s",
-                         p.aim.param, static_cast<unsigned long long>(p.from), kMatchWindow);
+            if (!done) ++g_late;
+            if (!done && ++g_late_lines[p.aim.caster == 1 ? 0 : 1] <= 10) {
+                char who[32] = " (their character)", where[96];
+                if (p.aim.caster == 1) {
+                    std::snprintf(who, sizeof(who), " (enemy net %u)", static_cast<unsigned>(p.aim.caster_net));
+                }
+                caster_here(p, where, sizeof(where));
+                LOG_INFO("[coop] Bullet %d of %016llX%s: its report found no copy of it here within %.1f s (the caster "
+                         "here: %s)", p.aim.param, static_cast<unsigned long long>(p.from), who, kMatchWindow, where);
             }
             g_pending.erase(g_pending.begin() + static_cast<long>(i));
         } else {

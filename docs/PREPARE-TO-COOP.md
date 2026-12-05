@@ -503,7 +503,11 @@ part of the way through the guest's second fight (2026-10-23). While a co-op tea
 them its hurt enemies (message 28: the net handle `chr+0x78` = block << 11 | place, which the game's own HP and
 damage sync use to name a character in every game, with HP and max HP), and the reload that keeps the world puts
 each one down to the same share of its max HP once the scaling of its health is in place (the host takes the lowest
-share any guest reports). Health only goes down this way, and only within 20 s of the reload.
+share any guest reports). Health only goes down this way. An enemy the game does not have ready at once (its map
+block not loaded, or the scaling of its health not in place yet) waits as long as the world is kept (2.9.0; up to
+2.8.0 only 20 s, so a skeleton 60 m from Vamos's bonfire stood whole for a guest who respawned there): until a rest,
+our next load that starts the world over, or its death here, and a further kept load (another death, the Death
+Knell) carries the ones still waiting into its own list.
 
 The scaling of an enemy's health is an effect, and the game works an enemy's max HP out of its effects only while it
 updates that enemy: one far from the player of that game (its update rate) kept its unscaled max HP with the effect

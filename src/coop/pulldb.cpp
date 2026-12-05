@@ -22,11 +22,14 @@
 //    (session.cpp counts it, netlog::extra_arrived).
 //  * A linked PTDE game's messages come again with its node packets every 20 s or so, and its item's 300 s
 //    (0xBDD930: they run only while it is neither placed nor kept for a rating; a merge does not reset them) end it
-//    once that game stops sending it: erased, or the game gone. A Remastered game's message is kept here and handed
-//    over again every 20 s (messages_again) while its writer's game is there (the game that brought its list of its
-//    own, sent every 120 s, or a message still linked, and that within 300 s), and kept no longer once that list
-//    leaves it out (messages_listed). Up to 2026-12-03 it came once: our game's copy went after 300 s away from it
-//    and never came back.
+//    once that game stops sending it: erased, or the game gone. A Remastered game's message is kept here, as
+//    FromSoftware's server kept a Remastered player's messages, and handed over again every 20 s (messages_again),
+//    also once its writer's game is gone (D84, the user's U2 of 2026-12-04: online extras stay when their writer goes
+//    offline, as in the native game); it is kept no longer once its writer's list of its own leaves it out
+//    (messages_listed: erased, or the oldest of seven), as the server dropped an erased one, or once newer ones push it
+//    past the kMessagesKept newest. Up to 2026-12-03 it came once: our game's copy went after 300 s away from it and
+//    never came back. From then to 2026-12-05 the hand-over stopped for a writer whose game was not linked, or from
+//    whom nothing had come for 300 s (kWriterGone), so its messages went 300 s after we left their map.
 // FrpgNetBloodStainDb ([0x137E204] + 0xB44, ctor 0xBDAF20; Remastered +0xB60):
 //  * Our own: at a death (0xE50A20, the replay recorded: 0x9E + 0x10 a frame, 0xE44D30, the look 0xBFC530) the gate
 //    0xBDB7F0 (FrpgNetManImp +8, not +0x9DF, not +0x9DD) hands it to 0xBDB700, which keeps only the newest in the
@@ -207,21 +210,14 @@ bool receive(uint32_t slot1, uint32_t db, Packet* p) {
 // The Remastered games' statues, newest last (game thread).
 std::vector<std::vector<uint8_t>> g_statues;
 
-// The Remastered games' messages (game thread), by (author, id), and for each writer when its list of its own or a
-// message last came, and from which linked game.
+// The Remastered games' messages (game thread), by (author, id).
 struct KeptMessage {
     uint8_t data[kMessageSize];
     uint32_t seq;  // its NetExtra seq: its writer's counter
     ULONGLONG arrived;
 };
-struct Writer {
-    ULONGLONG heard;
-    uint64_t via;
-};
 std::map<std::pair<uint64_t, uint64_t>, KeptMessage> g_messages;
-std::map<uint64_t, Writer> g_writers;      // only writers with kept messages
-constexpr size_t kMessagesKept = 0x40;     // as the statues (kStatuesKept)
-constexpr ULONGLONG kWriterGone = 300000;  // ms with nothing from a writer's game: it is not there any more
+constexpr size_t kMessagesKept = 0x40;  // as the statues (kStatuesKept), within the game's own list (+0x2C, 0x80)
 
 bool put_message(uint32_t db, const uint8_t* data) {
     uint8_t buf[kMessageSize + 4] = {};  // and the own request's four more bytes, as the node packet has them
@@ -506,7 +502,7 @@ void note_own_areas() {
     }
 }
 
-bool add_message(const uint8_t* data, uint32_t seq, uint64_t via) {
+bool add_message(const uint8_t* data, uint32_t seq) {
     const uint32_t db = message_db();
     if (!db) return false;
     const uint64_t author = pullitems::author_id(data + pullitems::kAuthorAt);
@@ -516,7 +512,6 @@ bool add_message(const uint8_t* data, uint32_t seq, uint64_t via) {
     std::memcpy(k.data, data, kMessageSize);
     k.seq = seq;
     k.arrived = GetTickCount64();
-    g_writers[author] = Writer{k.arrived, via};
     while (g_messages.size() > kMessagesKept) {
         auto oldest = g_messages.begin();
         for (auto it = g_messages.begin(); it != g_messages.end(); ++it) {
@@ -527,10 +522,7 @@ bool add_message(const uint8_t* data, uint32_t seq, uint64_t via) {
     return put_message(db, data);
 }
 
-void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n, uint64_t via) {
-    const auto w = g_writers.find(author);
-    if (w == g_writers.end()) return;  // none of its messages kept
-    w->second = Writer{GetTickCount64(), via};
+void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n) {
     int gone = 0;
     for (auto it = g_messages.begin(); it != g_messages.end();) {
         // One sent after the list (its seq the newer) is not one the list could name.
@@ -549,35 +541,28 @@ void messages_listed(uint64_t author, uint32_t seq, const uint64_t* ids, int n, 
     }
 }
 
-int messages_again(const std::set<uint64_t>& linked) {
+int messages_again() {
     const uint32_t db = message_db();
     if (!db) return 0;
-    static std::set<uint64_t> away;  // the writers whose pause was logged, until handed again
-    static int lines = 0;
-    const ULONGLONG t = GetTickCount64();
-    for (auto it = g_writers.begin(); it != g_writers.end();) {  // those with no kept message left
-        auto m = g_messages.lower_bound(std::make_pair(it->first, uint64_t{0}));
-        it = (m == g_messages.end() || m->first.first != it->first) ? g_writers.erase(it) : std::next(it);
-    }
     int n = 0;
-    std::map<uint64_t, int> paused;
+    std::set<uint64_t> writers;
     for (const auto& [key, k] : g_messages) {
-        const Writer& w = g_writers[key.first];
-        if (!linked.count(w.via) || t - w.heard > kWriterGone) {
-            ++paused[key.first];
-            continue;
-        }
-        away.erase(key.first);
+        writers.insert(key.first);
         n += put_message(db, k.data) ? 1 : 0;
     }
-    for (const auto& [writer, count] : paused) {
-        if (!away.insert(writer).second || ++lines > 40) continue;
-        const Writer& w = g_writers[writer];
-        LOG_INFO("[net] %s's game (%016llx) is not there any more (%s): its %d message(s) are handed to our game no "
-                 "more, and our game's copies go at their own time (handed again if its game comes back)",
-                 steam::persona(writer).c_str(), static_cast<unsigned long long>(writer),
-                 linked.count(w.via) ? "nothing from it for 300 s, not even its list of its own messages"
-                                     : "the game its messages came from is not linked", count);
+    // A line when the count kept changes, else every 5 minutes while some are kept (at most 60).
+    static size_t told = 0;
+    static ULONGLONG told_at = 0;
+    static int lines = 0;
+    const ULONGLONG t = GetTickCount64();
+    if (!g_messages.empty() && (g_messages.size() != told || t - told_at >= 300000) && lines < 60) {
+        ++lines;
+        told = g_messages.size();
+        told_at = t;
+        LOG_INFO("[net] Remastered players' messages: %u kept from %u writer(s), %d handed to our game again; they "
+                 "stay while their writers' games are gone too (D84), until a writer's list of its own leaves one out "
+                 "or newer ones push the oldest past %u", static_cast<unsigned>(g_messages.size()),
+                 static_cast<unsigned>(writers.size()), n, static_cast<unsigned>(kMessagesKept));
     }
     return n;
 }

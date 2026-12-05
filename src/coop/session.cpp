@@ -7803,9 +7803,9 @@ void sync_ptde_fellows() {
 //    message database as a linked game's kind-0 node packet (pulldb::add_message) and is passed on as an event is.
 //    The list of our own messages' ids (pullitems::kOwnListKind) goes too, when it changes and every 120 s while a
 //    character is loaded, so a Remastered game keeps no longer one we erased (send_own_list). A Remastered game's
-//    message is kept and handed to our game again every 20 s while its writer's game is there, as a linked PTDE
-//    game's node packets bring its messages again (pulldb::messages_again); its writer's list ends that for one it
-//    no longer names (pulldb::messages_listed), and is passed on.
+//    message is kept and handed to our game again every 20 s, as a linked PTDE game's node packets bring its
+//    messages again (pulldb::messages_again), also once its writer's game is gone, as FromSoftware's server kept it
+//    (D84); its writer's list ends that for one it no longer names (pulldb::messages_listed), and is passed on.
 //  * Our game's bloodstain (pulldb::own_stain: the last one, its replay inflated once and stored) goes as our messages
 //    do; a Remastered game's, checked whole (pullitems::stain_ok), goes into the bloodstain database as a linked
 //    game's kind-0 node packet (pulldb::add_stain) and is passed on. Between PTDE games the node network carries them.
@@ -8311,7 +8311,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             return;
         }
-        const bool ok = pulldb::add_message(body, m.seq, from);
+        const bool ok = pulldb::add_message(body, m.seq);
         netlog::extra_arrived("BloodMessage");
         if (++lines <= 40) {
             uint32_t map = 0;
@@ -8342,7 +8342,7 @@ void on_extra(uint64_t from, const uint8_t* data, uint32_t size) {
             }
             return;
         }
-        pulldb::messages_listed(m.origin, m.seq, ids, n, from);
+        pulldb::messages_listed(m.origin, m.seq, ids, n);
         if (m.hops == 0) return;
         AcquireSRWLockShared(&g_link_lock);
         const std::set<uint64_t> targets = g_extra_targets;
@@ -8680,7 +8680,7 @@ void carry_statues(const std::set<uint64_t>& targets) {
     if (now() - again >= 20.0) {
         again = now();
         pulldb::statues_again();
-        pulldb::messages_again(targets);
+        pulldb::messages_again();
     }
     if (targets.empty() || own_items_wait()) return;  // PTDE players only: the node network carries them
     const uint64_t me = steam::self();

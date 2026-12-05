@@ -39,7 +39,9 @@
 // Here the linked games' messages are kept (as the server kept them) and handed to 0x7984E0 at the game's interval,
 // with the game's counts for each area they were written in (the area behind each, pullitems.h), the one we stand in
 // first; a writer's list of its own ends the keeping of one it erased (messages_listed), as its erase (0x798040 ->
-// 0x79D760) took it off the server.
+// 0x79D760) took it off the server. Nothing else ends it: the server kept a player's messages while the player was
+// offline, and the bloodstains and curse statues kept here stay the same way (D84, the user's U2 of 2026-12-04; the
+// Grok review's async #1, which would have stopped them once their writer's link went, is not done).
 // FrpgNetBloodStainDb (FrpgNetManImp + 0xB60, ctor 0x79DF20; PTDE [0x137E204] + 0xB44):
 //  * Our own: at a death 0x79EF80 makes the item (0x79F040 -> 0x79F220: 0x7A1540, its replay compressed by
 //    0x7A18A0), adds it to the items (0x79F340 -> 0x79ECD0) and keeps it in the own list (+0x40; the one before moves

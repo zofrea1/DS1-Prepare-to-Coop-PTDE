@@ -43,7 +43,9 @@ bool keeps_world();
 // down stood at full health in the fallen player's game only, while the other games went on from where it was
 // (2026-10-23: the Black Knight the guest had hit stood whole for the guest after its death, and died in the
 // host's game part of the way through the guest's fight). While a teammate is down each game sends them its hurt
-// enemies (net handle, HP, max HP), as with the dead, and the reload that keeps the world puts that health back.
+// enemies (net handle, HP, max HP), as with the dead, and the reload that keeps the world puts that health back:
+// each enemy's once our game has it with its co-op scaling in place, however far it is (its wounds last in the other
+// games until a rest), and only up to a rest or our next load that starts the world over.
 std::vector<uint8_t> build_hurt();
 void note_hurt(uint64_t from, bool from_host, const uint8_t* data, size_t size);
 

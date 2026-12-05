@@ -6255,6 +6255,13 @@ bool ai_off_here(uint32_t chr) {
 // (0xE6D250 says nothing at all for an enemy that game does not update), so none of them adds an enemy to the bidding;
 // they only order the games that already bid: a nearer standing player's game always wins, and the enemy is never left
 // with no game.
+// An enemy no game updates (its rate below -1: out of every player's reach) gets no bid from any game (0xE6D250 returns
+// 0 for it, 0xE40A20 adds none) and so belongs to no game: each shows it as moved by another game, and it stands where
+// it was until a player's game updates it again and takes it at the session host's next hand-out. That is the game's
+// own rule, and a solo game does the same in effect (its own enemy, not updated while out of its player's reach).
+// 2026-10-18: a boss stood still about 80 s after the guest fell beside it while the host walked back from far away;
+// the fallen guest's game, which updates the world around the teammate its camera follows (SpectateStreaming), does not
+// update it either. A boss the fall would leave in mid-air keeps its fight's game (kHeldBosses).
 // When the copies sleep in both games, both bid the same, and the enemy went back and forth between them at every
 // hand-out: the Asylum Demon on its perch and the Stray Demon below changed hands every 1 to 5 s for the whole session
 // (2026-11-02, two players in the Asylum). The game that moves it keeps it on a tie.

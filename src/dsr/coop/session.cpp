@@ -7575,13 +7575,24 @@ void group_tick() {
                 // saying they are out (one
                 // still invading after we came home waits on), and is let go after kGroupQuietFor without a word from
                 // them, counted from our world's opening at the earliest.
+                // Back is arrived in our world (their kArrived, "has joined!"), as their own side says "back in the
+                // host's world" only there. One in our lobby or let in is on its way (knocking, loading): no lobby
+                // for them, and no silence counted (their kGroupHere ends as they head back). Up to 2.9.0's test
+                // builds one in our lobby counted as back: a knock we refused ended the gathering at the refusal
+                // (xc F4, 2026-12-05: "the whole group is back in our world" as a Remastered host refused its PTDE
+                // guest), and each knock we let in ended it about 5 s before the player arrived.
                 const std::vector<uint64_t> in_lobby = steam::lobby_members(g_lobby);
                 const bool resend = now() - g_group.back_sent >= kGroupBackResend;
                 if (resend) g_group.back_sent = now();
                 int waiting = 0, lost = 0;
                 for (uint64_t id : g_group.members) {
-                    if (id == steam::self() || admitted(id)) continue;
-                    if (std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end()) continue;
+                    if (id == steam::self()) continue;
+                    const PeerInfo* p = find_peer(id);
+                    if (admitted(id) && p && p->arrived_at > 0) continue;  // back
+                    if (admitted(id) || std::find(in_lobby.begin(), in_lobby.end(), id) != in_lobby.end()) {
+                        ++waiting;  // on its way
+                        continue;
+                    }
                     const auto heard = g_group.member_heard.find(id);
                     const double last = std::max(g_group.since, heard != g_group.member_heard.end() ? heard->second : 0.0);
                     if (now() - last > kGroupQuietFor) {

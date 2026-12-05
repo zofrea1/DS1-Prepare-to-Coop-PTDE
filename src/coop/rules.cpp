@@ -840,8 +840,8 @@ int place_at_destination(uint32_t step) {
 // The bonfire goes in as the one-time point that placement reads before the last bonfire (GameMan+0xB08, put back to
 // -1 as it is read): an invader's own last bonfire stays theirs (a co-op guest's is the host's already,
 // guest_on_welcome).
-// Remastered's own bonfire (a Remastered host's, crossplay::stand_in) is not ours: its stand-in goes in as that
-// one-time point, and the player stands at its spot (kPlaceAtPosition), a co-op guest, an invader or a blade alike.
+// Remastered's own bonfire (a Remastered host's, crossplay::stand_in) is not ours: the player stands at its spot
+// (kPlaceAtPosition), a co-op guest, an invader or a blade alike, and the one-time point is left as it is.
 int g_join_bonfire = -1;  // armed for the join's load (-1 none)
 int place_join_at_bonfire(uint32_t step) {
     if (g_join_bonfire < 0) return kPlaceAsGame;
@@ -858,15 +858,19 @@ int place_join_at_bonfire(uint32_t step) {
                  "would be", map, own ? "our own" : "another's", bonfire);
         return kPlaceAsGame;
     }
-    *ptr<int>(gm + 0xB08) = bonfire;
     *ptr<uint8_t>(gm + game::kGmUseBonfire) = 1;
     *ptr<uint8_t>(gm + 0xB00) = 0;
     if (remastered) {
+        // Our placement, not the game's bonfire one, so nothing takes the one-time bonfire (GameMan+0xB08) on this
+        // load: it is not written. Up to 2026-12-04 it was, and stayed, and the next load placed at a bonfire read it
+        // before our own last bonfire: a guest going home with no death or followed trip in between would stand at
+        // its home map's default start (1302960 is in no other map), an invader's next death at home the same.
         set_place(stand.x, stand.y, stand.z, stand.angle);
         LOG_INFO("[coop] Joined: the host's bonfire is Remastered's own (stand-in %d here): placed at its spot (%.2f, "
                  "%.2f, %.2f) in map %08X", bonfire, stand.x, stand.y, stand.z, map);
         return kPlaceAtPosition;
     }
+    *ptr<int>(gm + 0xB08) = bonfire;
     LOG_INFO("[coop] Joined: placed where the game places a player at the host's bonfire %d (map %08X), not on the "
              "welcome's point", bonfire, map);
     return kPlaceJoinOnBonfire;

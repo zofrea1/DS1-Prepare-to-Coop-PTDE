@@ -26,7 +26,7 @@ BEGIN
             VALUE "OriginalFilename", "dinput8.dll"
             VALUE "ProductName", "Prepare to Co-op Edition (Remastered)"
             VALUE "ProductVersion", PREPARE_TO_COOP_VERSION
-            VALUE "Comments", "Open source: https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE"
+            VALUE "Comments", "Open source: https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered"
         END
     END
     BLOCK "VarFileInfo"

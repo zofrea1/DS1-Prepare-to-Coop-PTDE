@@ -294,7 +294,7 @@ The full list is in the [1.5.0 release notes](release-notes/v1.5.0.md). 1.4.0 br
 
 ### Prepare to Die Edition
 
-1. From the zip on the [Releases](https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE/releases) page, copy `xinput1_3.dll`, `PTC-Achievements.exe` (Dark Souls' Steam achievements, `SteamAchievements`), `PTDE-Coop-FPS-Unlock.ini` and `dxvk_d3d9.dll` (the FPS Unlock's DXVK, on by default) next to `DARKSOULS.exe`. If the FPS Unlock or an older Prepare to Co-op is already installed, these replace its files; set your settings again in the new INI, which has all of them.
+1. From the zip on the [Releases](https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered/releases) page, copy `xinput1_3.dll`, `PTC-Achievements.exe` (Dark Souls' Steam achievements, `SteamAchievements`), `PTDE-Coop-FPS-Unlock.ini` and `dxvk_d3d9.dll` (the FPS Unlock's DXVK, on by default) next to `DARKSOULS.exe`. If the FPS Unlock or an older Prepare to Co-op is already installed, these replace its files; set your settings again in the new INI, which has all of them.
 2. In `PTDE-Coop-FPS-Unlock.ini`, set the same `Password` as your friends. `PrepareToCoop = true` is already set. (The older name `PTDE-FPS-Unlock.ini` is still read when there is no `PTDE-Coop-FPS-Unlock.ini`; if both are there, the one with Coop in its name is used and the other is ignored. File names are not case sensitive.)
 3. Steam Deck and Linux: add the launch option `WINEDLLOVERRIDES="xinput1_3=n,b" %command%` so Proton loads the DLL (the same as for the FPS Unlock).
 4. Your save: with Prepare to Co-op on, the game uses `DRAKS0005.co2` (`SaveFileExtension`) next to `DRAKS0005.sl2` in `Documents\NBGI\DarkSouls`. To play an existing character, copy `DRAKS0005.sl2` to `DRAKS0005.co2` before starting. Back up your saves.
@@ -303,7 +303,7 @@ The title screen reads PREPARE TO CO-OP EDITION while the co-op is on.
 
 ### Remastered
 
-1. From `Prepare-to-Coop-v<version>-REMASTERED.zip` on the [Releases](https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE/releases) page (the same release as Prepare to Die Edition's zip), copy `dinput8.dll`, `PTC-Achievements.exe` (Dark Souls: Remastered's Steam achievements, `SteamAchievements`) and `DSR-Coop-FPS-Unlock.ini` next to `DarkSoulsRemastered.exe`. If the Remastered FPS Unlock is already installed, `dinput8.dll` replaces its own; set your settings again in the new INI, which has all of them. (The FPS Unlock's `DSR-FPS-Unlock.ini` is read only when there is no `DSR-Coop-FPS-Unlock.ini`.) The game loads `dinput8.dll` by that name, so another mod that also installs a `dinput8.dll` cannot load beside it without a chain loader.
+1. From `Prepare-to-Coop-v<version>-REMASTERED.zip` on the [Releases](https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered/releases) page (the same release as Prepare to Die Edition's zip), copy `dinput8.dll`, `PTC-Achievements.exe` (Dark Souls: Remastered's Steam achievements, `SteamAchievements`) and `DSR-Coop-FPS-Unlock.ini` next to `DarkSoulsRemastered.exe`. If the Remastered FPS Unlock is already installed, `dinput8.dll` replaces its own; set your settings again in the new INI, which has all of them. (The FPS Unlock's `DSR-FPS-Unlock.ini` is read only when there is no `DSR-Coop-FPS-Unlock.ini`.) The game loads `dinput8.dll` by that name, so another mod that also installs a `dinput8.dll` cannot load beside it without a chain loader.
 2. In `DSR-Coop-FPS-Unlock.ini`, set the same `Password` as your friends. `PrepareToCoop = true` is already set.
 3. Your save: with Prepare to Co-op on, the game uses `DRAKS0005.ptc` (`SaveFileExtension`) next to `DRAKS0005.sl2` in `Documents\NBGI\DARK SOULS REMASTERED\<your number>`. To play an existing character, copy `DRAKS0005.sl2` to `DRAKS0005.ptc` before starting. Back up your saves.
 4. Steam Deck and Linux: not tested yet with Remastered. Proton needs the launch option `WINEDLLOVERRIDES="dinput8=n,b" %command%` to load the DLL.
@@ -495,8 +495,8 @@ Everything goes to the FPS Unlock's log next to the DLL: `PTDE-FPS-Unlock.log` (
 Visual Studio 2022 (MSVC). The FPS Unlock is a git submodule (`fps-unlock`, pinned to the release it ships with):
 
 ```
-git clone --recursive https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE.git
-cd DS1-Prepare-to-Coop-PTDE
+git clone --recursive https://github.com/zofrea1/DS1-Prepare-to-Coop-PTDE-Remastered.git
+cd DS1-Prepare-to-Coop-PTDE-Remastered
 build.bat
 ```
 

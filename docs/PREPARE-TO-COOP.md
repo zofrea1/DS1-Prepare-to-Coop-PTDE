@@ -1099,15 +1099,19 @@ Prepare to Die Edition it goes after them); `TerminateProcess` is watched as on 
 Releases keep the co-op protocol as long as they can, so players of different versions still play together (1.0.0 to
 1.4.0 did; 1.5.0 changed it, and the version notices above tell the players who cannot meet). To tell everyone else,
 at each start (`CheckForUpdates`, on by default) a thread of the mod
-asks GitHub's API for the repository's latest release (`api.github.com/repos/zofrea1/DS1-Prepare-to-Coop-PTDE/
-releases/latest`, WinHTTP, 5 s timeouts, drafts and pre-releases left out) and compares its tag with this build's
+asks GitHub's API for the repository's latest release (`api.github.com/repos/zofrea1/
+DS1-Prepare-to-Coop-PTDE-Remastered/releases/latest`, WinHTTP, 5 s timeouts, drafts and pre-releases left out; up to
+2.8.0 the repository was `DS1-Prepare-to-Coop-PTDE`, and GitHub answers that name's address with a 301 to the
+renamed repository, which WinHTTP follows by default, so 2.8.0 and older still find the new releases as long as no
+new repository takes the old name) and compares its tag with this build's
 version. Since 2.9.0 one release holds both editions' zips, and a newer release counts only when it carries this
 edition's (`Prepare-to-Coop-v<version>-PTDE.zip`, Remastered's `-REMASTERED.zip`), so a release made for one edition
 alone is not announced to the other's players (every release up to 2.8.0 carries its `-PTDE.zip`). A newer one is announced in a box at the top of the title screen, drawn by the mod's Direct3D overlay (a
 Windows message box would take the focus from a game in exclusive fullscreen), until a character is loaded. An answer
 that comes after that is only logged and shown at the next start: a map load has no character either, and the game's
 PlayerGameData lives from start to exit, so a later visit to the title screen cannot be told apart from a load. No
-answer (offline, a firewall) shows nothing; the log says what happened.
+answer (offline, a firewall, an HTTP error such as the 404 before the repository has its new name) shows nothing; the
+log says what happened, in one line.
 
 ### World events
 

@@ -144,6 +144,10 @@ What changed for more than eight:
   with the default 25% an enemy has x16.75 health with 64 players.
 - **The co-op's own lists** that were sized for eight: the gait table (63 entries), the party slots, the character
   list, the nameplates, the settings page (`MaxPlayers` choices up to 64), the session limit.
+- **The co-op's walks of the session's member lists** (party.cpp, the slot list and the waiting list) go round to the
+  list's head, with the network library's member pool (`MaxPlayers + 1`, at most 65) as the guard (2.9.0). Up to
+  2.8.0 they stopped after 16 members, so in a session of more than 16 a member past the 16th was not seen: its
+  character was not made again when it went missing, its data not asked for again, and it never counted as waiting.
 - **Kept at eight**: the group invasion messages hold eight Steam ids (their layout is the protocol's; an older game
   reads the fields after them at the same place), so a group of more than eight invaders is held for eight.
 - **The host's hand-out of enemies** (handout.cpp, handout_pair.h): every second the host's game settles each pair of

@@ -327,6 +327,18 @@ picture greys while the local player is dead: the in-game step (`0xEFE74B`) fade
 much saturation away; while a death waits the test reads alive and the channel is cleared. A boss gauge is EMEVD's (`2003[11]`): the
 Asylum Demon's goes off when the boss dies or when the local player leaves the arena, and a dead body stays.
 
+**Lock-on** (2.9.0). LockTgtMan's update (`0xDBACD0`, every frame) looks for targets around one character, picked
+as the camera's is (`0xDBAE35`): the debug "player", else the local player. That character's position, height
+(`+0x204`), facing (`ChrCtrl+0x68`..`+0x88`) and team give the range, the cone and who is hostile, and it is left out
+of its own candidates; the target found goes to LockTgtMan and the camera (`LockTgtMan+0x1024`, `0x482B20`), not to
+that character. So a spectator's lock-on reached only the enemies around their own body, wherever the camera was
+(2026-10-18, Taurus Demon: it worked once the host came near the guest's body). While our death waits and the camera
+follows a teammate, the search starts from that teammate, as their own game's does; what the update writes on the
+searched character (its lock flag through `0xE67B30` and the target point `chr+0x130`/`+0x138`, all from `0xDBC846`)
+still goes to our own character, the game's own choice. The death's wait only: the Death Knell's watcher stands, and
+its lock-on stays its own. Remastered: the `GetCameraChr` call at `0x40B309` and a mid-hook at `0x40BC26` that puts
+`[rbp-0x80]` back.
+
 **The view around a far teammate.** A game draws the world as from the floor its own player stands on: FieldArea's
 update (`0xDE85D0`) takes that floor (`+0x30`, from the local player's `chr+0x29C`) and from it every block's draw
 and display groups (`0xDE2C60`: map pieces, objects, characters), the area's light and the connected blocks. A
@@ -1598,6 +1610,23 @@ inflate reads, and each side converts it.
   the same, every 120 s, eight a round. A ghost lasts 40 s, so it goes into the game's list as it arrives. The game's
   own checks run on each, and it plays, places and drops them by its own rules.
 - **Not carried:** a message's rating, which the game sends to the server by the message's server id.
+- **How long the others' stay** (D84, the user's decision of 2026-12-04). As on FromSoftware's servers, which held a
+  player's messages while the player was offline, a kept item ends only by its writer's own list (an erased message,
+  the oldest of the game's own, a newer bloodstain), the bounds of the kept lists, or the game's own expiry: never
+  because its writer's game went away or a link changed. Up to the 2.9.0 test builds the Prepare to Die Edition side
+  stopped handing a Remastered writer's messages to its game 300 s after that writer's game was last heard from; it
+  now hands every kept one again every 20 s. Left as it is: a writer who loads another character sends that
+  character's list of its own messages, so the readers drop the first character's (the list says only which ids the
+  game holds now; the server kept them).
+- **Areas.** Every item carries the area it was left in (a trailing word), as Remastered counts it (`PlayerIns+0x358`),
+  and a Remastered game counts messages and bloodstains per area, those of its own area first, and shows ghosts and
+  statues in their area. Remastered gives a floor whose MSB id is below 0 an area from a per-map table keyed by the
+  collision's index (`0x3E1980` -> `0x3E56F0`, tables `0x141A2CA60`..`0x141A2D718`), which a reader cannot look up from
+  the id. A Prepare to Die Edition game works it out before it sends (`floor_area`): the floor's collision index, block
+  and id against `src/shared/floorareas.h` (383 entries, generated from those tables and both games' MSBs, keyed by
+  Prepare to Die Edition's collision index; an entry acts only on the id it was made for), so Firelink Shrine's -2
+  floors go as area 102000. A floor the tables leave below 0 keeps its id, and a Remastered reader counts such an item,
+  like one with no area (a message from before 2.9.0), for its whole map.
 
 A Prepare to Die Edition game sends its own messages, last bloodstain, newest ghost and curse
 statues to its Remastered links and gives theirs to its game as a linked game's node packet; a Remastered game's curse
@@ -1618,6 +1647,13 @@ it hosts, else in its own extras-only lobby. It sends `NetExtra` only to Remaste
 Edition games the extras stay on the game's own network, byte for byte as in 2.8.0 (copies there could not be told from
 the game's own deliveries, so bells would toll twice and vagrants be copied instead of handed on). Every game of either
 edition gets the extras of both.
+
+Vagrants from a Prepare to Die Edition game: its network tick (`0xBD3F90`) hands a vagrant on only to a game on its
+node list (`+0x10`), which holds no Remastered game, so with Remastered games alone linked each vagrant stayed until the
+game closed (and `VagrantPassOnAtQuit` found no game to pass them to). The game now hands them to its Remastered links
+itself, as the tick does for a linked game: the list's first once its stay has run out, its wander count one higher,
+then the game's own delete of its copy, with the tick's budget (the first at once to a new link, then one each 120 s,
+at most one each), and before Quit Game. With a Prepare to Die Edition game linked nothing changes.
 
 ### Title screen and art
 

@@ -104,6 +104,15 @@ void on_neutered(const coop::arxan::Status& s) {
                "). The co-op stays off; FromSoftware's servers stay cut off for this run.");
     } else if (!s.detected) {
         refuse("dearxan found no Arxan in this executable: it is not the 1.03.1 Steam build the co-op is made for.");
+    } else if (!s.at_entry_point || (FPSU_DIAGNOSTICS && std::strcmp(g_config.test_refusal, "entry") == 0)) {
+        // dearxan calls back at the game's entry point, holding it, when it is started before it (from DllMain, as
+        // here); else on a thread of its own while the game may already run. The login block and the co-op's early
+        // hooks must go in before the game's WinMain (RC review, platform suggestion 2), so none of them go in.
+        // TestRefusal = entry (diagnostics builds) takes this path for the in-game test.
+        refuse(std::string("dearxan's callback did not come at the game's entry point") +
+               (s.at_entry_point ? " (TestRefusal = entry)" : "") +
+               ", so the game may already be running. The co-op stays off; the name lookups of FromSoftware's servers "
+               "stay refused.");
     } else if (!coop::cutoff::install_after_neuter()) {
         refuse(std::string("the FromSoftware server cut-off is incomplete: ") + coop::cutoff::why() +
                ". The co-op stays off; the name lookups of FromSoftware's servers stay refused.");

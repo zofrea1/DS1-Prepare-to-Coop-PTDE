@@ -19,7 +19,8 @@ namespace coop::arxan {
 struct Status {
     bool success = false;           // dearxan reports success (Arxan neutered, or none found)
     bool detected = false;          // Arxan was found in the executable
-    bool at_entry_point = false;    // the callback blocked the entry point (else: a thread of dearxan's)
+    bool at_entry_point = false;    // the callback blocked the entry point (else: a thread of dearxan's; also false
+                                    // from a dearxan that does not report it). False keeps the co-op off.
     int status = 0;                 // DearxanStatus: 1 success, 2 error, 3 panic
     std::string error;              // dearxan's message for an error or a panic
 };
